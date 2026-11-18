@@ -74,6 +74,15 @@ export function formatDate(value: Date | number, options: DateFormatOptions): st
   }).format(value);
 }
 
+/** Renders just the month name, e.g. "November". */
+export function formatMonth(
+  value: Date | number,
+  timeZone: string,
+  locale: string = DEFAULT_LOCALE,
+): string {
+  return new Intl.DateTimeFormat(locale, { timeZone, month: "long" }).format(value);
+}
+
 /** Renders a month heading, e.g. "November 2026". */
 export function formatMonthYear(
   value: Date | number,

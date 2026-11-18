@@ -11,8 +11,10 @@ no network.
 ```bash
 pnpm storybook          # http://localhost:6006
 pnpm build-storybook    # static build in storybook-static/
-pnpm test:visual        # screenshots + axe against the static build
-pnpm test:visual:update # rewrite the committed baselines
+pnpm test:visual        # Storybook screenshots + axe + keyboard tests
+pnpm test:visual:update # rewrite Storybook baselines
+pnpm test:visual:app    # production app screenshots via PGlite/HTTPS
+pnpm test:visual:app:update # rewrite app-screen baselines
 ```
 
 The workbench has toolbar controls for theme, accent and density. They apply the
@@ -21,25 +23,73 @@ story is a real skin, not a mock.
 
 ## What is covered
 
-| Area        | Stories                                                                                      |
-| ----------- | -------------------------------------------------------------------------------------------- |
-| Foundations | semantic palette, accent ramps                                                               |
-| Actions     | button variants/sizes/states, icon buttons, keyboard hints                                   |
-| Forms       | text fields, textarea, checkbox/radio/switch/slider, select, combobox                        |
-| Display     | badges, avatars, progress, spinner, skeletons, alerts, separators, empty/error states, cards |
-| Navigation  | tabs, accordion, breadcrumb, pagination, action menu                                         |
-| Overlays    | dialog, drawer, popover, tooltip, toast, command palette                                     |
-| Pickers     | calendar, time, timezone, date-time, icon + colour                                           |
-| Composition | notes editor, swipe actions, split panes                                                     |
+| Area        | Stories                                                                                                           |
+| ----------- | ----------------------------------------------------------------------------------------------------------------- |
+| Foundations | semantic palette, accent ramps                                                                                    |
+| Actions     | button variants/sizes/states, icon buttons, keyboard hints                                                        |
+| Forms       | text fields, textarea, checkbox/radio/switch/slider, select, combobox                                             |
+| Display     | badges, avatars, progress, spinner, all layout skeletons, skeleton-to-content fixture, alerts, empty/error, cards |
+| Navigation  | tabs, accordion, breadcrumb, pagination, action menu, navigation state matrix                                     |
+| Overlays    | dialog (default/loading/error), drawer, popover, tooltip, toast tones, command palette (including empty result)   |
+| Pickers     | calendar month/day and state matrix, time, timezone, date-time, icon + colour                                     |
+| Composition | notes editor, swipe actions, split panes                                                                          |
+| Keyboard    | Enter/Space activation, selection controls, tabs, select, combobox, menu, dialog, tooltip, calendar               |
 
-`tests/visual/storybook.spec.ts` screenshots 53 frames: every static story, eight
-dark-theme variants, a rose/compact accent variant, four interactive states
-(select open, combobox open, menu open, tooltip visible) and two phone viewports.
+`tests/visual/storybook.spec.ts` screenshots every static story, dark-theme
+variants, a rose/compact accent variant, opened select/combobox/menu/tooltip and
+calendar month switchers, real pointer/focus states, phone viewports, and reduced
+motion. It also compares a message-row skeleton with its loaded content and asserts
+the reserved frame changes by no more than one CSS pixel.
 
-`tests/visual/accessibility.spec.ts` runs axe on every static story and on alerts
-in dark mode. Component fragments are exempted only from the three document-level
-rules (`region`, `landmark-one-main`, `page-has-heading-one`); everything else is
-enforced.
+`tests/visual/accessibility.spec.ts` runs axe on every static story and interactive
+states, including open listboxes, menus, tooltips, filtered command results, and a
+selected command. Only the three document-level rules (`region`,
+`landmark-one-main`, `page-has-heading-one`) are disabled for component fragments.
+`tests/visual/keyboard.spec.ts` checks actual key behavior and focus restoration for
+the interactive primitives. `tests/unit/datetime.test.ts` verifies wall-time-to-UTC
+conversion through both spring-forward gaps and fall-back overlaps in five DST
+zones (New York, Los Angeles, London, Berlin and Sydney). The shared formatter
+suite also exercises multiple locales/zones and enforces minute-only display in
+UI source.
+
+`tests/app-visual/app.spec.ts` captures production-build app screens using the
+existing isolated PGlite/HTTPS E2E harness: owner setup, inbox, security and
+account settings, sign-in and recovery. Per-install QR/manual TOTP material and
+recovery codes are masked in explicit baselines. Automatic Playwright failure
+screenshots are disabled for this flow so setup secrets are not written into CI
+artifacts. The stateful setup journey has retries disabled because its database
+is intentionally shared for the run.
+
+## Phase 4 acceptance status and deferred scope
+
+This work is a substantial design-system and regression-testing slice, not a
+claim that every item in the Phase 4 component-library inventory or every
+acceptance criterion is complete. The picker now owns the wall-time conversion
+and emits `{ instant: Date, timeZone: string }`; the minute/hour controls are
+custom listbox controls rather than the browser's native time input. Unit and
+interactive browser tests cover the composed picker across five DST zones and a
+DST gap. The constrained calendar also keeps its initial roving tab stop on an
+enabled day, and keyboard tests cover that case. The composed picker is also
+interactively tested for spring-forward gaps in five DST zones, and for
+re-resolving wall time when its zone changes.
+
+Still deferred and therefore not Phase 4 acceptance-complete:
+
+- Missing inventory items/interactions include SplitButton, Chip/tag input,
+  multiselect, nested submenus, context menus and quick date-time presets. The
+  time-zone combobox does not yet display each result's current offset/local
+  time in its option row.
+- The current skeleton stability assertion measures a single reserved message
+  row before/after content replacement. It is not a Lighthouse CLS run and does
+  not establish zero layout shift across every route skeleton.
+- Storybook axe coverage applies to the static and selected open component
+  states that the suite enumerates; it is not exhaustive testing of every
+  possible prop/state combination or every future component in the Phase 4
+  inventory.
+
+Do not describe these deferred items as passing acceptance checks. OAuth
+provider E2E remains separately blocked on real Gmail/Microsoft credentials, as
+noted in the project handoff.
 
 ## Determinism
 
@@ -83,5 +133,6 @@ Adding the workbench exposed real defects rather than just recording them:
 ## CI
 
 The `visual` job installs Chromium, builds Storybook and runs
-`pnpm test:visual`. It is separate from the end-to-end job because it needs no
-database, mail server or application environment.
+`pnpm test:visual`; it needs no application environment. The separate
+`visual-app` job runs the app screenshots against a production build and isolated
+PGlite/HTTPS harness, with no external database or mail service.

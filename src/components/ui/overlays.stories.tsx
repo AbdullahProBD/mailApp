@@ -3,6 +3,7 @@ import { useEffect, useRef } from "react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
 
 import { Icon } from "@/components/icons/icon";
+import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { CommandPalette } from "@/components/ui/command";
 import { Dialog } from "@/components/ui/dialog";
@@ -173,5 +174,115 @@ export const InputInsideOverlay: Story = {
     >
       <Input placeholder="Search folders" aria-label="Search folders" />
     </Dialog>
+  ),
+};
+
+export const DialogLoading: Story = {
+  render: () => (
+    <Dialog
+      open
+      onOpenChange={() => undefined}
+      title="Saving account"
+      description="Testing the IMAP and SMTP connection before storing credentials."
+      footer={
+        <>
+          <Button variant="ghost" disabled>
+            Cancel
+          </Button>
+          <Button variant="primary" loading>
+            Testing connection
+          </Button>
+        </>
+      }
+    >
+      <div style={{ display: "grid", gap: "0.5rem", fontSize: "0.875rem" }}>
+        <p style={{ margin: 0, color: "var(--muted-foreground)" }}>
+          This usually takes a few seconds.
+        </p>
+        <Input placeholder="imap.example.com" aria-label="IMAP host" disabled />
+      </div>
+    </Dialog>
+  ),
+};
+
+export const DialogError: Story = {
+  render: () => (
+    <Dialog
+      open
+      onOpenChange={() => undefined}
+      title="Could not connect"
+      footer={
+        <>
+          <Button variant="ghost">Cancel</Button>
+          <Button variant="primary">Try again</Button>
+        </>
+      }
+    >
+      <Alert
+        tone="danger"
+        title="Authentication failed"
+        icon={<Icon name="alert-circle" size={16} />}
+      >
+        The provider rejected the app password. Generate a new app password and try again.
+      </Alert>
+    </Dialog>
+  ),
+};
+
+export const DrawerLeft: Story = {
+  render: () => (
+    <Drawer
+      open
+      side="left"
+      onOpenChange={() => undefined}
+      title="Folders"
+      description="Nested labels and folders"
+      footer={<Button variant="secondary">Close</Button>}
+    >
+      <div style={{ display: "grid", gap: "0.75rem", fontSize: "0.875rem" }}>
+        <p style={{ margin: 0 }}>Inbox · 12</p>
+        <p style={{ margin: 0 }}>Starred</p>
+        <p style={{ margin: 0 }}>Archive</p>
+        <p style={{ margin: 0 }}>Trash</p>
+      </div>
+    </Drawer>
+  ),
+};
+
+export const CommandEmpty: Story = {
+  render: () => <CommandPalette open onOpenChange={() => undefined} commands={[]} />,
+};
+
+function ToastTonesPreview() {
+  const { toast } = useToast();
+  const fired = useRef(false);
+
+  useEffect(() => {
+    if (fired.current) return;
+    fired.current = true;
+    const tones = [
+      { tone: "default", title: "Sync started", description: "Checking all accounts." },
+      { tone: "success", title: "Message sent", description: "Delivered to 3 recipients." },
+      { tone: "danger", title: "Connection lost", description: "Mail will retry automatically." },
+    ] as const;
+    for (const entry of tones) {
+      toast({ ...entry, duration: 0 });
+    }
+  }, [toast]);
+
+  return (
+    <div className="story-stack" style={{ maxWidth: "26rem" }}>
+      <p style={{ margin: 0, fontSize: "0.875rem", color: "var(--muted-foreground)" }}>
+        One persistent toast per tone: default, success and danger.
+      </p>
+    </div>
+  );
+}
+
+export const ToastTones: Story = {
+  render: () => (
+    <ToastProvider>
+      <ToastTonesPreview />
+    </ToastProvider>
   ),
 };

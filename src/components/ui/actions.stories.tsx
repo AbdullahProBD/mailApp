@@ -1,5 +1,6 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
 
+import { StateGrid } from "../../../.storybook/states";
 import { Icon } from "@/components/icons/icon";
 import { Button } from "@/components/ui/button";
 import { IconButton } from "@/components/ui/icon-button";
@@ -109,4 +110,94 @@ export const Keyboard: Story = {
       </span>
     </div>
   ),
+};
+
+const BUTTON_VARIANTS = ["primary", "secondary", "ghost", "danger"] as const;
+
+/**
+ * Every button state side by side: default, hover, focus-visible, pressed,
+ * disabled and loading. Hover/focus/active are real CSS states forced by the
+ * pseudo-states addon, so this matrix documents the styles that ship.
+ */
+export const StateMatrix: Story = {
+  render: () => (
+    <StateGrid
+      columns={["Default", "Hover", "Focus", "Active", "Disabled", "Loading"]}
+      rows={BUTTON_VARIANTS.map((variant) => ({
+        label: variant,
+        cells: [
+          <Button key="default" id={`button-${variant}-default`} variant={variant}>
+            Compose
+          </Button>,
+          <Button key="hover" id={`button-${variant}-hover`} variant={variant}>
+            Compose
+          </Button>,
+          <Button key="focus" id={`button-${variant}-focus`} variant={variant}>
+            Compose
+          </Button>,
+          <Button key="active" id={`button-${variant}-active`} variant={variant}>
+            Compose
+          </Button>,
+          <Button key="disabled" variant={variant} disabled>
+            Compose
+          </Button>,
+          <Button key="loading" variant={variant} loading>
+            Sending
+          </Button>,
+        ],
+      }))}
+    />
+  ),
+  parameters: {
+    pseudo: {
+      hover: BUTTON_VARIANTS.map((variant) => `#button-${variant}-hover`),
+      focusVisible: BUTTON_VARIANTS.map((variant) => `#button-${variant}-focus`),
+      active: BUTTON_VARIANTS.map((variant) => `#button-${variant}-active`),
+    },
+  },
+};
+
+const ICON_VARIANTS = ["secondary", "ghost", "primary"] as const;
+
+export const IconButtonStates: Story = {
+  render: () => (
+    <StateGrid
+      columns={["Default", "Hover", "Focus", "Active", "Disabled", "Loading"]}
+      rows={ICON_VARIANTS.map((variant) => ({
+        label: variant,
+        cells: [
+          <IconButton
+            key="default"
+            id={`icon-${variant}-default`}
+            label="Archive"
+            variant={variant}
+          >
+            <Icon name="archive" size={18} />
+          </IconButton>,
+          <IconButton key="hover" id={`icon-${variant}-hover`} label="Archive" variant={variant}>
+            <Icon name="archive" size={18} />
+          </IconButton>,
+          <IconButton key="focus" id={`icon-${variant}-focus`} label="Archive" variant={variant}>
+            <Icon name="archive" size={18} />
+          </IconButton>,
+          <IconButton key="active" id={`icon-${variant}-active`} label="Archive" variant={variant}>
+            <Icon name="archive" size={18} />
+          </IconButton>,
+          <IconButton key="disabled" label="Archive" variant={variant} disabled>
+            <Icon name="archive" size={18} />
+          </IconButton>,
+          <IconButton key="loading" label="Archive" variant={variant} loading>
+            <Icon name="archive" size={18} />
+          </IconButton>,
+        ],
+      }))}
+    />
+  ),
+  parameters: {
+    pseudo: {
+      hover: ICON_VARIANTS.map((variant) => `#icon-${variant}-hover`),
+      focusVisible: ICON_VARIANTS.map((variant) => `#icon-${variant}-focus`),
+      active: ICON_VARIANTS.map((variant) => `#icon-${variant}-active`),
+    },
+  },
 };

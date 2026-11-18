@@ -11,9 +11,12 @@ const BASE_URL = `http://127.0.0.1:${PORT}`;
 export default defineConfig({
   testDir: "./tests/visual",
   fullyParallel: true,
+  // Keep the static server and Chromium contention predictable on developer
+  // machines as well as CI; Playwright's host-dependent default can exhaust the
+  // small memory budget during this unusually broad screenshot matrix.
+  workers: 2,
   forbidOnly: Boolean(process.env.CI),
   retries: process.env.CI ? 1 : 0,
-  ...(process.env.CI ? { workers: 2 } : {}),
   reporter: process.env.CI
     ? [["github"], ["html", { open: "never", outputFolder: "playwright-report-visual" }]]
     : "list",

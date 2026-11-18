@@ -55,13 +55,78 @@ describe("zoned wall time to UTC", () => {
     expect(instant.toISOString()).toBe("2026-03-08T07:30:00.000Z");
   });
 
-  it("resolves a spring-forward gap forward (London)", () => {
-    // 01:30 does not exist on 2026-03-29; it becomes 02:30 BST = 01:30Z.
-    const instant = zonedTimeToUtc(
-      { year: 2026, month: 3, day: 29, hour: 1, minute: 30 },
-      "Europe/London",
-    );
-    expect(instant.toISOString()).toBe("2026-03-29T01:30:00.000Z");
+  it("resolves spring-forward gaps in five DST zones", () => {
+    const cases = [
+      {
+        zone: "America/New_York",
+        wall: { year: 2026, month: 3, day: 8, hour: 2, minute: 30 },
+        expected: "2026-03-08T07:30:00.000Z",
+      },
+      {
+        zone: "America/Los_Angeles",
+        wall: { year: 2026, month: 3, day: 8, hour: 2, minute: 30 },
+        expected: "2026-03-08T10:30:00.000Z",
+      },
+      {
+        zone: "Europe/London",
+        wall: { year: 2026, month: 3, day: 29, hour: 1, minute: 30 },
+        expected: "2026-03-29T01:30:00.000Z",
+      },
+      {
+        zone: "Europe/Berlin",
+        wall: { year: 2026, month: 3, day: 29, hour: 2, minute: 30 },
+        expected: "2026-03-29T01:30:00.000Z",
+      },
+      {
+        zone: "Australia/Sydney",
+        wall: { year: 2026, month: 10, day: 4, hour: 2, minute: 30 },
+        expected: "2026-10-03T16:30:00.000Z",
+      },
+    ] as const;
+
+    for (const { zone, wall, expected } of cases) {
+      expect(zonedTimeToUtc(wall, zone).toISOString(), zone).toBe(expected);
+    }
+  });
+
+  it("resolves fall-back overlaps in five DST zones using the requested occurrence", () => {
+    const cases = [
+      {
+        zone: "America/New_York",
+        wall: { year: 2026, month: 11, day: 1, hour: 1, minute: 30 },
+        earlier: "2026-11-01T05:30:00.000Z",
+        later: "2026-11-01T06:30:00.000Z",
+      },
+      {
+        zone: "America/Los_Angeles",
+        wall: { year: 2026, month: 11, day: 1, hour: 1, minute: 30 },
+        earlier: "2026-11-01T08:30:00.000Z",
+        later: "2026-11-01T09:30:00.000Z",
+      },
+      {
+        zone: "Europe/London",
+        wall: { year: 2026, month: 10, day: 25, hour: 1, minute: 30 },
+        earlier: "2026-10-25T00:30:00.000Z",
+        later: "2026-10-25T01:30:00.000Z",
+      },
+      {
+        zone: "Europe/Berlin",
+        wall: { year: 2026, month: 10, day: 25, hour: 2, minute: 30 },
+        earlier: "2026-10-25T00:30:00.000Z",
+        later: "2026-10-25T01:30:00.000Z",
+      },
+      {
+        zone: "Australia/Sydney",
+        wall: { year: 2026, month: 4, day: 5, hour: 2, minute: 30 },
+        earlier: "2026-04-04T15:30:00.000Z",
+        later: "2026-04-04T16:30:00.000Z",
+      },
+    ] as const;
+
+    for (const { zone, wall, earlier, later } of cases) {
+      expect(zonedTimeToUtc(wall, zone, "earlier").toISOString(), `${zone} earlier`).toBe(earlier);
+      expect(zonedTimeToUtc(wall, zone, "later").toISOString(), `${zone} later`).toBe(later);
+    }
   });
 
   it("picks the earlier and later occurrence in a fall-back overlap", () => {

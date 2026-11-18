@@ -32,3 +32,29 @@ export async function openStory(page: Page, id: string, globals: StoryGlobals = 
   );
   await expect(page.locator("#storybook-root")).toBeVisible();
 }
+
+/**
+ * Stories that force CSS pseudo-classes with storybook-addon-pseudo-states.
+ * The addon injects classes after mount, so screenshots wait for at least one
+ * of them before capturing.
+ */
+export const PSEUDO_STORIES: ReadonlySet<string> = new Set([
+  "primitives-buttons--state-matrix",
+  "primitives-buttons--icon-button-states",
+  "primitives-forms--field-states",
+  "primitives-forms--selection-states",
+  "primitives-forms--select-states",
+  "primitives-navigation--navigation-states",
+  "primitives-pickers--calendar-states",
+  "primitives-pickers--time-states",
+]);
+
+const PSEUDO_SELECTOR =
+  ".pseudo-hover, .pseudo-focus, .pseudo-focus-visible, .pseudo-active, .pseudo-focus-within";
+
+export async function waitForPseudoStates(page: Page): Promise<void> {
+  await page.waitForFunction(
+    (selector) => document.querySelector(selector) !== null,
+    PSEUDO_SELECTOR,
+  );
+}

@@ -1,5 +1,20 @@
+import { useState, type ReactNode } from "react";
+
 import type { Meta, StoryObj } from "@storybook/react-vite";
 
+import {
+  CalendarSkeleton,
+  CenteredCardSkeleton,
+  ComposerSkeleton,
+  ContactsSkeleton,
+  MessageListSkeleton,
+  MessageReaderSkeleton,
+  MessageRowSkeleton,
+  NotesSkeleton,
+  SettingsSkeleton,
+  SidebarSkeleton,
+  ThreadSkeleton,
+} from "@/components/skeletons";
 import { Icon } from "@/components/icons/icon";
 import { Alert } from "@/components/ui/alert";
 import { Avatar } from "@/components/ui/avatar";
@@ -186,6 +201,121 @@ export const Cards: Story = {
           </Button>
         </CardFooter>
       </Card>
+    </div>
+  ),
+};
+
+function LoadedMessageRow() {
+  return (
+    <div
+      className="flex items-start gap-3 border-b border-border px-4 py-3"
+      data-testid="loaded-message-row"
+    >
+      <Avatar name="Ada Lovelace" size="sm" />
+      <div className="min-w-0 flex-1 space-y-2">
+        <div className="flex h-3.5 items-center justify-between gap-3">
+          <span className="truncate text-xs font-medium leading-none">Ada Lovelace</span>
+          <span className="text-2xs leading-none text-muted-foreground">09:42</span>
+        </div>
+        <p className="h-3.5 truncate text-xs font-medium leading-none">The future of computing</p>
+        <p className="h-3 truncate text-2xs leading-none text-muted-foreground">
+          I have just received your latest notes on the analytical engine…
+        </p>
+      </div>
+    </div>
+  );
+}
+
+function SkeletonLayoutShiftDemo() {
+  const [loaded, setLoaded] = useState(false);
+  return (
+    <div style={{ maxWidth: "26rem" }}>
+      <div
+        data-testid="message-row-frame"
+        style={{ border: "1px solid var(--border)", borderRadius: "var(--r-lg)" }}
+      >
+        {loaded ? <LoadedMessageRow /> : <MessageRowSkeleton />}
+      </div>
+      <Button
+        className="mt-3"
+        size="sm"
+        variant="secondary"
+        onClick={() => {
+          setLoaded((value) => !value);
+        }}
+      >
+        {loaded ? "Show skeleton" : "Load message"}
+      </Button>
+      <output className="sr-only" data-testid="skeleton-content-state">
+        {loaded ? "content" : "skeleton"}
+      </output>
+    </div>
+  );
+}
+
+function SkeletonFrame({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <div
+      style={{
+        border: "1px solid var(--border)",
+        borderRadius: "var(--r-lg)",
+        background: "var(--surface)",
+        overflow: "hidden",
+      }}
+    >
+      <p className="story-label" style={{ margin: 0, padding: "0.5rem 0.75rem 0" }}>
+        {title}
+      </p>
+      <div style={{ height: "12rem", overflow: "hidden" }}>{children}</div>
+    </div>
+  );
+}
+
+/** Every layout skeleton, so loading states are documented next to the real components. */
+export const SkeletonLayoutShift: Story = {
+  render: () => <SkeletonLayoutShiftDemo />,
+};
+
+export const SkeletonLayouts: Story = {
+  render: () => (
+    <div
+      style={{
+        display: "grid",
+        gridTemplateColumns: "repeat(auto-fit, minmax(18rem, 1fr))",
+        gap: "1rem",
+        maxWidth: "46rem",
+      }}
+    >
+      <SkeletonFrame title="Sidebar">
+        <SidebarSkeleton />
+      </SkeletonFrame>
+      <SkeletonFrame title="Message list">
+        <MessageListSkeleton rows={4} />
+      </SkeletonFrame>
+      <SkeletonFrame title="Message reader">
+        <MessageReaderSkeleton />
+      </SkeletonFrame>
+      <SkeletonFrame title="Thread">
+        <ThreadSkeleton />
+      </SkeletonFrame>
+      <SkeletonFrame title="Composer">
+        <ComposerSkeleton />
+      </SkeletonFrame>
+      <SkeletonFrame title="Settings">
+        <SettingsSkeleton />
+      </SkeletonFrame>
+      <SkeletonFrame title="Calendar">
+        <CalendarSkeleton />
+      </SkeletonFrame>
+      <SkeletonFrame title="Contacts">
+        <ContactsSkeleton />
+      </SkeletonFrame>
+      <SkeletonFrame title="Notes">
+        <NotesSkeleton />
+      </SkeletonFrame>
+      <SkeletonFrame title="Centered card">
+        <CenteredCardSkeleton />
+      </SkeletonFrame>
     </div>
   ),
 };

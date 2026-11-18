@@ -156,6 +156,11 @@ export function formatInZone(instant: Date, timeZone: string): string {
   return formatDateTime(instant, { timeZone, locale: "en-GB" });
 }
 
+/** Wall-clock fields for an instant in a zone (month is 1-based). */
+export function dateTimePartsInZone(instant: Date, timeZone: string): ZonedDateTime {
+  return partsInZone(instant, timeZone);
+}
+
 /** The calendar date (YYYY-MM-DD) for an instant in a zone. */
 export function dateKeyInZone(instant: Date, timeZone: string): string {
   const parts = partsInZone(instant, timeZone);

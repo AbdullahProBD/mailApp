@@ -12,7 +12,7 @@ const src = fileURLToPath(new URL("../src", import.meta.url));
  */
 const config: StorybookConfig = {
   stories: ["../src/**/*.stories.@(ts|tsx)"],
-  addons: ["@storybook/addon-a11y"],
+  addons: ["@storybook/addon-a11y", "storybook-addon-pseudo-states"],
   framework: {
     name: "@storybook/react-vite",
     options: {},
