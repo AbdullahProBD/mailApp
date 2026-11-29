@@ -11,14 +11,21 @@ export type SignatureInput = z.infer<typeof signatureInputSchema>;
 
 export const MAX_SIGNATURES = 20;
 
+const ENTITY_TEXT: Record<string, string> = {
+  nbsp: " ",
+  amp: "&",
+  lt: "<",
+  gt: ">",
+};
+
 /** Plain-text summary for the settings list; never rendered as HTML. */
 export function summariseHtml(html: string, limit = 140): string {
   const text = html
-    .replace(/<[^>]*>/gu, " ")
-    .replace(/&nbsp;/gu, " ")
-    .replace(/&amp;/gu, "&")
-    .replace(/&lt;/gu, "<")
-    .replace(/&gt;/gu, ">")
+    // One pass: tags become spaces and entities decode exactly once, so
+    // `&amp;lt;` can never turn into a `<` from repeated unescaping.
+    .replace(/<[^>]*>|&(nbsp|amp|lt|gt);/gu, (match: string, entity?: string) =>
+      entity ? (ENTITY_TEXT[entity] ?? match) : " ",
+    )
     .replace(/\s+/gu, " ")
     .trim();
   if (text.length <= limit) return text;
