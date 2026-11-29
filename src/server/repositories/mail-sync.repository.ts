@@ -315,14 +315,18 @@ export async function upsertSyncMessages(
       message_count = counts.total,
       is_read = (counts.unread = 0),
       is_starred = (counts.starred > 0),
-      last_message_at = COALESCE(counts.last_at, threads.last_message_at)
+      last_message_at = COALESCE(counts.last_at, threads.last_message_at),
+      subject = COALESCE(counts.latest_subject, threads.subject),
+      snippet = COALESCE(counts.latest_snippet, threads.snippet)
     FROM (
       SELECT
         thread_id,
         count(*)::int AS total,
         count(*) FILTER (WHERE NOT is_read)::int AS unread,
         count(*) FILTER (WHERE is_starred)::int AS starred,
-        max(received_at) AS last_at
+        max(received_at) AS last_at,
+        (array_agg(subject ORDER BY received_at DESC))[1] AS latest_subject,
+        (array_agg(snippet ORDER BY received_at DESC))[1] AS latest_snippet
       FROM messages
       WHERE account_id = ${accountId} AND thread_id IS NOT NULL
       GROUP BY thread_id

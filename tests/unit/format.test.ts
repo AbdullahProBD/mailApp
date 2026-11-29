@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import {
   formatDate,
   formatDateTime,
+  formatMailboxTimestamp,
   formatMonth,
   formatMonthYear,
   formatTime,
@@ -152,6 +153,35 @@ describe("explicit date order", () => {
     expect(formatDate(lateUtc, { timeZone: "America/Los_Angeles", dateFormat: "dmy" })).toBe(
       "28 Feb 2026",
     );
+  });
+});
+
+describe("formatMailboxTimestamp", () => {
+  it("shows the clock time for messages from today", () => {
+    expect(
+      formatMailboxTimestamp(new Date("2026-03-01T14:05:00Z"), {
+        timeZone: "UTC",
+        locale: "en-GB",
+        now: new Date("2026-03-01T20:00:00Z"),
+      }),
+    ).toBe("14:05");
+  });
+
+  it("shows the date for an earlier day in the owner's zone", () => {
+    expect(
+      formatMailboxTimestamp(new Date("2026-03-01T00:30:00Z"), {
+        timeZone: "America/Los_Angeles",
+        locale: "en-GB",
+        now: new Date("2026-03-01T20:00:00Z"),
+      }),
+    ).toBe("28 Feb 2026");
+  });
+
+  it("uses the owner's zone to decide what counts as today", () => {
+    const value = new Date("2026-03-01T23:30:00Z");
+    const now = new Date("2026-03-02T00:30:00Z");
+    expect(formatMailboxTimestamp(value, { timeZone: "America/Los_Angeles", now })).toBe("15:30");
+    expect(formatMailboxTimestamp(value, { timeZone: "UTC", now })).toBe("1 Mar 2026");
   });
 });
 

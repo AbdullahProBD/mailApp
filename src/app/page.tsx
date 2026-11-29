@@ -3,13 +3,19 @@ import Link from "next/link";
 import { redirect } from "next/navigation";
 
 import { logoutAction } from "@/app/actions";
-import { UnifiedInbox } from "@/app/_components/unified-inbox";
+import { Mailbox } from "@/app/_components/mailbox";
 import { Icon } from "@/components/icons/icon";
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { MAILBOX_PAGE_SIZE } from "@/lib/mail/mailbox";
 import { listMailAccounts } from "@/server/repositories/mail-accounts.repository";
+import {
+  listMailboxNavigation,
+  listMailboxThreads,
+} from "@/server/repositories/mailbox.repository";
 import { getOwnerProfile } from "@/server/repositories/owner-profile.repository";
 import { getOwner } from "@/server/services/auth.service";
+import { toMailboxPageView } from "@/server/services/mailbox-view.service";
 
 export const metadata: Metadata = { title: "Inbox" };
 export const dynamic = "force-dynamic";
@@ -23,14 +29,19 @@ export default async function HomePage() {
   const authenticated = await getOwner();
   if (!authenticated) redirect("/login");
 
-  const accounts = await listMailAccounts();
+  const [accounts, navigation, threadPage] = await Promise.all([
+    listMailAccounts(),
+    listMailboxNavigation(),
+    listMailboxThreads({ view: "inbox", limit: MAILBOX_PAGE_SIZE }),
+  ]);
+  const initialPage = toMailboxPageView(threadPage, authenticated.owner);
   const attention = accounts.filter(
     (account) => account.status === "needs_reauth" || account.status === "error",
   );
 
   return (
-    <main className="min-h-full bg-surface-2 px-6 py-12 text-foreground">
-      <div className="mx-auto max-w-4xl">
+    <main className="min-h-full bg-surface-2 px-4 py-8 text-foreground sm:px-6 sm:py-12">
+      <div className="mx-auto max-w-6xl">
         <header className="flex flex-wrap items-end justify-between gap-4 border-b border-border pb-6">
           <div>
             <p className="text-xs font-semibold uppercase tracking-[0.22em] text-accent">
@@ -75,16 +86,16 @@ export default async function HomePage() {
           </Alert>
         ) : null}
 
-        <div className="mt-8">
-          <UnifiedInbox
-            accounts={accounts.map((account) => ({
-              id: account.id,
-              displayName: account.displayName,
-              address: account.address,
-              iconColor: account.iconColor,
-            }))}
-          />
-        </div>
+        <Mailbox
+          accounts={accounts.map((account) => ({
+            id: account.id,
+            displayName: account.displayName,
+            address: account.address,
+            iconColor: account.iconColor,
+          }))}
+          navigation={navigation}
+          initialPage={initialPage}
+        />
       </div>
     </main>
   );

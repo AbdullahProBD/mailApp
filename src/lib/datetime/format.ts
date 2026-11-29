@@ -101,6 +101,27 @@ export function formatDate(value: Date | number, options: DateFormatOptions): st
   return `${day} ${month} ${year}`;
 }
 
+/**
+ * Compact mailbox timestamp: the clock time for today, otherwise the date.
+ *
+ * The comparison uses the owner's zone, so a message just after local midnight
+ * is not labelled with yesterday's clock time.
+ */
+export function formatMailboxTimestamp(
+  value: Date | number,
+  options: TimeFormatOptions & { now?: Date | number },
+): string {
+  const now = options.now ?? Date.now();
+  const dateOptions: DateFormatOptions = { timeZone: options.timeZone };
+  if (options.locale !== undefined) dateOptions.locale = options.locale;
+  const day = (instant: Date | number): string =>
+    formatDate(instant, { ...dateOptions, dateStyle: "medium" });
+  if (day(value) === day(now)) {
+    return formatTime(value, options);
+  }
+  return day(value);
+}
+
 /** Renders just the month name, e.g. "November". */
 export function formatMonth(
   value: Date | number,

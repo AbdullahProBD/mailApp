@@ -8,7 +8,14 @@ import { getKeyring } from "../src/lib/crypto/keys";
 import type { Database } from "../src/lib/db/client";
 import { applyMigrations, loadMigrations } from "../src/lib/db/migrate";
 import { createPostgresMigrationTarget } from "../src/lib/db/migration-target";
-import { contacts, folders, messages, savedSearches, templates } from "../src/lib/db/schema";
+import {
+  contacts,
+  folders,
+  messages,
+  savedSearches,
+  templates,
+  threads,
+} from "../src/lib/db/schema";
 import { getServerEnv } from "../src/lib/env";
 import {
   appendAuditEntry,
@@ -86,10 +93,25 @@ export async function seed(db: Database, ownerEmail: string): Promise<void> {
       .returning();
 
     const inbox = inboxRows[0];
+    const threadRows = await db
+      .insert(threads)
+      .values({
+        accountId: account.id,
+        providerThreadId: "seed-welcome-thread",
+        subject: SEED_SUBJECT,
+        snippet: "This message and its body are encrypted at rest.",
+        lastMessageAt: new Date(),
+        messageCount: 1,
+        isRead: false,
+      })
+      .onConflictDoNothing({ target: [threads.accountId, threads.providerThreadId] })
+      .returning();
+    const thread = threadRows[0];
     const messageRows = await db
       .insert(messages)
       .values({
         accountId: account.id,
+        threadId: thread?.id ?? null,
         folderId: inbox?.id ?? null,
         providerMessageId: "seed-welcome-1",
         fromAddress: "hello@mailapp.local",
