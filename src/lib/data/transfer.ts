@@ -14,6 +14,8 @@ import {
   readingPreferencesSchema,
   schedulingPreferencesSchema,
 } from "@/lib/settings/preferences";
+import { MAX_SIGNATURES, signatureInputSchema } from "@/lib/signatures/signatures";
+import { templateInputSchema } from "@/lib/templates/templates";
 
 /**
  * Portable export/import format for owner data. Credentials, OAuth tokens and
@@ -78,6 +80,19 @@ export const accountTransferSchema = z.object({
   syncIntervalMinutes: z.int().min(1).max(1440),
 });
 
+export const signatureTransferSchema = z.object({
+  name: signatureInputSchema.shape.name,
+  bodyHtml: signatureInputSchema.shape.bodyHtml,
+  isDefault: z.boolean(),
+});
+
+export const templateTransferSchema = z.object({
+  name: templateInputSchema.shape.name,
+  subject: templateInputSchema.shape.subject,
+  bodyHtml: templateInputSchema.shape.bodyHtml,
+  bodyText: templateInputSchema.shape.bodyText,
+});
+
 export const dataExportSchema = z.object({
   format: z.literal(DATA_EXPORT_FORMAT),
   version: z.literal(DATA_EXPORT_VERSION),
@@ -85,6 +100,8 @@ export const dataExportSchema = z.object({
   settings: exportSettingsSchema,
   labels: z.array(labelTransferSchema).max(200),
   rules: z.array(ruleTransferSchema).max(100),
+  signatures: z.array(signatureTransferSchema).max(MAX_SIGNATURES).default([]),
+  templates: z.array(templateTransferSchema).max(200).default([]),
   accounts: z.array(accountTransferSchema).max(50).default([]),
 });
 
@@ -92,4 +109,6 @@ export type DataExport = z.infer<typeof dataExportSchema>;
 export type ExportSettings = z.infer<typeof exportSettingsSchema>;
 export type LabelTransfer = z.infer<typeof labelTransferSchema>;
 export type RuleTransfer = z.infer<typeof ruleTransferSchema>;
+export type SignatureTransfer = z.infer<typeof signatureTransferSchema>;
+export type TemplateTransfer = z.infer<typeof templateTransferSchema>;
 export type AccountTransfer = z.infer<typeof accountTransferSchema>;

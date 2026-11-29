@@ -1,5 +1,7 @@
 import "server-only";
 
+import { and, eq, isNull } from "drizzle-orm";
+
 import { getDb, type DbExecutor } from "@/lib/db/client";
 import {
   calendarEvents,
@@ -9,8 +11,8 @@ import {
   notes,
   rules,
   savedSearches,
-  signatures,
-  templates,
+  signatures as signatureTable,
+  templates as templateTable,
 } from "@/lib/db/schema";
 import {
   DATA_EXPORT_FORMAT,
@@ -20,6 +22,7 @@ import {
 } from "@/lib/data/transfer";
 import { isSupportedTimeZone } from "@/lib/datetime/timezone";
 import type { RuleAction } from "@/lib/rules/rules";
+import { extractTemplateVariables } from "@/lib/templates/templates";
 import { createLabel, listLabels } from "@/server/repositories/labels.repository";
 import { listMailAccounts } from "@/server/repositories/mail-accounts.repository";
 import {
@@ -27,6 +30,8 @@ import {
   updateOwnerProfile,
 } from "@/server/repositories/owner-profile.repository";
 import { createRule, listRules } from "@/server/repositories/rules.repository";
+import { listSignatures } from "@/server/repositories/signatures.repository";
+import { listTemplates } from "@/server/repositories/templates.repository";
 
 /** Builds a portable snapshot without credentials, tokens or cached mail. */
 export async function buildOwnerDataExport(
@@ -34,10 +39,12 @@ export async function buildOwnerDataExport(
   db: DbExecutor = getDb(),
 ): Promise<DataExport> {
   const owner = await requireOwnerProfile(db);
-  const [labelRows, ruleRows, accounts] = await Promise.all([
+  const [labelRows, ruleRows, accounts, signatureList, templateList] = await Promise.all([
     listLabels(db),
     listRules(db),
     listMailAccounts(db),
+    listSignatures(db),
+    listTemplates(db),
   ]);
 
   const labelNames = new Map(labelRows.map((label) => [label.id, label.name]));
@@ -91,6 +98,17 @@ export async function buildOwnerDataExport(
           : { type: action.type },
       ),
     })),
+    signatures: signatureList.map((signature) => ({
+      name: signature.name,
+      bodyHtml: signature.bodyHtml,
+      isDefault: signature.isDefault,
+    })),
+    templates: templateList.map((template) => ({
+      name: template.name,
+      subject: template.subject,
+      bodyHtml: template.bodyHtml,
+      bodyText: template.bodyText,
+    })),
     accounts: accounts.map((account) => ({
       address: account.address,
       displayName: account.displayName,
@@ -107,6 +125,10 @@ export interface ImportSummary {
   labelsSkipped: number;
   rulesAdded: number;
   rulesSkipped: number;
+  signaturesAdded: number;
+  signaturesSkipped: number;
+  templatesAdded: number;
+  templatesSkipped: number;
   settingsApplied: boolean;
 }
 
@@ -153,6 +175,65 @@ export async function importOwnerData(
       }
       labelIds.set(key, created.label.id);
       labelsAdded += 1;
+    }
+
+    const existingSignatures = await tx
+      .select({ name: signatureTable.name, isDefault: signatureTable.isDefault })
+      .from(signatureTable)
+      .where(isNull(signatureTable.accountId));
+    const signatureNames = new Set(
+      existingSignatures.map((signature) => signature.name.toLowerCase()),
+    );
+    let hasDefaultSignature = existingSignatures.some((signature) => signature.isDefault);
+    let signaturesAdded = 0;
+    let signaturesSkipped = 0;
+    for (const signature of data.signatures) {
+      const key = signature.name.toLowerCase();
+      if (signatureNames.has(key)) {
+        signaturesSkipped += 1;
+        continue;
+      }
+      const makeDefault = signature.isDefault || !hasDefaultSignature;
+      if (makeDefault) {
+        await tx
+          .update(signatureTable)
+          .set({ isDefault: false })
+          .where(and(isNull(signatureTable.accountId), eq(signatureTable.isDefault, true)));
+      }
+      await tx.insert(signatureTable).values({
+        name: signature.name,
+        bodyHtml: signature.bodyHtml,
+        isDefault: makeDefault,
+      });
+      signatureNames.add(key);
+      signaturesAdded += 1;
+      if (makeDefault) hasDefaultSignature = true;
+    }
+
+    const existingTemplates = await tx.select({ name: templateTable.name }).from(templateTable);
+    const templateNames = new Set(existingTemplates.map((template) => template.name.toLowerCase()));
+    let templatesAdded = 0;
+    let templatesSkipped = 0;
+    for (const template of data.templates) {
+      const key = template.name.toLowerCase();
+      if (templateNames.has(key)) {
+        templatesSkipped += 1;
+        continue;
+      }
+      const variables = extractTemplateVariables(
+        template.subject,
+        template.bodyHtml,
+        template.bodyText,
+      );
+      await tx.insert(templateTable).values({
+        name: template.name,
+        subject: template.subject,
+        bodyHtml: template.bodyHtml,
+        bodyText: template.bodyText,
+        variables,
+      });
+      templateNames.add(key);
+      templatesAdded += 1;
     }
 
     const existingRules = await listRules(tx);
@@ -224,7 +305,17 @@ export async function importOwnerData(
       },
       tx,
     );
-    return { labelsAdded, labelsSkipped, rulesAdded, rulesSkipped, settingsApplied: true };
+    return {
+      labelsAdded,
+      labelsSkipped,
+      rulesAdded,
+      rulesSkipped,
+      signaturesAdded,
+      signaturesSkipped,
+      templatesAdded,
+      templatesSkipped,
+      settingsApplied: true,
+    };
   });
 }
 
@@ -237,8 +328,8 @@ export async function deleteAllOwnerData(db: DbExecutor = getDb()): Promise<void
     await tx.delete(mailAccounts);
     await tx.delete(labels);
     await tx.delete(rules);
-    await tx.delete(signatures);
-    await tx.delete(templates);
+    await tx.delete(signatureTable);
+    await tx.delete(templateTable);
     await tx.delete(notes);
     await tx.delete(contacts);
     await tx.delete(calendarEvents);

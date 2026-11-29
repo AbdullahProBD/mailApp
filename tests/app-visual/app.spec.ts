@@ -97,6 +97,40 @@ test("owner setup and authenticated screens", async ({ page }) => {
   await expect(page.getByRole("heading", { name: /Verify it/ })).toBeVisible();
   await expect(page).toHaveScreenshot("settings-accounts.png", { fullPage: true });
 
+  await page.getByRole("link", { name: "Signatures" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Signatures", exact: true, level: 1 }),
+  ).toBeVisible();
+  await expect(page.getByText("No signatures yet.")).toBeVisible();
+  await page.getByRole("button", { name: "New signature" }).click();
+  await page.getByLabel("Name").fill("Regards");
+  await page.getByRole("textbox", { name: "Signature body" }).fill("Kind regards, Owner");
+  await page.getByRole("button", { name: "Save signature" }).click();
+  await expect(page.getByRole("status")).toContainText("Signature created.");
+  await expect(page.getByRole("listitem").getByText("Regards", { exact: true })).toBeVisible();
+  await expect(page).toHaveScreenshot("settings-signatures.png", { fullPage: true });
+  await page.getByRole("button", { name: "Delete Regards" }).click();
+  await page.getByRole("button", { name: "Delete signature" }).click();
+  await expect(page.getByText("No signatures yet.")).toBeVisible();
+
+  await page.getByRole("link", { name: "Templates" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Templates", exact: true, level: 1 }),
+  ).toBeVisible();
+  await expect(page.getByText("No templates yet.")).toBeVisible();
+  await page.getByRole("button", { name: "New template" }).click();
+  await page.getByLabel("Name").fill("Welcome");
+  await page.getByLabel("Subject").fill("Hello {{name}}");
+  await page.getByRole("textbox", { name: "Template body" }).fill("Welcome {{name}}.");
+  await page.getByRole("button", { name: "Save template" }).click();
+  await expect(page.getByRole("status")).toContainText("Template created.");
+  await expect(page.getByRole("listitem").getByText("Welcome", { exact: true })).toBeVisible();
+  await expect(page.getByRole("listitem").getByText("{{name}}", { exact: true })).toBeVisible();
+  await expect(page).toHaveScreenshot("settings-templates.png", { fullPage: true });
+  await page.getByRole("button", { name: "Delete Welcome" }).click();
+  await page.getByRole("button", { name: "Delete template" }).click();
+  await expect(page.getByText("No templates yet.")).toBeVisible();
+
   await page.getByRole("link", { name: "Time & formats" }).click();
   await expect(page.getByRole("heading", { name: "Time & formats" })).toBeVisible();
   await expect(page.getByRole("radio", { name: /24-hour/ })).toBeChecked();
