@@ -82,6 +82,14 @@ import {
   listLabels,
   updateLabel,
 } from "@/server/repositories/labels.repository";
+import {
+  createRule,
+  deleteRule,
+  listRules,
+  moveRule,
+  setRuleEnabled,
+  updateRule,
+} from "@/server/repositories/rules.repository";
 
 const HMAC = (seed: string): string => seed.repeat(64).slice(0, 64);
 
@@ -802,5 +810,111 @@ describe("label repository", () => {
     expect(await deleteLabel(parent.label.id, database.db)).toBe(true);
     const remaining = await listLabels(database.db);
     expect(remaining.find((label) => label.id === child.label.id)?.parentId).toBeNull();
+  });
+});
+
+describe("rule repository", () => {
+  it("creates rules and rejects label actions pointing at missing labels", async () => {
+    const label = await createLabel({ name: "Rule receipts" }, database.db);
+    expect(label.ok).toBe(true);
+    if (!label.ok) return;
+
+    const created = await createRule(
+      {
+        name: "File receipts",
+        enabled: true,
+        match: "any",
+        stopProcessing: true,
+        conditions: [
+          { field: "subject", operator: "contains", value: "receipt" },
+          { field: "has_attachment", operator: "is", value: true },
+        ],
+        actions: [{ type: "add_label", labelId: label.label.id }, { type: "mark_read" }],
+      },
+      database.db,
+    );
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    expect(created.rule.match).toBe("any");
+    expect(created.rule.stopProcessing).toBe(true);
+    expect(created.rule.conditions).toHaveLength(2);
+    expect(created.rule.actions).toHaveLength(2);
+
+    const listed = await listRules(database.db);
+    expect(listed.find((rule) => rule.id === created.rule.id)?.name).toBe("File receipts");
+
+    const missing = await createRule(
+      {
+        name: "Broken label rule",
+        enabled: true,
+        match: "all",
+        stopProcessing: false,
+        conditions: [{ field: "from", operator: "contains", value: "bank" }],
+        actions: [{ type: "move_to_label", labelId: randomUUID() }],
+      },
+      database.db,
+    );
+    expect(missing).toEqual({ ok: false, error: "missing-label" });
+  });
+
+  it("updates, toggles, reorders and deletes rules", async () => {
+    const first = await createRule(
+      {
+        name: "First rule",
+        enabled: true,
+        match: "all",
+        stopProcessing: false,
+        conditions: [{ field: "from", operator: "contains", value: "alpha" }],
+        actions: [{ type: "star" }],
+      },
+      database.db,
+    );
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+
+    const second = await createRule(
+      {
+        name: "Second rule",
+        enabled: true,
+        match: "all",
+        stopProcessing: false,
+        conditions: [{ field: "to", operator: "ends_with", value: "@example.com" }],
+        actions: [{ type: "archive" }],
+      },
+      database.db,
+    );
+    expect(second.ok).toBe(true);
+    if (!second.ok) return;
+
+    const updated = await updateRule(
+      first.rule.id,
+      {
+        name: "First rule renamed",
+        enabled: true,
+        match: "all",
+        stopProcessing: false,
+        conditions: [{ field: "body", operator: "equals", value: "invoice" }],
+        actions: [{ type: "mark_spam" }],
+      },
+      database.db,
+    );
+    expect(updated.ok).toBe(true);
+    if (!updated.ok) return;
+    expect(updated.rule.name).toBe("First rule renamed");
+    expect(updated.rule.actions).toEqual([{ type: "mark_spam" }]);
+
+    expect(await setRuleEnabled(first.rule.id, false, database.db)).toBe(true);
+    expect((await listRules(database.db)).find((rule) => rule.id === first.rule.id)?.enabled).toBe(
+      false,
+    );
+
+    expect(await moveRule(second.rule.id, "up", database.db)).toBe(true);
+    const ordered = await listRules(database.db);
+    expect(ordered.findIndex((rule) => rule.id === second.rule.id)).toBeLessThan(
+      ordered.findIndex((rule) => rule.id === first.rule.id),
+    );
+
+    expect(await deleteRule(first.rule.id, database.db)).toBe(true);
+    expect(await deleteRule(first.rule.id, database.db)).toBe(false);
   });
 });

@@ -147,6 +147,24 @@ test("owner setup and authenticated screens", async ({ page }) => {
   await page.getByRole("button", { name: "Delete label" }).click();
   await expect(page.getByText("No labels yet.")).toBeVisible();
 
+  await page.getByRole("link", { name: "Rules & filters" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Rules & filters", exact: true, level: 1 }),
+  ).toBeVisible();
+  await expect(page.getByText("No rules yet.")).toBeVisible();
+  await page.getByRole("button", { name: "New rule" }).click();
+  await page.getByLabel("Rule name").fill("Newsletters");
+  await page.getByLabel("Condition value").fill("newsletter");
+  await page.getByRole("button", { name: "Save rule" }).click();
+  await expect(page.getByRole("status")).toContainText("Rule created.");
+  await expect(page.getByRole("listitem").getByText("Newsletters", { exact: true })).toBeVisible();
+  await expect(page).toHaveScreenshot("settings-rules.png", { fullPage: true });
+  await page.getByRole("switch", { name: "Pause Newsletters" }).click();
+  await expect(page.getByRole("status")).toContainText("Rule paused.");
+  await page.getByRole("button", { name: "Delete Newsletters" }).click();
+  await page.getByRole("button", { name: "Delete rule" }).click();
+  await expect(page.getByText("No rules yet.")).toBeVisible();
+
   await page.getByRole("link", { name: "Inbox" }).click();
   await expect(page.getByRole("heading", { name: "Your inbox" })).toBeVisible();
   await page.getByRole("button", { name: "Sign out", exact: true }).click();

@@ -72,6 +72,13 @@ timeout` with friendly messages; raw server responses never reach the UI or logs
   rejection, self/cycle prevention and child promotion when a parent is deleted.
   Writes are origin-checked, owner-only, rate-limited and audited. Provider
   folders will join this page with the Phase 6 mail engine.
+- **Rules and filters** (`/settings/rules`): create, edit, pause, reorder and
+  delete rules with 1–10 conditions (from, to, cc, subject, body or attachment)
+  and 1–10 actions (label add/remove/move plus star, read state, archive, delete
+  and spam). Rules support "match all/any" and "stop processing", and every write
+  validates label references in the repository. Migration
+  `0015_rule_matching.sql` adds the match mode and JSON/array shape checks. The
+  matching executor arrives with the Phase 6 sync service.
 - **v2 time rule**: `src/lib/datetime/format.ts` is the only UI time formatter
   (`formatTime`, `formatDateTime`, `formatDate`, `formatMonthYear`), always minute
   precision. An ESLint rule rejects `Intl.DateTimeFormat` and locale methods in UI
@@ -109,17 +116,19 @@ timeout` with friendly messages; raw server responses never reach the UI or logs
   mail engine and provider APIs.
 - **Per-account send-as aliases and signatures** are schema-ready
   (`signature_id`) but the management UI lands with the composer.
-- **The wider settings area** (Rules and filters, Keyboard shortcuts, Data and
-  privacy, About) is not built yet; Security, Accounts, Time & formats, General,
-  Reading, Composing, Notifications, Scheduling and Labels & folders are live.
-  The browser-push preference is stored, but delivery needs the notification
-  service that arrives with the mail engine.
+- **The wider settings area** (Keyboard shortcuts, Data and privacy, About) is
+  not built yet; Security, Accounts, Time & formats, General, Reading, Composing,
+  Notifications, Scheduling, Rules & filters and Labels & folders are live. Rule
+  execution waits for the Phase 6 sync engine. The browser-push preference is
+  stored, but delivery needs the notification service that arrives with the mail
+  engine.
 - **Connection tests accept an arbitrary host/port** (TLS-verified). A full SSRF
   guard (private-range block, DNS re-resolution) is part of Phase 10 hardening;
   today the deployment target is serverless with no private network reachability.
 - Automated tests cover the pure mapping, encryption/tamper, repository updates,
   migration constraints, OAuth PKCE/URL/profile parsing, icon re-encoding and
   rejection (text, SVG, empty, oversized), date ordering, zone validation,
-  settings preference schemas/persistence, label CRUD and nesting, and the full
-  account settings journey; a live IMAP/SMTP test server (GreenMail/Dovecot) is
-  still needed for a true end-to-end connect test in CI.
+  settings preference schemas/persistence, label CRUD and nesting, rule CRUD,
+  label-reference validation and reordering, and the full account settings
+  journey; a live IMAP/SMTP test server (GreenMail/Dovecot) is still needed for a
+  true end-to-end connect test in CI.
