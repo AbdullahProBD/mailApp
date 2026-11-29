@@ -13,6 +13,13 @@ import {
   readingPreferencesSchema,
   schedulingPreferencesSchema,
 } from "@/lib/settings/preferences";
+import {
+  SHORTCUT_ACTION_IDS,
+  findShortcutConflict,
+  isReservedBinding,
+  resolveShortcutBindings,
+  shortcutOverridesSchema,
+} from "@/lib/settings/shortcuts";
 import { appendAuditEntry } from "@/server/repositories/audit-log.repository";
 import { updateOwnerProfile } from "@/server/repositories/owner-profile.repository";
 import { SENDER_PROVIDER_KINDS } from "@/server/repositories/mail-sender-providers.repository";
@@ -306,5 +313,42 @@ export async function updateSchedulingSettingsAction(input: unknown) {
     targetId: authenticated.owner.id,
   });
   revalidatePath("/settings/scheduling");
+  return { ok: true as const };
+}
+
+/** Keyboard shortcut bindings; rejects conflicts and browser-reserved keys. */
+export async function updateKeyboardShortcutsAction(input: unknown) {
+  if (!(await validateMutation())) return { ok: false as const, error: "invalid" as const };
+
+  const parsed = shortcutOverridesSchema.safeParse(input);
+  if (!parsed.success) return { ok: false as const, error: "invalid" as const };
+
+  const bindings = resolveShortcutBindings(parsed.data);
+  for (const action of SHORTCUT_ACTION_IDS) {
+    if (isReservedBinding(bindings[action])) {
+      return { ok: false as const, error: "reserved" as const, action };
+    }
+    const conflict = findShortcutConflict(bindings, action);
+    if (conflict) {
+      return {
+        ok: false as const,
+        error: "conflict" as const,
+        action,
+        conflict,
+      };
+    }
+  }
+
+  const authenticated = await getOwner();
+  if (!authenticated) return { ok: false as const, error: "unauthorized" as const };
+
+  await updateOwnerProfile(authenticated.owner.id, { keybindings: bindings });
+  await appendAuditEntry({
+    action: "settings.shortcuts.updated",
+    actor: "owner",
+    targetType: "owner_profile",
+    targetId: authenticated.owner.id,
+  });
+  revalidatePath("/settings/shortcuts");
   return { ok: true as const };
 }

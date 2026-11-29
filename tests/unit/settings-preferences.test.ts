@@ -7,6 +7,15 @@ import {
   readingPreferencesSchema,
   schedulingPreferencesSchema,
 } from "@/lib/settings/preferences";
+import {
+  DEFAULT_SHORTCUT_BINDINGS,
+  bindingFromKeyEvent,
+  findShortcutConflict,
+  formatBinding,
+  isReservedBinding,
+  resolveShortcutBindings,
+  shortcutOverridesSchema,
+} from "@/lib/settings/shortcuts";
 
 describe("general preferences", () => {
   const valid = {
@@ -143,5 +152,50 @@ describe("scheduling preferences", () => {
       schedulingPreferencesSchema.parse({ ...base, lateSendThresholdMinutes: -1 }),
     ).toThrow();
     expect(() => schedulingPreferencesSchema.parse({ ...base, maxBatchSize: 501 })).toThrow();
+  });
+});
+
+describe("keyboard shortcuts", () => {
+  it("accepts canonical bindings and rejects malformed ones", () => {
+    expect(shortcutOverridesSchema.parse({ compose: "mod+shift+c" })).toEqual({
+      compose: "mod+shift+c",
+    });
+    expect(shortcutOverridesSchema.parse({ archive: "shift+e", delete: "#" })).toBeDefined();
+    expect(() => shortcutOverridesSchema.parse({ compose: "CTRL+C" })).toThrow();
+    expect(() => shortcutOverridesSchema.parse({ compose: "ctrl+c" })).toThrow();
+    expect(() => shortcutOverridesSchema.parse({ compose: "shift+shift+c" })).toThrow();
+    expect(() => shortcutOverridesSchema.parse({ compose: "mod+notarealkey" })).toThrow();
+  });
+
+  it("merges overrides over defaults and ignores malformed stored data", () => {
+    const merged = resolveShortcutBindings({ compose: "alt+c" });
+    expect(merged.compose).toBe("alt+c");
+    expect(merged.reply).toBe(DEFAULT_SHORTCUT_BINDINGS.reply);
+
+    expect(resolveShortcutBindings({ compose: "nope" })).toEqual(DEFAULT_SHORTCUT_BINDINGS);
+    expect(resolveShortcutBindings(null)).toEqual(DEFAULT_SHORTCUT_BINDINGS);
+  });
+
+  it("builds canonical bindings from key events", () => {
+    const base = { ctrlKey: false, metaKey: false, altKey: false, shiftKey: false };
+    expect(bindingFromKeyEvent({ ...base, key: "c" })).toBe("c");
+    expect(bindingFromKeyEvent({ ...base, key: "C", shiftKey: true })).toBe("shift+c");
+    expect(bindingFromKeyEvent({ ...base, key: "k", metaKey: true })).toBe("mod+k");
+    expect(bindingFromKeyEvent({ ...base, key: "?", shiftKey: true })).toBe("?");
+    expect(bindingFromKeyEvent({ ...base, key: "Enter" })).toBe("enter");
+    expect(bindingFromKeyEvent({ ...base, key: "Escape" })).toBeNull();
+    expect(bindingFromKeyEvent({ ...base, key: "Shift", shiftKey: true })).toBeNull();
+    expect(bindingFromKeyEvent({ ...base, key: "Tab" })).toBeNull();
+  });
+
+  it("formats bindings and detects conflicts and reserved combinations", () => {
+    expect(formatBinding("mod+shift+i", false)).toBe("Ctrl+Shift+I");
+    expect(formatBinding("mod+shift+i", true)).toBe("⌘⇧I");
+    expect(isReservedBinding("mod+r")).toBe(true);
+    expect(isReservedBinding("mod+k")).toBe(false);
+
+    const bindings = { ...DEFAULT_SHORTCUT_BINDINGS, reply: "c" };
+    expect(findShortcutConflict(bindings, "reply")).toBe("compose");
+    expect(findShortcutConflict(DEFAULT_SHORTCUT_BINDINGS, "reply")).toBeNull();
   });
 });

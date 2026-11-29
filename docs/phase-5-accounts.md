@@ -79,6 +79,13 @@ timeout` with friendly messages; raw server responses never reach the UI or logs
   validates label references in the repository. Migration
   `0015_rule_matching.sql` adds the match mode and JSON/array shape checks. The
   matching executor arrives with the Phase 6 sync service.
+- **Keyboard shortcuts** (`/settings/shortcuts`): 14 mail and navigation actions
+  with sensible defaults, per-action rebinding by pressing a combination,
+  conflict detection, browser-reserved combination rejection, per-action and
+  full reset. Bindings are canonical `mod+shift+key` strings stored as a JSON
+  object (migration `0016_keyboard_shortcuts.sql`) and merged over defaults, and
+  macOS renders symbols while other platforms show `Ctrl`. The key handler that
+  uses these bindings lands with the Phase 6 mailbox UI.
 - **v2 time rule**: `src/lib/datetime/format.ts` is the only UI time formatter
   (`formatTime`, `formatDateTime`, `formatDate`, `formatMonthYear`), always minute
   precision. An ESLint rule rejects `Intl.DateTimeFormat` and locale methods in UI
@@ -116,12 +123,12 @@ timeout` with friendly messages; raw server responses never reach the UI or logs
   mail engine and provider APIs.
 - **Per-account send-as aliases and signatures** are schema-ready
   (`signature_id`) but the management UI lands with the composer.
-- **The wider settings area** (Keyboard shortcuts, Data and privacy, About) is
-  not built yet; Security, Accounts, Time & formats, General, Reading, Composing,
-  Notifications, Scheduling, Rules & filters and Labels & folders are live. Rule
-  execution waits for the Phase 6 sync engine. The browser-push preference is
-  stored, but delivery needs the notification service that arrives with the mail
-  engine.
+- **The wider settings area** (Data and privacy, About) is not built yet;
+  Security, Accounts, Time & formats, General, Reading, Composing, Notifications,
+  Scheduling, Rules & filters, Labels & folders and Keyboard shortcuts are live.
+  Rule execution and shortcut handling wait for the Phase 6 mailbox UI. The
+  browser-push preference is stored, but delivery needs the notification service
+  that arrives with the mail engine.
 - **Connection tests accept an arbitrary host/port** (TLS-verified). A full SSRF
   guard (private-range block, DNS re-resolution) is part of Phase 10 hardening;
   today the deployment target is serverless with no private network reachability.
@@ -129,6 +136,6 @@ timeout` with friendly messages; raw server responses never reach the UI or logs
   migration constraints, OAuth PKCE/URL/profile parsing, icon re-encoding and
   rejection (text, SVG, empty, oversized), date ordering, zone validation,
   settings preference schemas/persistence, label CRUD and nesting, rule CRUD,
-  label-reference validation and reordering, and the full account settings
-  journey; a live IMAP/SMTP test server (GreenMail/Dovecot) is still needed for a
-  true end-to-end connect test in CI.
+  label-reference validation and reordering, shortcut validation/conflicts and
+  the full account settings journey; a live IMAP/SMTP test server
+  (GreenMail/Dovecot) is still needed for a true end-to-end connect test in CI.
