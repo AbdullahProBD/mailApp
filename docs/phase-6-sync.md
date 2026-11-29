@@ -1,7 +1,8 @@
 # Phase 6 — Sync foundation
 
-Status: IMAP header sync, per-account health and manual resync are implemented.
-Bodies, attachments, Gmail/Graph APIs, scheduled sync and the message list follow.
+Status: IMAP header sync, per-account health, manual resync and the thread list
+with folder navigation are implemented (`docs/phase-6-reading.md`). Bodies,
+attachments, Gmail/Graph APIs, scheduled sync and the reader follow.
 
 ## What was built
 
@@ -45,8 +46,9 @@ Bodies, attachments, Gmail/Graph APIs, scheduled sync and the message list follo
 - **Gmail and Microsoft Graph APIs.** OAuth accounts currently report that IMAP
   app-password credentials are required; OAuth-based sync needs provider API
   clients and token refresh using the stored refresh token.
-- **Message bodies, attachments, reader and message list.** Phase 6 continues
-  with the reading surface, sanitizer and lazy body cache.
+- **Message bodies, attachments and the reader.** The thread list is implemented
+  in `docs/phase-6-reading.md`; the sanitizer, conversation view and lazy body
+  cache continue Phase 6.
 - **Scheduled/background sync and provider push webhooks.** The cron dispatcher
   will call the same sync service; subscriptions and signature verification come
   with the API providers.
@@ -58,6 +60,6 @@ Bodies, attachments, Gmail/Graph APIs, scheduled sync and the message list follo
 ## Tests
 
 - Lease claim contention, success, backoff and status listing.
-- Folder/message upsert idempotency and thread aggregates.
+- Folder/message upsert idempotency, thread aggregates and latest-subject refresh.
 - Sync service success, idempotent repeat, timeout failure, missing account and
   OAuth-only `needs_reauth`.
