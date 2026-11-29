@@ -11,7 +11,8 @@ export type SettingsSection =
   | "composing"
   | "notifications"
   | "scheduling"
-  | "labels";
+  | "labels"
+  | "rules";
 
 const SECTIONS: ReadonlyArray<{ id: SettingsSection; href: string; label: string }> = [
   { id: "general", href: "/settings/general", label: "General" },
@@ -21,6 +22,7 @@ const SECTIONS: ReadonlyArray<{ id: SettingsSection; href: string; label: string
   { id: "composing", href: "/settings/composing", label: "Composing" },
   { id: "notifications", href: "/settings/notifications", label: "Notifications" },
   { id: "scheduling", href: "/settings/scheduling", label: "Scheduling" },
+  { id: "rules", href: "/settings/rules", label: "Rules & filters" },
   { id: "labels", href: "/settings/labels", label: "Labels & folders" },
   { id: "security", href: "/settings", label: "Security" },
 ];

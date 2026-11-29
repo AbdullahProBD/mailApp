@@ -468,6 +468,7 @@ export const rules = pgTable(
     name: text("name").notNull(),
     enabled: boolean("enabled").notNull().default(true),
     priority: integer("priority").notNull().default(0),
+    matchMode: text("match_mode").notNull().default("all"),
     conditions: jsonb("conditions").notNull(),
     actions: jsonb("actions").notNull(),
     stopProcessing: boolean("stop_processing").notNull().default(false),
