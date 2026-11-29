@@ -7,6 +7,7 @@ import { Avatar } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { NotesEditor } from "@/components/ui/notes-editor";
 import { Resizable } from "@/components/ui/resizable";
+import { ScrollArea } from "@/components/ui/scroll-area";
 import { SwipeableRow } from "@/components/ui/swipeable-row";
 
 const meta = {
@@ -87,6 +88,30 @@ export const SwipeActions: Story = {
           </Badge>
         </div>
       </SwipeableRow>
+    </div>
+  ),
+};
+
+export const ScrollAreaStory: Story = {
+  name: "Scroll Area",
+  render: () => (
+    <div className="story-stack">
+      <p className="story-label">Scrollable folder list (keyboard scrollable)</p>
+      <div style={{ maxWidth: "18rem" }}>
+        <ScrollArea label="Folder list" className="h-40">
+          <ul className="space-y-1.5">
+            {Array.from({ length: 12 }, (_, index) => (
+              <li
+                key={index}
+                data-testid={`scroll-item-${String(index)}`}
+                className="rounded-md px-2 py-1.5 hover:bg-surface-2"
+              >
+                Folder {String(index + 1)}
+              </li>
+            ))}
+          </ul>
+        </ScrollArea>
+      </div>
     </div>
   ),
 };

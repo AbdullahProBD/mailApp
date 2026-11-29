@@ -12,6 +12,8 @@ export interface SelectOption {
   disabled?: boolean;
   /** Plain text used for first-letter type-ahead. */
   searchText?: string;
+  /** Optional group heading; options sharing a group render under it. */
+  group?: string;
 }
 
 export interface SelectProps {
@@ -26,10 +28,27 @@ export interface SelectProps {
   disabled?: boolean;
 }
 
+interface SelectRenderGroup {
+  name: string;
+  entries: { option: SelectOption; index: number }[];
+}
+
+/** Group options for rendering while keeping their original listbox order. */
+function groupSelectOptions(options: SelectOption[]): SelectRenderGroup[] {
+  const groups = new Map<string, SelectRenderGroup>();
+  options.forEach((option, index) => {
+    const name = option.group ?? "";
+    const group = groups.get(name);
+    if (group) group.entries.push({ option, index });
+    else groups.set(name, { name, entries: [{ option, index }] });
+  });
+  return Array.from(groups.values());
+}
+
 /**
  * A custom select: a button that opens a listbox. Supports arrow keys,
- * Home/End, Enter, Escape and first-letter type-ahead. Native `<select>` is
- * never used, so the visual is fully custom.
+ * Home/End, Enter, Escape, first-letter type-ahead and option groups.
+ * Native `<select>` is never used, so the visual is fully custom.
  */
 export function Select({
   value,
@@ -56,6 +75,7 @@ export function Select({
     : placeholder;
   // WCAG 2.5.3: the accessible name must contain the visible label text.
   const accessibleName = `${label}: ${visibleValue}`;
+  const renderGroups = groupSelectOptions(options);
 
   useEffect(() => {
     if (!open) return;
@@ -199,36 +219,47 @@ export function Select({
           {options.length === 0 ? (
             <p className="px-2 py-1.5 text-sm text-muted-foreground">No options</p>
           ) : (
-            options.map((option, index) => (
-              <button
-                key={option.value}
-                type="button"
-                role="option"
-                aria-selected={option.value === value}
-                data-select-index={index}
-                tabIndex={-1}
-                disabled={option.disabled}
-                onClick={() => {
-                  selectAt(index);
-                }}
-                className={cn(
-                  "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm transition-colors",
-                  "hover:bg-surface-2 focus-visible:bg-surface-2 focus-visible:outline-none",
-                  "disabled:cursor-not-allowed disabled:opacity-50",
-                  option.value === value && "bg-accent-soft text-accent-soft-foreground",
-                )}
-              >
-                {option.icon ? (
-                  <span aria-hidden="true" className="text-muted-foreground">
-                    <Icon name={option.icon} size={16} />
-                  </span>
-                ) : null}
-                <span className="flex-1 truncate">{option.label}</span>
-                {option.value === value ? (
-                  <Icon name="check" size={16} className="text-accent" />
-                ) : null}
-              </button>
-            ))
+            renderGroups.map((group) => {
+              const entries = group.entries.map(({ option, index }) => (
+                <button
+                  key={option.value}
+                  type="button"
+                  role="option"
+                  aria-selected={option.value === value}
+                  data-select-index={index}
+                  tabIndex={-1}
+                  disabled={option.disabled}
+                  onClick={() => {
+                    selectAt(index);
+                  }}
+                  className={cn(
+                    "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm transition-colors",
+                    "hover:bg-surface-2 focus-visible:bg-surface-2 focus-visible:outline-none",
+                    "disabled:cursor-not-allowed disabled:opacity-50",
+                    option.value === value && "bg-accent-soft text-accent-soft-foreground",
+                  )}
+                >
+                  {option.icon ? (
+                    <span aria-hidden="true" className="text-muted-foreground">
+                      <Icon name={option.icon} size={16} />
+                    </span>
+                  ) : null}
+                  <span className="flex-1 truncate">{option.label}</span>
+                  {option.value === value ? (
+                    <Icon name="check" size={16} className="text-accent" />
+                  ) : null}
+                </button>
+              ));
+              if (!group.name) return entries;
+              return (
+                <div key={group.name} role="group" aria-label={group.name}>
+                  <p className="px-2 py-1 text-2xs font-semibold uppercase tracking-wide text-muted-foreground">
+                    {group.name}
+                  </p>
+                  {entries}
+                </div>
+              );
+            })
           )}
         </div>
       ) : null}

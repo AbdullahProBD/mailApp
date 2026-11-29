@@ -9,12 +9,15 @@ import { appendAuditEntry } from "@/server/repositories/audit-log.repository";
 import {
   createMailAccount,
   deleteMailAccount,
+  getMailAccount,
   reorderMailAccounts,
   setDefaultSender,
   updateMailAccount,
 } from "@/server/repositories/mail-accounts.repository";
+import { upsertAccountIcon } from "@/server/repositories/account-icons.repository";
 import { getOwner, isOwnerStepUpFresh } from "@/server/services/auth.service";
 import { consumeDistributedRateLimit } from "@/server/services/rate-limit.service";
+import { ICON_ERROR_MESSAGES, processAccountIcon } from "@/server/services/account-icon.service";
 import {
   CONNECTION_ERROR_MESSAGES,
   testMailConnection,
@@ -235,4 +238,46 @@ export async function reorderMailAccountsAction(input: unknown) {
   await reorderMailAccounts(parsed.data.ids);
   revalidatePath("/settings/accounts");
   return { ok: true as const };
+}
+
+const iconUploadSchema = z.object({
+  accountId: z.uuid(),
+  file: z.instanceof(File),
+});
+
+/**
+ * Validates, re-encodes and stores an uploaded account icon. The original file
+ * never reaches storage: only the square WebP produced by sharp is stored.
+ */
+export async function uploadAccountIconAction(formData: FormData) {
+  const access = await guard({ stepUp: false, scope: "mail-account-icon", limit: 20 });
+  if (!access.ok) return { ok: false as const, ...(access.error ? { error: access.error } : {}) };
+
+  const parsed = iconUploadSchema.safeParse({
+    accountId: formData.get("accountId"),
+    file: formData.get("file"),
+  });
+  if (!parsed.success) {
+    return { ok: false as const, error: "Choose an image file to upload." };
+  }
+
+  const account = await getMailAccount(parsed.data.accountId);
+  if (!account) return { ok: false as const, error: "Account not found." };
+
+  const processed = await processAccountIcon(await parsed.data.file.arrayBuffer());
+  if (!processed.ok) {
+    return { ok: false as const, error: ICON_ERROR_MESSAGES[processed.error] };
+  }
+
+  const iconUrl = await upsertAccountIcon(parsed.data.accountId, processed);
+  await appendAuditEntry({
+    action: "mail.account.icon_uploaded",
+    actor: "owner",
+    targetType: "mail_account",
+    targetId: parsed.data.accountId,
+    metadata: { bytes: processed.bytes.length },
+  });
+  revalidatePath("/settings/accounts");
+  revalidatePath("/");
+  return { ok: true as const, iconUrl };
 }

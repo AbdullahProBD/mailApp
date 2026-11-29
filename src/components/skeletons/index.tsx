@@ -155,6 +155,49 @@ export function SettingsSkeleton() {
   );
 }
 
+/** Time zone and formats page: three labelled field rows. */
+export function TimeFormatsSkeleton() {
+  return (
+    <div
+      role="status"
+      aria-busy="true"
+      aria-label="Loading time and format settings"
+      className="rounded-xl border border-border bg-surface p-6"
+    >
+      <Skeleton className="h-4 w-40" />
+      <div className="mt-5 flex flex-col gap-5">
+        {Array.from({ length: 4 }, (_, row) => (
+          <div key={row} className="space-y-2">
+            <Skeleton className="h-3.5 w-32" />
+            <Skeleton className="h-9 w-full max-w-72 rounded-md" />
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/** Settings preference pages: two sections of labelled controls. */
+export function PreferencesSkeleton({ label = "Loading preferences" }: { label?: string }) {
+  return (
+    <div role="status" aria-busy="true" aria-label={label} className="flex flex-col gap-6">
+      {Array.from({ length: 2 }, (_, section) => (
+        <div key={section} className="rounded-xl border border-border bg-surface p-6">
+          <Skeleton className="h-4 w-36" />
+          <div className="mt-4 grid gap-4 sm:grid-cols-2">
+            {Array.from({ length: 4 }, (_, row) => (
+              <div key={row} className="space-y-2">
+                <Skeleton className="h-3.5 w-28" />
+                <Skeleton className="h-9 w-full rounded-md" />
+              </div>
+            ))}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 /** Calendar: header, weekday row, month grid. */
 export function CalendarSkeleton() {
   return (

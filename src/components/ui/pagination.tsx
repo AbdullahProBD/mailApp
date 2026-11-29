@@ -8,6 +8,11 @@ export interface PaginationProps {
   onPageChange: (page: number) => void;
   /** Number of page buttons to show either side of the current page. */
   siblingCount?: number;
+  /**
+   * Accessible name for the <nav> landmark. Several paginations can appear on
+   * one screen (for example a story matrix), and landmarks must be unique.
+   */
+  ariaLabel?: string;
   className?: string;
 }
 
@@ -16,6 +21,7 @@ export function Pagination({
   pageCount,
   onPageChange,
   siblingCount = 1,
+  ariaLabel = "Pagination",
   className,
 }: PaginationProps) {
   const safeCount = Math.max(1, pageCount);
@@ -24,7 +30,7 @@ export function Pagination({
     "inline-flex size-[var(--control-h-sm)] items-center justify-center rounded-md text-sm transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)] disabled:cursor-not-allowed disabled:opacity-40";
 
   return (
-    <nav aria-label="Pagination" className={cn("flex items-center gap-1", className)}>
+    <nav aria-label={ariaLabel} className={cn("flex items-center gap-1", className)}>
       <button
         type="button"
         aria-label="Previous page"

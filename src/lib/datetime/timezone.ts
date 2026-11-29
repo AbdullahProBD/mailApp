@@ -13,6 +13,17 @@ import { formatDateTime } from "./format";
 
 const DTF_CACHE = new Map<string, Intl.DateTimeFormat>();
 
+/** True when `Intl` accepts the string as an IANA time zone. */
+export function isSupportedTimeZone(timeZone: string): boolean {
+  if (timeZone.length === 0 || timeZone.length > 64) return false;
+  try {
+    new Intl.DateTimeFormat("en-GB", { timeZone });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function formatterFor(timeZone: string): Intl.DateTimeFormat {
   const cached = DTF_CACHE.get(timeZone);
   if (cached) return cached;
@@ -154,6 +165,11 @@ export function zonedTimeToUtc(
 /** Formats an instant in a zone with the shared, seconds-free formatter. */
 export function formatInZone(instant: Date, timeZone: string): string {
   return formatDateTime(instant, { timeZone, locale: "en-GB" });
+}
+
+/** Wall-clock fields for an instant in a zone (month is 1-based). */
+export function dateTimePartsInZone(instant: Date, timeZone: string): ZonedDateTime {
+  return partsInZone(instant, timeZone);
 }
 
 /** The calendar date (YYYY-MM-DD) for an instant in a zone. */

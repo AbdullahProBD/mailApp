@@ -106,11 +106,51 @@ describe("owner profile repository", () => {
 
     const updated = await updateOwnerProfile(
       owner.id,
-      { theme: "dark", timezone: "Europe/Berlin", locale: "de" },
+      {
+        theme: "dark",
+        timezone: "Europe/Berlin",
+        locale: "de-DE",
+        accent: "rose",
+        density: "compact",
+        startPage: "starred",
+        remoteImagePolicy: "ask",
+        conversationView: false,
+        markReadDelaySeconds: 5,
+        readingPanePosition: "bottom",
+        replyBehavior: "reply_all",
+        undoSendSeconds: 20,
+        notifyInApp: false,
+        notifyBrowserPush: true,
+        quietHoursEnabled: true,
+        quietHoursStart: "21:30",
+        quietHoursEnd: "06:15",
+        dripIntervalSeconds: 30,
+        defaultDailySendCap: 250,
+        lateSendThresholdMinutes: 15,
+        maxBatchSize: 400,
+      },
       database.db,
     );
     expect(updated.theme).toBe("dark");
     expect(updated.timezone).toBe("Europe/Berlin");
+    expect(updated.accent).toBe("rose");
+    expect(updated.density).toBe("compact");
+    expect(updated.startPage).toBe("starred");
+    expect(updated.remoteImagePolicy).toBe("ask");
+    expect(updated.conversationView).toBe(false);
+    expect(updated.markReadDelaySeconds).toBe(5);
+    expect(updated.readingPanePosition).toBe("bottom");
+    expect(updated.replyBehavior).toBe("reply_all");
+    expect(updated.undoSendSeconds).toBe(20);
+    expect(updated.notifyInApp).toBe(false);
+    expect(updated.notifyBrowserPush).toBe(true);
+    expect(updated.quietHoursEnabled).toBe(true);
+    expect(updated.quietHoursStart).toBe("21:30");
+    expect(updated.quietHoursEnd).toBe("06:15");
+    expect(updated.dripIntervalSeconds).toBe(30);
+    expect(updated.defaultDailySendCap).toBe(250);
+    expect(updated.lateSendThresholdMinutes).toBe(15);
+    expect(updated.maxBatchSize).toBe(400);
   });
 
   it("rejects invalid owner settings", async () => {

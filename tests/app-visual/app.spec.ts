@@ -1,0 +1,145 @@
+import { expect, test, type Page } from "@playwright/test";
+import { Secret, TOTP } from "otpauth";
+
+/**
+ * Whole-screen snapshots against the production build.
+ *
+ * Storybook proves components; this proves the assembled screens. The suite
+ * runs its own PGlite database and HTTPS server, completes owner setup once and
+ * then captures the stable surfaces. Anything that embeds a live timestamp is
+ * masked instead of being frozen in the baseline.
+ */
+const OWNER_EMAIL = "owner@example.com";
+const SETUP_TOKEN = "app-visual-only-not-a-production-secret-000";
+const PASSWORD = "Xk7#pQ2m9Lw4Tz8vR3";
+
+let totpSecret = "";
+let lastTotpStep = -1;
+
+function currentTotpStep(): number {
+  return Math.floor(Date.now() / 30_000);
+}
+
+async function freshTotp(): Promise<string> {
+  if (currentTotpStep() <= lastTotpStep) {
+    const remaining = 30_000 - (Date.now() % 30_000);
+    await new Promise((resolve) => setTimeout(resolve, remaining + 500));
+  }
+  lastTotpStep = currentTotpStep();
+  return new TOTP({
+    issuer: "Mail",
+    label: OWNER_EMAIL,
+    algorithm: "SHA1",
+    digits: 6,
+    period: 30,
+    secret: Secret.fromBase32(totpSecret),
+  }).generate();
+}
+
+async function maskLiveTimestamps(page: Page): Promise<ReturnType<Page["locator"]>[]> {
+  const live = page.locator("p", { hasText: "Last active" });
+  return (await live.count()) > 0 ? [live] : [];
+}
+
+test.describe.configure({ mode: "serial" });
+
+test("owner setup and authenticated screens", async ({ page }) => {
+  await page.goto("/setup");
+  await expect(page.getByRole("heading", { name: "Set up your owner account" })).toBeVisible();
+  await expect(page).toHaveScreenshot("setup-owner.png", { fullPage: true });
+  await page.getByLabel("Owner email").fill(OWNER_EMAIL);
+  await page.getByLabel("Setup token").fill(SETUP_TOKEN);
+  await page.getByRole("button", { name: "Continue" }).click();
+
+  await expect(page.getByLabel("Create a strong password")).toBeVisible();
+  await expect(page).toHaveScreenshot("setup-password.png", { fullPage: true });
+  await page.getByLabel("Create a strong password").fill(PASSWORD);
+  await page.getByRole("button", { name: "Save password" }).click();
+
+  await page.getByRole("button", { name: /Authenticator app/ }).click();
+  await expect(page.getByRole("img", { name: "Authenticator setup QR code" })).toBeVisible();
+  // The QR code and manual key are generated per install; only the surrounding
+  // screen is stable enough to snapshot.
+  totpSecret = (await page.locator("code").first().innerText()).replace(/\s+/g, "");
+  await expect(page).toHaveScreenshot("setup-authenticator.png", {
+    fullPage: true,
+    mask: [
+      page.getByRole("img", { name: "Authenticator setup QR code" }),
+      page.locator("code").first(),
+    ],
+  });
+
+  await page.locator("#setup-totp-code").fill(await freshTotp());
+  await page.getByRole("button", { name: "Verify authenticator" }).click();
+
+  await expect(page.getByRole("list", { name: "Recovery codes" })).toBeVisible();
+  // The ten codes are random secrets; mask the list, keep the instruction.
+  await expect(page).toHaveScreenshot("setup-recovery-codes.png", {
+    fullPage: true,
+    mask: [page.getByRole("list", { name: "Recovery codes" })],
+  });
+  await page.getByRole("checkbox").check();
+  await page.getByRole("button", { name: "Finish secure setup" }).click();
+
+  await expect(page).toHaveURL(/\/$/);
+  await expect(page.getByRole("heading", { name: "Your inbox" })).toBeVisible();
+  await expect(page).toHaveScreenshot("inbox-empty.png", { fullPage: true });
+
+  await page.getByRole("link", { name: "Security" }).click();
+  await expect(page.getByRole("heading", { name: "Security", exact: true })).toBeVisible();
+  await expect(page).toHaveScreenshot("settings-security.png", {
+    fullPage: true,
+    mask: await maskLiveTimestamps(page),
+  });
+
+  await page.getByRole("link", { name: "Accounts" }).click();
+  await expect(page.getByRole("heading", { name: "Mail accounts", exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: /Verify it/ })).toBeVisible();
+  await expect(page).toHaveScreenshot("settings-accounts.png", { fullPage: true });
+
+  await page.getByRole("link", { name: "Time & formats" }).click();
+  await expect(page.getByRole("heading", { name: "Time & formats" })).toBeVisible();
+  await expect(page.getByRole("radio", { name: /24-hour/ })).toBeChecked();
+  await expect(page).toHaveScreenshot("settings-formats.png", {
+    fullPage: true,
+    // The preview intentionally shows the current instant.
+    mask: [page.getByText(/^Preview:/)],
+  });
+
+  await page.getByRole("link", { name: "General" }).click();
+  await expect(page.getByRole("heading", { name: "General", exact: true, level: 1 })).toBeVisible();
+  await expect(page).toHaveScreenshot("settings-general.png", { fullPage: true });
+
+  await page.getByRole("link", { name: "Reading" }).click();
+  await expect(page.getByRole("heading", { name: "Reading", exact: true, level: 1 })).toBeVisible();
+  await expect(page).toHaveScreenshot("settings-reading.png", { fullPage: true });
+
+  await page.getByRole("link", { name: "Composing" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Composing", exact: true, level: 1 }),
+  ).toBeVisible();
+  await expect(page).toHaveScreenshot("settings-composing.png", { fullPage: true });
+
+  await page.getByRole("link", { name: "Notifications" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Notifications", exact: true, level: 1 }),
+  ).toBeVisible();
+  await expect(page).toHaveScreenshot("settings-notifications.png", { fullPage: true });
+
+  await page.getByRole("link", { name: "Scheduling" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Scheduling", exact: true, level: 1 }),
+  ).toBeVisible();
+  await expect(page).toHaveScreenshot("settings-scheduling.png", { fullPage: true });
+
+  await page.getByRole("link", { name: "Inbox" }).click();
+  await expect(page.getByRole("heading", { name: "Your inbox" })).toBeVisible();
+  await page.getByRole("button", { name: "Sign out", exact: true }).click();
+  await expect(page).toHaveURL(/\/login$/);
+  await expect(page.getByRole("heading", { name: "Welcome back" })).toBeVisible();
+  await expect(page).toHaveScreenshot("login.png", { fullPage: true });
+
+  await page.goto("/recover");
+  await expect(page.getByRole("heading", { name: "Recover access" })).toBeVisible();
+  await expect(page).toHaveScreenshot("recover.png", { fullPage: true });
+});

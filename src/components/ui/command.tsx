@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 
 import { Icon, type IconName } from "@/components/icons/icon";
 import { cn } from "@/lib/utils/cn";
@@ -36,6 +36,7 @@ export function CommandPalette({
   const [activeIndex, setActiveIndex] = useState(0);
   const dialogRef = useRef<HTMLDialogElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const listId = useId();
 
   const filtered = useMemo(() => {
     const normalized = query.trim().toLowerCase();
@@ -58,11 +59,17 @@ export function CommandPalette({
     }
   }, [open]);
 
+  function close() {
+    setQuery("");
+    setActiveIndex(0);
+    onOpenChange(false);
+  }
+
   function run(index: number) {
     const command = filtered[index];
     if (!command) return;
     command.onSelect();
-    onOpenChange(false);
+    close();
   }
 
   return (
@@ -76,19 +83,26 @@ export function CommandPalette({
       )}
       onCancel={(event) => {
         event.preventDefault();
-        onOpenChange(false);
+        close();
       }}
       onClick={(event) => {
-        if (event.target === dialogRef.current) onOpenChange(false);
+        if (event.target === dialogRef.current) close();
       }}
     >
       <div className="flex items-center gap-2 border-b border-border px-3">
         <Icon name="search" size={16} className="text-muted-foreground" />
         <input
           ref={inputRef}
+          role="combobox"
+          aria-label={placeholder}
+          aria-expanded
+          aria-controls={listId}
+          aria-autocomplete="list"
+          aria-activedescendant={
+            filtered[activeIndex] ? `${listId}-option-${String(activeIndex)}` : undefined
+          }
           value={query}
           placeholder={placeholder}
-          aria-label={placeholder}
           onChange={(event) => {
             setQuery(event.target.value);
             setActiveIndex(0);
@@ -108,14 +122,23 @@ export function CommandPalette({
           className="h-12 w-full bg-transparent text-sm outline-none placeholder:text-muted-foreground"
         />
       </div>
-      <div className="max-h-80 overflow-y-auto scrollbar-thin p-1.5">
+      <div
+        id={listId}
+        role={filtered.length === 0 ? undefined : "listbox"}
+        aria-label={filtered.length === 0 ? undefined : "Commands"}
+        className="max-h-80 overflow-y-auto scrollbar-thin p-1.5"
+      >
         {filtered.length === 0 ? (
-          <p className="px-2 py-3 text-sm text-muted-foreground">No commands</p>
+          <p role="status" className="px-2 py-3 text-sm text-muted-foreground">
+            {query.trim() ? `No commands match “${query}”` : "No commands available"}
+          </p>
         ) : (
           filtered.map((command, index) => (
-            <button
+            <div
               key={command.id}
-              type="button"
+              id={`${listId}-option-${String(index)}`}
+              role="option"
+              aria-selected={index === activeIndex}
               onPointerMove={() => {
                 setActiveIndex(index);
               }}
@@ -123,7 +146,7 @@ export function CommandPalette({
                 run(index);
               }}
               className={cn(
-                "flex w-full items-center gap-2 rounded-md px-2 py-2 text-left text-sm transition-colors",
+                "flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-2 text-left text-sm transition-colors",
                 index === activeIndex ? "bg-surface-2" : "hover:bg-surface-2",
               )}
             >
@@ -132,7 +155,7 @@ export function CommandPalette({
               ) : null}
               <span className="flex-1 truncate">{command.label}</span>
               {command.shortcut ? <Kbd>{command.shortcut}</Kbd> : null}
-            </button>
+            </div>
           ))
         )}
       </div>

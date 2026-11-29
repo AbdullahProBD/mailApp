@@ -2,11 +2,25 @@ import Link from "next/link";
 
 import { cn } from "@/lib/utils/cn";
 
-export type SettingsSection = "security" | "accounts";
+export type SettingsSection =
+  | "general"
+  | "security"
+  | "accounts"
+  | "formats"
+  | "reading"
+  | "composing"
+  | "notifications"
+  | "scheduling";
 
 const SECTIONS: ReadonlyArray<{ id: SettingsSection; href: string; label: string }> = [
-  { id: "security", href: "/settings", label: "Security" },
+  { id: "general", href: "/settings/general", label: "General" },
   { id: "accounts", href: "/settings/accounts", label: "Accounts" },
+  { id: "formats", href: "/settings/formats", label: "Time & formats" },
+  { id: "reading", href: "/settings/reading", label: "Reading" },
+  { id: "composing", href: "/settings/composing", label: "Composing" },
+  { id: "notifications", href: "/settings/notifications", label: "Notifications" },
+  { id: "scheduling", href: "/settings/scheduling", label: "Scheduling" },
+  { id: "security", href: "/settings", label: "Security" },
 ];
 
 /** Shared settings navigation. Add a section here when its page ships. */

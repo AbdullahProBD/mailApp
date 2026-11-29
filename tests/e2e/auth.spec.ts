@@ -127,12 +127,12 @@ test("owner setup, session controls, recovery and sign-in", async ({ page }) => 
   await expect(regenerated.getByRole("listitem")).toHaveCount(10);
   recoveryCodes = await regenerated.getByRole("listitem").allInnerTexts();
 
-  // Account management is reachable from settings and starts locked behind
-  // step-up; the server enforces the same check regardless of the UI.
+  // The step-up just completed for recovery codes also unlocks account
+  // management in the same session.
   await page.getByRole("link", { name: "Accounts" }).click();
   await expect(page.getByRole("heading", { name: "Mail accounts", exact: true })).toBeVisible();
-  await expect(page.getByRole("heading", { name: /Verify it/ })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Add account" })).toBeDisabled();
+  await expect(page.getByRole("heading", { name: /Verify it/ })).toBeHidden();
+  await expect(page.getByRole("button", { name: "Add account" })).toBeEnabled();
   await expect(page.getByText("No mail accounts connected yet.")).toBeVisible();
 
   await page.getByRole("link", { name: "Inbox" }).click();
@@ -141,6 +141,11 @@ test("owner setup, session controls, recovery and sign-in", async ({ page }) => 
   await expect(page).toHaveURL(/\/login$/);
 
   await signIn(page, SETUP_PASSWORD);
+
+  // A new session has no fresh step-up, so account management locks again.
+  await page.getByRole("link", { name: "Accounts" }).click();
+  await expect(page.getByRole("heading", { name: /Verify it/ })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Add account" })).toBeDisabled();
 
   // Bulk revocation ends this session too, and the cookie cannot be reused.
   await page.getByRole("link", { name: "Security" }).click();

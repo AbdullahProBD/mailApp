@@ -96,6 +96,25 @@ describe("code hygiene", () => {
     expect(offenders).toEqual([]);
   });
 
+  it("keeps server repositories, services and credential fields out of client modules", async () => {
+    const offenders: string[] = [];
+    for await (const file of walk(path.join(ROOT, "src"))) {
+      const content = await readFile(file, "utf8");
+      if (!/"use client"/.test(content)) continue;
+
+      const importsServerCode = /from\s+["']@\/server\//.test(content);
+      const importsServerEnv = /from\s+["']@\/lib\/env["']/.test(content);
+      const touchesSecretFields =
+        /credentialsEncrypted|oauthTokensEncrypted|passwordHash|getMailAccountCredentials/.test(
+          content,
+        );
+      if (importsServerCode || importsServerEnv || touchesSecretFields) {
+        offenders.push(path.relative(ROOT, file));
+      }
+    }
+    expect(offenders).toEqual([]);
+  });
+
   it("contains no TODO or FIXME markers in source", async () => {
     const offenders: string[] = [];
     for (const dir of ["src", "scripts"]) {
