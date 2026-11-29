@@ -1,0 +1,63 @@
+# Phase 6 — Sync foundation
+
+Status: IMAP header sync, per-account health and manual resync are implemented.
+Bodies, attachments, Gmail/Graph APIs, scheduled sync and the message list follow.
+
+## What was built
+
+- **Provider-neutral contract** (`src/lib/mail/sync.ts`): folder kinds, header
+  records, opaque per-provider cursors and a `MailSyncProvider` interface.
+- **Generic IMAP provider** (`src/server/services/mail-sync/imap.provider.ts`):
+  - TLS-verified `imapflow` connection using stored app-password credentials or
+    the provider preset server.
+  - Folder metadata for every mailbox, with special-use/name mapping to inbox,
+    sent, drafts, archive, spam, trash and custom, plus nested parent links.
+  - INBOX header sync: the newest 30 days first, capped per run, then older UIDs
+    backfilled in bounded chunks. New mail arrives by UID cursor.
+  - Envelope, flags, size and attachment detection; credentials never appear in
+    errors or responses.
+- **Sync state** (`mail_sync_state`, migration `0019_mail_sync_state.sql`):
+  cursor, lease, last start/success, friendly last error, result counters,
+  consecutive failures and exponential backoff (5 → 60 minutes).
+- **Lease safety**: a conditional database update claims a five-minute lease, so
+  overlapping serverless invocations cannot sync the same account.
+- **Idempotent persistence** (`mail-sync.repository.ts`):
+  - Folders upsert on `(account_id, provider_folder_id)`.
+  - Threads group by first reference / In-Reply-To / Message-ID fallback.
+  - Messages upsert on `(account_id, provider_message_id)`.
+  - Thread aggregates (count, unread, starred, last message) are recomputed after
+    every run, so repeat syncs cannot inflate counts.
+- **Manual resync** (`POST /api/accounts/[accountId]/sync`): owner-only,
+  same-origin, rate-limited (10 per 15 minutes), with `no-store` responses.
+- **Account health UI**: last successful sync time, friendly last error and a
+  "Sync now" button on each account. Authentication/credential failures mark the
+  account `needs_reauth`; transient failures mark it `error`.
+
+## Security decisions
+
+- Only header metadata is fetched; message bodies are not stored by this phase.
+- Server responses map to stable categories (`auth`, `tls`, `network`, `timeout`)
+  and never include raw IMAP text, addresses in error strings, or credentials.
+- The sync state table has deny-all RLS like every other table.
+
+## Not yet implemented
+
+- **Gmail and Microsoft Graph APIs.** OAuth accounts currently report that IMAP
+  app-password credentials are required; OAuth-based sync needs provider API
+  clients and token refresh using the stored refresh token.
+- **Message bodies, attachments, reader and message list.** Phase 6 continues
+  with the reading surface, sanitizer and lazy body cache.
+- **Scheduled/background sync and provider push webhooks.** The cron dispatcher
+  will call the same sync service; subscriptions and signature verification come
+  with the API providers.
+- **Provider-side deletions and moves.** Header sync upserts but does not yet
+  tombstone messages removed on the server.
+- **Quota and storage usage.** IMAP does not expose it; Graph and Gmail quota
+  fields will arrive with those providers.
+
+## Tests
+
+- Lease claim contention, success, backoff and status listing.
+- Folder/message upsert idempotency and thread aggregates.
+- Sync service success, idempotent repeat, timeout failure, missing account and
+  OAuth-only `needs_reauth`.

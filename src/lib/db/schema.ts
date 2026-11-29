@@ -216,6 +216,24 @@ export const mailAccountAliases = pgTable(
   ],
 );
 
+export const mailSyncState = pgTable("mail_sync_state", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  accountId: uuid("account_id")
+    .notNull()
+    .unique()
+    .references(() => mailAccounts.id, { onDelete: "cascade" }),
+  cursor: jsonb("cursor").notNull().default({}),
+  leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true }),
+  lastStartedAt: timestamp("last_started_at", { withTimezone: true }),
+  lastSuccessAt: timestamp("last_success_at", { withTimezone: true }),
+  lastError: text("last_error"),
+  lastErrorAt: timestamp("last_error_at", { withTimezone: true }),
+  lastResult: jsonb("last_result").notNull().default({}),
+  consecutiveFailures: integer("consecutive_failures").notNull().default(0),
+  nextAttemptAt: timestamp("next_attempt_at", { withTimezone: true }),
+  ...timestamps,
+});
+
 export const folders = pgTable(
   "folders",
   {

@@ -2,8 +2,10 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { redirect } from "next/navigation";
 
+import { formatDateTime } from "@/lib/datetime/format";
 import { listMailAccounts } from "@/server/repositories/mail-accounts.repository";
 import { listAllAliases } from "@/server/repositories/mail-account-aliases.repository";
+import { listSyncStatuses } from "@/server/repositories/mail-sync.repository";
 import { getOwner, isOwnerStepUpFresh } from "@/server/services/auth.service";
 import { AccountsPanel, type AccountView } from "./accounts-panel";
 import { SettingsNav } from "../settings-nav";
@@ -41,6 +43,7 @@ export default async function AccountsSettingsPage({
     isOwnerStepUpFresh(),
     listAllAliases(),
   ]);
+  const syncStatuses = await listSyncStatuses(accounts.map((account) => account.id));
   const views: AccountView[] = accounts.map((account) => ({
     id: account.id,
     providerType: account.providerType,
@@ -53,6 +56,14 @@ export default async function AccountsSettingsPage({
     replyTo: account.replyTo,
     syncIntervalMinutes: account.syncIntervalMinutes,
     lastSyncedAt: account.lastSyncedAt?.toISOString() ?? null,
+    lastSyncedLabel: account.lastSyncedAt
+      ? formatDateTime(account.lastSyncedAt, {
+          timeZone: authenticated.owner.timezone,
+          hourCycle: authenticated.owner.hourCycle,
+          locale: authenticated.owner.locale,
+        })
+      : null,
+    syncError: syncStatuses.get(account.id)?.lastError ?? null,
     hasOauthTokens: account.hasOauthTokens,
     aliases: aliases
       .filter((alias) => alias.accountId === account.id)

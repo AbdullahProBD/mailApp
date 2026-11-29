@@ -1,0 +1,334 @@
+import "server-only";
+
+import { and, eq, inArray, isNull, lt, or, sql } from "drizzle-orm";
+
+import { getDb, type DbExecutor } from "@/lib/db/client";
+import { folders, mailSyncState, messages, threads } from "@/lib/db/schema";
+import type { SyncFolder, SyncMessage } from "@/lib/mail/sync";
+
+export interface SyncStatus {
+  accountId: string;
+  cursor: Record<string, unknown>;
+  leaseExpiresAt: Date | null;
+  lastStartedAt: Date | null;
+  lastSuccessAt: Date | null;
+  lastError: string | null;
+  lastErrorAt: Date | null;
+  lastResult: Record<string, unknown>;
+  consecutiveFailures: number;
+  nextAttemptAt: Date | null;
+}
+
+function toStatus(row: typeof mailSyncState.$inferSelect): SyncStatus {
+  return {
+    accountId: row.accountId,
+    cursor:
+      row.cursor && typeof row.cursor === "object" && !Array.isArray(row.cursor)
+        ? (row.cursor as Record<string, unknown>)
+        : {},
+    leaseExpiresAt: row.leaseExpiresAt ?? null,
+    lastStartedAt: row.lastStartedAt ?? null,
+    lastSuccessAt: row.lastSuccessAt ?? null,
+    lastError: row.lastError ?? null,
+    lastErrorAt: row.lastErrorAt ?? null,
+    lastResult:
+      row.lastResult && typeof row.lastResult === "object" && !Array.isArray(row.lastResult)
+        ? (row.lastResult as Record<string, unknown>)
+        : {},
+    consecutiveFailures: row.consecutiveFailures,
+    nextAttemptAt: row.nextAttemptAt ?? null,
+  };
+}
+
+export async function getSyncStatus(
+  accountId: string,
+  db: DbExecutor = getDb(),
+): Promise<SyncStatus | null> {
+  const rows = await db
+    .select()
+    .from(mailSyncState)
+    .where(eq(mailSyncState.accountId, accountId))
+    .limit(1);
+  const row = rows[0];
+  return row ? toStatus(row) : null;
+}
+
+export async function listSyncStatuses(
+  accountIds: readonly string[],
+  db: DbExecutor = getDb(),
+): Promise<Map<string, SyncStatus>> {
+  if (accountIds.length === 0) return new Map();
+  const rows = await db
+    .select()
+    .from(mailSyncState)
+    .where(inArray(mailSyncState.accountId, [...accountIds]));
+  return new Map(rows.map((row) => [row.accountId, toStatus(row)]));
+}
+
+/**
+ * Claims a time-limited lease. The conditional update is atomic, so two
+ * serverless invocations can never sync the same account at once.
+ */
+export async function claimSyncLease(
+  accountId: string,
+  leaseMs: number,
+  now: Date = new Date(),
+  db: DbExecutor = getDb(),
+): Promise<boolean> {
+  await db.insert(mailSyncState).values({ accountId }).onConflictDoNothing();
+
+  const rows = await db
+    .update(mailSyncState)
+    .set({
+      leaseExpiresAt: new Date(now.getTime() + leaseMs),
+      lastStartedAt: now,
+      updatedAt: now,
+    })
+    .where(
+      and(
+        eq(mailSyncState.accountId, accountId),
+        or(isNull(mailSyncState.leaseExpiresAt), lt(mailSyncState.leaseExpiresAt, now)),
+      ),
+    )
+    .returning({ accountId: mailSyncState.accountId });
+  return rows.length === 1;
+}
+
+export async function completeSyncSuccess(
+  accountId: string,
+  input: {
+    cursor: Record<string, unknown>;
+    result: Record<string, unknown>;
+    now?: Date;
+  },
+  db: DbExecutor = getDb(),
+): Promise<void> {
+  const now = input.now ?? new Date();
+  await db
+    .update(mailSyncState)
+    .set({
+      cursor: input.cursor,
+      lastResult: input.result,
+      lastSuccessAt: now,
+      lastError: null,
+      lastErrorAt: null,
+      consecutiveFailures: 0,
+      nextAttemptAt: null,
+      leaseExpiresAt: null,
+      updatedAt: now,
+    })
+    .where(eq(mailSyncState.accountId, accountId));
+}
+
+/** Records a failure and schedules exponential backoff, capped at one hour. */
+export async function recordSyncFailure(
+  accountId: string,
+  error: string,
+  now: Date = new Date(),
+  db: DbExecutor = getDb(),
+): Promise<number> {
+  const current = await getSyncStatus(accountId, db);
+  const failures = Math.min((current?.consecutiveFailures ?? 0) + 1, 1000);
+  const delayMinutes = Math.min(5 * 2 ** Math.min(failures - 1, 4), 60);
+  await db
+    .update(mailSyncState)
+    .set({
+      lastError: error.slice(0, 1000),
+      lastErrorAt: now,
+      consecutiveFailures: failures,
+      nextAttemptAt: new Date(now.getTime() + delayMinutes * 60_000),
+      leaseExpiresAt: null,
+      updatedAt: now,
+    })
+    .where(eq(mailSyncState.accountId, accountId));
+  return failures;
+}
+
+/** Upserts folder metadata and returns provider id → local id. */
+export async function upsertSyncFolders(
+  accountId: string,
+  syncFolders: readonly SyncFolder[],
+  db: DbExecutor = getDb(),
+): Promise<Map<string, string>> {
+  const idByProvider = new Map<string, string>();
+
+  for (const folder of syncFolders) {
+    const rows = await db
+      .insert(folders)
+      .values({
+        accountId,
+        providerFolderId: folder.providerId,
+        name: folder.name,
+        kind: folder.kind,
+        unreadCount: folder.unreadCount,
+        totalCount: folder.totalCount,
+      })
+      .onConflictDoUpdate({
+        target: [folders.accountId, folders.providerFolderId],
+        set: {
+          name: folder.name,
+          kind: folder.kind,
+          unreadCount: folder.unreadCount,
+          totalCount: folder.totalCount,
+          updatedAt: new Date(),
+        },
+      })
+      .returning({ id: folders.id });
+    const row = rows[0];
+    if (row) idByProvider.set(folder.providerId, row.id);
+  }
+
+  // Resolve parents after every folder exists.
+  for (const folder of syncFolders) {
+    if (!folder.parentProviderId) continue;
+    const parentId = idByProvider.get(folder.parentProviderId);
+    const folderId = idByProvider.get(folder.providerId);
+    if (parentId && folderId) {
+      await db
+        .update(folders)
+        .set({ parentId })
+        .where(and(eq(folders.id, folderId), eq(folders.accountId, accountId)));
+    }
+  }
+
+  return idByProvider;
+}
+
+function threadKey(message: SyncMessage): string {
+  const root = message.references[0] ?? message.inReplyTo ?? message.messageIdHeader;
+  return (root ?? message.providerMessageId).trim().slice(0, 900);
+}
+
+/**
+ * Idempotent header upsert. Threads are grouped by the first reference (or
+ * Message-ID fallback), then aggregates are recomputed for the whole account.
+ */
+export async function upsertSyncMessages(
+  accountId: string,
+  syncMessages: readonly SyncMessage[],
+  folderIds: ReadonlyMap<string, string>,
+  db: DbExecutor = getDb(),
+): Promise<number> {
+  if (syncMessages.length === 0) return 0;
+
+  const threadDefinitions = new Map<
+    string,
+    { subject: string | null; snippet: string | null; lastMessageAt: Date }
+  >();
+  for (const message of syncMessages) {
+    const key = threadKey(message);
+    const existing = threadDefinitions.get(key);
+    if (!existing) {
+      threadDefinitions.set(key, {
+        subject: message.subject,
+        snippet: message.snippet,
+        lastMessageAt: message.receivedAt,
+      });
+    } else if (message.receivedAt > existing.lastMessageAt) {
+      existing.subject = message.subject;
+      existing.snippet = message.snippet;
+      existing.lastMessageAt = message.receivedAt;
+    }
+  }
+
+  const keys = [...threadDefinitions.keys()];
+  await db
+    .insert(threads)
+    .values(
+      keys.map((key) => {
+        const definition = threadDefinitions.get(key);
+        return {
+          accountId,
+          providerThreadId: key,
+          subject: definition?.subject ?? null,
+          snippet: definition?.snippet ?? null,
+          lastMessageAt: definition?.lastMessageAt ?? new Date(),
+        };
+      }),
+    )
+    .onConflictDoNothing({ target: [threads.accountId, threads.providerThreadId] });
+
+  const threadRows = await db
+    .select({ id: threads.id, providerThreadId: threads.providerThreadId })
+    .from(threads)
+    .where(and(eq(threads.accountId, accountId), inArray(threads.providerThreadId, keys)));
+  const threadIds = new Map(threadRows.map((row) => [row.providerThreadId ?? "", row.id] as const));
+
+  await db
+    .insert(messages)
+    .values(
+      syncMessages.map((message) => ({
+        accountId,
+        threadId: threadIds.get(threadKey(message)) ?? null,
+        folderId: folderIds.get(message.folderProviderId) ?? null,
+        providerMessageId: message.providerMessageId,
+        messageIdHeader: message.messageIdHeader,
+        inReplyTo: message.inReplyTo,
+        referencesHeader: message.references,
+        fromAddress: message.from.address,
+        fromName: message.from.name,
+        toAddresses: message.to,
+        ccAddresses: message.cc,
+        bccAddresses: [],
+        subject: message.subject,
+        snippet: message.snippet,
+        receivedAt: message.receivedAt,
+        sizeBytes: message.sizeBytes,
+        isRead: message.isRead,
+        isStarred: message.isStarred,
+        isFlagged: message.isFlagged,
+        hasAttachments: message.hasAttachments,
+        isDraft: message.isDraft,
+        updatedAt: new Date(),
+      })),
+    )
+    .onConflictDoUpdate({
+      target: [messages.accountId, messages.providerMessageId],
+      set: {
+        threadId: sql`excluded.thread_id`,
+        folderId: sql`excluded.folder_id`,
+        messageIdHeader: sql`excluded.message_id_header`,
+        inReplyTo: sql`excluded.in_reply_to`,
+        referencesHeader: sql`excluded.references_header`,
+        fromAddress: sql`excluded.from_address`,
+        fromName: sql`excluded.from_name`,
+        toAddresses: sql`excluded.to_addresses`,
+        ccAddresses: sql`excluded.cc_addresses`,
+        subject: sql`excluded.subject`,
+        snippet: sql`excluded.snippet`,
+        receivedAt: sql`excluded.received_at`,
+        sizeBytes: sql`excluded.size_bytes`,
+        isRead: sql`excluded.is_read`,
+        isStarred: sql`excluded.is_starred`,
+        isFlagged: sql`excluded.is_flagged`,
+        hasAttachments: sql`excluded.has_attachments`,
+        isDraft: sql`excluded.is_draft`,
+        updatedAt: new Date(),
+      },
+    });
+
+  // Recompute aggregates for every thread in the account so repeat syncs are
+  // idempotent and read/star counts reflect the latest provider flags.
+  await db.execute(sql`
+    UPDATE threads
+    SET
+      message_count = counts.total,
+      is_read = (counts.unread = 0),
+      is_starred = (counts.starred > 0),
+      last_message_at = COALESCE(counts.last_at, threads.last_message_at)
+    FROM (
+      SELECT
+        thread_id,
+        count(*)::int AS total,
+        count(*) FILTER (WHERE NOT is_read)::int AS unread,
+        count(*) FILTER (WHERE is_starred)::int AS starred,
+        max(received_at) AS last_at
+      FROM messages
+      WHERE account_id = ${accountId} AND thread_id IS NOT NULL
+      GROUP BY thread_id
+    ) AS counts
+    WHERE threads.id = counts.thread_id AND threads.account_id = ${accountId}
+  `);
+
+  return syncMessages.length;
+}

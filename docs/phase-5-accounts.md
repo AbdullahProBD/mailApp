@@ -146,8 +146,9 @@ timeout` with friendly messages; raw server responses never reach the UI or logs
 - **Live OAuth end-to-end** still needs registered client IDs/secrets and callback
   URLs. The flow, PKCE/state validation and token storage are implemented and
   unit-tested, but CI cannot complete a real provider consent without credentials.
-- **Manual resync, quota/storage usage and the error log** depend on the Phase 6
-  mail engine and provider APIs.
+- **Manual resync and last-error health** are implemented with the Phase 6 sync
+  foundation (`docs/phase-6-sync.md`). Quota/storage usage still needs provider
+  APIs, and OAuth accounts need the Gmail/Graph clients before they can sync.
 - **Signatures, templates and send-as aliases** are live in settings; the
   composer that inserts them lands with the Phase 6 mailbox. Aliases must be
   verified by the provider when sending. Data imports cover settings, labels,
@@ -166,6 +167,7 @@ timeout` with friendly messages; raw server responses never reach the UI or logs
   settings preference schemas/persistence, label CRUD and nesting, rule CRUD,
   label-reference validation and reordering, signature defaults/assignment,
   template variables and duplicates, alias defaults and duplicates, shortcut
-  validation/conflicts, export/import/delete round-trips, and the full account
+  validation/conflicts, export/import/delete round-trips, sync leases/backoff,
+  idempotent folder/message upserts, thread aggregates, and the full account
   settings journey; a live IMAP/SMTP test server (GreenMail/Dovecot) is still
   needed for a true end-to-end connect test in CI.
