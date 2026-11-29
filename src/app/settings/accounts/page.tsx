@@ -3,6 +3,7 @@ import Link from "next/link";
 import { redirect } from "next/navigation";
 
 import { listMailAccounts } from "@/server/repositories/mail-accounts.repository";
+import { listAllAliases } from "@/server/repositories/mail-account-aliases.repository";
 import { getOwner, isOwnerStepUpFresh } from "@/server/services/auth.service";
 import { AccountsPanel, type AccountView } from "./accounts-panel";
 import { SettingsNav } from "../settings-nav";
@@ -35,7 +36,11 @@ export default async function AccountsSettingsPage({
 
   const params = await searchParams;
   const oauth = typeof params.oauth === "string" ? params.oauth : undefined;
-  const [accounts, stepUpFresh] = await Promise.all([listMailAccounts(), isOwnerStepUpFresh()]);
+  const [accounts, stepUpFresh, aliases] = await Promise.all([
+    listMailAccounts(),
+    isOwnerStepUpFresh(),
+    listAllAliases(),
+  ]);
   const views: AccountView[] = accounts.map((account) => ({
     id: account.id,
     providerType: account.providerType,
@@ -49,6 +54,14 @@ export default async function AccountsSettingsPage({
     syncIntervalMinutes: account.syncIntervalMinutes,
     lastSyncedAt: account.lastSyncedAt?.toISOString() ?? null,
     hasOauthTokens: account.hasOauthTokens,
+    aliases: aliases
+      .filter((alias) => alias.accountId === account.id)
+      .map((alias) => ({
+        id: alias.id,
+        address: alias.address,
+        displayName: alias.displayName,
+        isDefault: alias.isDefault,
+      })),
   }));
 
   return (

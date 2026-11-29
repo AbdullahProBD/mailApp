@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm";
 import {
   bigint,
   boolean,
@@ -190,6 +191,29 @@ export const accountIcons = pgTable(
     ...timestamps,
   },
   (table) => [uniqueIndex("account_icons_account_unique").on(table.accountId)],
+);
+
+export const mailAccountAliases = pgTable(
+  "mail_account_aliases",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    accountId: uuid("account_id")
+      .notNull()
+      .references(() => mailAccounts.id, { onDelete: "cascade" }),
+    address: text("address").notNull(),
+    displayName: text("display_name"),
+    isDefault: boolean("is_default").notNull().default(false),
+    ...timestamps,
+  },
+  (table) => [
+    uniqueIndex("mail_account_aliases_address_unique").on(
+      table.accountId,
+      sql`lower(${table.address})`,
+    ),
+    uniqueIndex("mail_account_aliases_default_unique")
+      .on(table.accountId)
+      .where(sql`${table.isDefault}`),
+  ],
 );
 
 export const folders = pgTable(

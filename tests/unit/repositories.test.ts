@@ -91,6 +91,14 @@ import {
   updateRule,
 } from "@/server/repositories/rules.repository";
 import {
+  createAlias,
+  deleteAlias,
+  listAccountAliases,
+  listAllAliases,
+  setDefaultAlias,
+  updateAlias,
+} from "@/server/repositories/mail-account-aliases.repository";
+import {
   assignSignatureToAccount,
   createSignature,
   deleteSignature,
@@ -1041,5 +1049,82 @@ describe("template repository", () => {
 
     expect(await deleteTemplate(created.template.id, database.db)).toBe(true);
     expect(await deleteTemplate(created.template.id, database.db)).toBe(false);
+  });
+});
+
+describe("mail account alias repository", () => {
+  it("creates aliases, keeps one default and rejects duplicates", async () => {
+    const account = await createMailAccount(
+      {
+        providerType: "imap",
+        address: "aliases@example.com",
+        displayName: "Aliases",
+        credentials: { username: "aliases@example.com", password: "super-secret" },
+      },
+      database.db,
+    );
+
+    const first = await createAlias(
+      account.id,
+      { address: "first@example.com", displayName: "First", isDefault: false },
+      database.db,
+    );
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+    expect(first.alias.isDefault).toBe(true);
+
+    const second = await createAlias(
+      account.id,
+      { address: "SECOND@example.com", displayName: null, isDefault: true },
+      database.db,
+    );
+    expect(second.ok).toBe(true);
+    if (!second.ok) return;
+    expect(second.alias.address).toBe("second@example.com");
+    expect(second.alias.isDefault).toBe(true);
+
+    const duplicate = await createAlias(
+      account.id,
+      { address: "First@Example.com", displayName: null, isDefault: false },
+      database.db,
+    );
+    expect(duplicate).toEqual({ ok: false, error: "duplicate" });
+
+    const aliases = await listAccountAliases(account.id, database.db);
+    expect(aliases).toHaveLength(2);
+    expect(aliases.find((alias) => alias.id === first.alias.id)?.isDefault).toBe(false);
+    expect((await listAllAliases(database.db)).length).toBeGreaterThanOrEqual(2);
+
+    const updated = await updateAlias(
+      first.alias.id,
+      { address: "primary@example.com", displayName: "Primary", isDefault: true },
+      database.db,
+    );
+    expect(updated.ok).toBe(true);
+    if (!updated.ok) return;
+    expect(updated.alias.address).toBe("primary@example.com");
+    expect(
+      (await listAccountAliases(account.id, database.db)).find(
+        (alias) => alias.id === second.alias.id,
+      )?.isDefault,
+    ).toBe(false);
+
+    expect(await setDefaultAlias(second.alias.id, database.db)).toBe(true);
+    expect(await deleteAlias(second.alias.id, database.db)).toBe(true);
+    expect(
+      (await listAccountAliases(account.id, database.db)).find(
+        (alias) => alias.id === first.alias.id,
+      )?.isDefault,
+    ).toBe(true);
+    expect(await deleteAlias(second.alias.id, database.db)).toBe(false);
+  });
+
+  it("rejects aliases for missing accounts", async () => {
+    const missing = await createAlias(
+      randomUUID(),
+      { address: "ghost@example.com", displayName: null, isDefault: false },
+      database.db,
+    );
+    expect(missing).toEqual({ ok: false, error: "account-not-found" });
   });
 });
