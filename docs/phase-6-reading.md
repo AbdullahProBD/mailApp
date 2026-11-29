@@ -57,8 +57,9 @@ The reader, conversation actions and virtualisation still follow.
 - **Reader and conversation view.** Sanitised HTML in a sandboxed iframe, remote
   image policy, attachments and thread expansion are the next Phase 6 step.
 - **Search.** Full-text search and provider-side fallback are not started.
-- **Scheduled sync and webhooks.** The cron dispatcher still needs to call the
-  existing sync service; Gmail/Graph providers remain deferred.
+- **Provider push webhooks.** Scheduled sync is implemented through
+  `/api/cron/sync` (`docs/ops/scheduler.md`); Gmail/Graph push subscriptions
+  remain deferred.
 
 ## Tests
 

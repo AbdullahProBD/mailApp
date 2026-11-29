@@ -2,12 +2,12 @@ import "server-only";
 
 import { randomUUID } from "node:crypto";
 
-import { asc, eq, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import { z } from "zod";
 
 import { decryptString, encryptString } from "@/lib/crypto";
 import { getDb, type DbExecutor } from "@/lib/db/client";
-import { mailAccounts } from "@/lib/db/schema";
+import { mailAccounts, mailSyncState } from "@/lib/db/schema";
 
 export const MAIL_PROVIDER_TYPES = ["gmail", "microsoft", "imap"] as const;
 export type MailProviderType = (typeof MAIL_PROVIDER_TYPES)[number];
@@ -276,6 +276,58 @@ export async function recordMailAccountSync(
     .update(mailAccounts)
     .set({ lastSyncedAt: syncedAt, status: "active" })
     .where(eq(mailAccounts.id, accountId));
+}
+
+export interface DueMailAccount {
+  id: string;
+  address: string;
+  syncIntervalMinutes: number;
+  lastSyncedAt: Date | null;
+}
+
+/**
+ * Accounts whose sync interval has elapsed, oldest first.
+ *
+ * `needs_reauth` and `disconnected` accounts are skipped until the owner fixes
+ * them; `error` accounts stay eligible so transient failures retry after the
+ * sync state's backoff. An active lease or a future `next_attempt_at` excludes
+ * the account, so a cron tick cannot pile work onto a running sync.
+ */
+export async function listAccountsDueForSync(
+  now: Date = new Date(),
+  limit = 5,
+  db: DbExecutor = getDb(),
+): Promise<DueMailAccount[]> {
+  const safeLimit = Math.min(Math.max(Math.trunc(limit), 1), 20);
+  const rows = await db
+    .select({
+      id: mailAccounts.id,
+      address: mailAccounts.address,
+      syncIntervalMinutes: mailAccounts.syncIntervalMinutes,
+      lastSyncedAt: mailAccounts.lastSyncedAt,
+    })
+    .from(mailAccounts)
+    .leftJoin(mailSyncState, eq(mailSyncState.accountId, mailAccounts.id))
+    .where(
+      and(
+        inArray(mailAccounts.status, ["active", "error"]),
+        or(
+          isNull(mailAccounts.lastSyncedAt),
+          sql`${mailAccounts.lastSyncedAt} <= ${now.toISOString()}::timestamptz - make_interval(mins => ${mailAccounts.syncIntervalMinutes})`,
+        ),
+        or(isNull(mailSyncState.nextAttemptAt), lte(mailSyncState.nextAttemptAt, now)),
+        or(isNull(mailSyncState.leaseExpiresAt), lte(mailSyncState.leaseExpiresAt, now)),
+      ),
+    )
+    .orderBy(sql`${mailAccounts.lastSyncedAt} ASC NULLS FIRST`, asc(mailAccounts.sortOrder))
+    .limit(safeLimit);
+
+  return rows.map((row) => ({
+    id: row.id,
+    address: row.address,
+    syncIntervalMinutes: row.syncIntervalMinutes,
+    lastSyncedAt: row.lastSyncedAt ?? null,
+  }));
 }
 
 /** Deletes the account; cached folders, threads and messages cascade away. */
