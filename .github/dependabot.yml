@@ -25,6 +25,12 @@ updates:
           - "react-dom"
           - "@types/react"
           - "@types/react-dom"
+    # typescript-eslint rejects TypeScript 7 until support lands
+    # (typescript-eslint#10940). Re-enable majors when it does.
+    ignore:
+      - dependency-name: "typescript"
+        update-types:
+          - "version-update:semver-major"
 
   - package-ecosystem: github-actions
     directory: /
