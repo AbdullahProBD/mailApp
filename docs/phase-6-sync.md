@@ -1,8 +1,9 @@
 # Phase 6 — Sync foundation
 
-Status: IMAP header sync, per-account health, manual resync and the thread list
-with folder navigation are implemented (`docs/phase-6-reading.md`). Bodies,
-attachments, Gmail/Graph APIs, scheduled sync and the reader follow.
+Status: IMAP header sync, per-account health, manual resync, scheduled sync and
+the thread list with folder navigation are implemented
+(`docs/ops/scheduler.md`, `docs/phase-6-reading.md`). Bodies, attachments,
+Gmail/Graph APIs and the reader follow.
 
 ## What was built
 
@@ -30,6 +31,10 @@ attachments, Gmail/Graph APIs, scheduled sync and the reader follow.
     every run, so repeat syncs cannot inflate counts.
 - **Manual resync** (`POST /api/accounts/[accountId]/sync`): owner-only,
   same-origin, rate-limited (10 per 15 minutes), with `no-store` responses.
+- **Scheduled sync** (`GET|POST /api/cron/sync`): constant-time bearer secret,
+  browser-initiated requests rejected, due accounts selected by interval,
+  backoff and lease state, at most five accounts and 45 seconds per tick.
+  Deployment steps are in `docs/ops/scheduler.md`.
 - **Account health UI**: last successful sync time, friendly last error and a
   "Sync now" button on each account. Authentication/credential failures mark the
   account `needs_reauth`; transient failures mark it `error`.
@@ -49,9 +54,9 @@ attachments, Gmail/Graph APIs, scheduled sync and the reader follow.
 - **Message bodies, attachments and the reader.** The thread list is implemented
   in `docs/phase-6-reading.md`; the sanitizer, conversation view and lazy body
   cache continue Phase 6.
-- **Scheduled/background sync and provider push webhooks.** The cron dispatcher
-  will call the same sync service; subscriptions and signature verification come
-  with the API providers.
+- **Provider push webhooks.** Gmail Pub/Sub and Microsoft Graph subscription
+  renewal will call the same sync service; signature verification and replay
+  protection come with those providers.
 - **Provider-side deletions and moves.** Header sync upserts but does not yet
   tombstone messages removed on the server.
 - **Quota and storage usage.** IMAP does not expose it; Graph and Gmail quota
@@ -63,3 +68,6 @@ attachments, Gmail/Graph APIs, scheduled sync and the reader follow.
 - Folder/message upsert idempotency, thread aggregates and latest-subject refresh.
 - Sync service success, idempotent repeat, timeout failure, missing account and
   OAuth-only `needs_reauth`.
+- Due-account selection (interval, status, backoff, lease), cron bearer
+  authorization, browser-origin rejection and scheduled-tick budget/failure
+  counting.
