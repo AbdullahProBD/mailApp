@@ -12,6 +12,10 @@ export interface ComboboxOption {
   disabled?: boolean;
   /** Extra terms matched by the filter but not shown. */
   keywords?: string[];
+  /** Secondary detail rendered under the option label. */
+  description?: string;
+  /** Optional group heading; options sharing a group render under it. */
+  group?: string;
 }
 
 export interface ComboboxProps {
@@ -23,6 +27,23 @@ export interface ComboboxProps {
   id?: string;
   className?: string;
   disabled?: boolean;
+}
+
+export interface ComboboxRenderGroup {
+  name: string;
+  entries: { option: ComboboxOption; index: number }[];
+}
+
+/** Group filtered options for rendering while keeping flat listbox indexes. */
+export function groupComboboxOptions(options: ComboboxOption[]): ComboboxRenderGroup[] {
+  const groups = new Map<string, ComboboxRenderGroup>();
+  options.forEach((option, index) => {
+    const name = option.group ?? "";
+    const group = groups.get(name);
+    if (group) group.entries.push({ option, index });
+    else groups.set(name, { name, entries: [{ option, index }] });
+  });
+  return Array.from(groups.values());
 }
 
 /** A searchable single-select: input + filtered listbox with combobox ARIA. */
@@ -105,6 +126,7 @@ export function Combobox({
   }
 
   const activeOption = open ? filtered[activeIndex] : undefined;
+  const groups = groupComboboxOptions(filtered);
 
   return (
     <div ref={containerRef} className={cn("relative", className)}>
@@ -159,37 +181,55 @@ export function Combobox({
           {filtered.length === 0 ? (
             <p className="px-2 py-1.5 text-sm text-muted-foreground">No results</p>
           ) : (
-            filtered.map((option, index) => (
-              <div
-                key={option.value}
-                id={`${listId}-option-${String(index)}`}
-                role="option"
-                aria-selected={option.value === value}
-                aria-disabled={option.disabled}
-                onPointerDown={(event) => {
-                  // Keep focus in the input so the listbox does not close early.
-                  event.preventDefault();
-                  choose(index);
-                }}
-                onPointerMove={() => {
-                  setActiveIndex(index);
-                }}
-                className={cn(
-                  "flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-sm transition-colors",
-                  index === activeIndex && "bg-surface-2",
-                  option.disabled && "cursor-not-allowed opacity-50",
-                  option.value === value && "text-accent",
-                )}
-              >
-                {option.icon ? (
-                  <span aria-hidden="true" className="text-muted-foreground">
-                    <Icon name={option.icon} size={16} />
+            groups.map((group) => {
+              const entries = group.entries.map(({ option, index }) => (
+                <div
+                  key={option.value}
+                  id={`${listId}-option-${String(index)}`}
+                  role="option"
+                  aria-selected={option.value === value}
+                  aria-disabled={option.disabled}
+                  onPointerDown={(event) => {
+                    // Keep focus in the input so the listbox does not close early.
+                    event.preventDefault();
+                    choose(index);
+                  }}
+                  onPointerMove={() => {
+                    setActiveIndex(index);
+                  }}
+                  className={cn(
+                    "flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-sm transition-colors",
+                    index === activeIndex && "bg-surface-2",
+                    option.disabled && "cursor-not-allowed opacity-50",
+                    option.value === value && "text-accent",
+                  )}
+                >
+                  {option.icon ? (
+                    <span aria-hidden="true" className="text-muted-foreground">
+                      <Icon name={option.icon} size={16} />
+                    </span>
+                  ) : null}
+                  <span className="flex min-w-0 flex-1 flex-col">
+                    <span className="truncate">{option.label}</span>
+                    {option.description ? (
+                      <span className="truncate text-xs text-muted-foreground">
+                        {option.description}
+                      </span>
+                    ) : null}
                   </span>
-                ) : null}
-                <span className="flex-1 truncate">{option.label}</span>
-                {option.value === value ? <Icon name="check" size={16} /> : null}
-              </div>
-            ))
+                  {option.value === value ? <Icon name="check" size={16} /> : null}
+                </div>
+              ));
+              if (!group.name) return entries;
+              return (
+                <div key={group.name} role="group" aria-label={group.name}>
+                  <p className="px-2 py-1 text-2xs font-semibold uppercase tracking-wide text-muted-foreground">
+                    {group.name}
+                  </p>
+                  {entries}
+                </div>
+              );
+            })
           )}
         </div>
       ) : null}

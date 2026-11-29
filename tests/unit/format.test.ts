@@ -138,6 +138,23 @@ describe("UI time rendering rule", () => {
   });
 });
 
+describe("explicit date order", () => {
+  const instant = new Date("2026-11-18T21:05:00Z");
+
+  it("renders day-month-year, month-day-year and year-month-day", () => {
+    expect(formatDate(instant, { timeZone: "UTC", dateFormat: "dmy" })).toBe("18 Nov 2026");
+    expect(formatDate(instant, { timeZone: "UTC", dateFormat: "mdy" })).toBe("Nov 18, 2026");
+    expect(formatDate(instant, { timeZone: "UTC", dateFormat: "ymd" })).toBe("2026-11-18");
+  });
+
+  it("keeps the selected zone when ordering the date", () => {
+    const lateUtc = new Date("2026-03-01T00:30:00Z");
+    expect(formatDate(lateUtc, { timeZone: "America/Los_Angeles", dateFormat: "dmy" })).toBe(
+      "28 Feb 2026",
+    );
+  });
+});
+
 describe("formatMonth", () => {
   it("renders only the month name", () => {
     expect(formatMonth(new Date("2026-11-18T21:05:00Z"), "UTC")).toBe("November");

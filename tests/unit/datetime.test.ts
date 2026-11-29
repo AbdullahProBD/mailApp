@@ -5,6 +5,7 @@ import {
   dateKeyInZone,
   formatInZone,
   formatOffset,
+  isSupportedTimeZone,
   offsetMinutes,
   zonedTimeToUtc,
 } from "@/lib/datetime/timezone";
@@ -146,5 +147,19 @@ describe("zoned wall time to UTC", () => {
     // Same wall clock (12:00) one day later, now in EDT (UTC-4).
     expect(after.toISOString()).toBe("2026-03-08T16:00:00.000Z");
     expect(formatInZone(after, "America/New_York")).toContain("12:00");
+  });
+});
+
+describe("time zone validation", () => {
+  it("accepts IANA zones and UTC", () => {
+    expect(isSupportedTimeZone("UTC")).toBe(true);
+    expect(isSupportedTimeZone("America/New_York")).toBe(true);
+    expect(isSupportedTimeZone("Asia/Kolkata")).toBe(true);
+  });
+
+  it("rejects unknown zones and oversized input", () => {
+    expect(isSupportedTimeZone("Mars/Olympus_Mons")).toBe(false);
+    expect(isSupportedTimeZone("")).toBe(false);
+    expect(isSupportedTimeZone("A".repeat(65))).toBe(false);
   });
 });

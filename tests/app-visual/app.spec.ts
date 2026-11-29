@@ -97,6 +97,41 @@ test("owner setup and authenticated screens", async ({ page }) => {
   await expect(page.getByRole("heading", { name: /Verify it/ })).toBeVisible();
   await expect(page).toHaveScreenshot("settings-accounts.png", { fullPage: true });
 
+  await page.getByRole("link", { name: "Time & formats" }).click();
+  await expect(page.getByRole("heading", { name: "Time & formats" })).toBeVisible();
+  await expect(page.getByRole("radio", { name: /24-hour/ })).toBeChecked();
+  await expect(page).toHaveScreenshot("settings-formats.png", {
+    fullPage: true,
+    // The preview intentionally shows the current instant.
+    mask: [page.getByText(/^Preview:/)],
+  });
+
+  await page.getByRole("link", { name: "General" }).click();
+  await expect(page.getByRole("heading", { name: "General", exact: true, level: 1 })).toBeVisible();
+  await expect(page).toHaveScreenshot("settings-general.png", { fullPage: true });
+
+  await page.getByRole("link", { name: "Reading" }).click();
+  await expect(page.getByRole("heading", { name: "Reading", exact: true, level: 1 })).toBeVisible();
+  await expect(page).toHaveScreenshot("settings-reading.png", { fullPage: true });
+
+  await page.getByRole("link", { name: "Composing" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Composing", exact: true, level: 1 }),
+  ).toBeVisible();
+  await expect(page).toHaveScreenshot("settings-composing.png", { fullPage: true });
+
+  await page.getByRole("link", { name: "Notifications" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Notifications", exact: true, level: 1 }),
+  ).toBeVisible();
+  await expect(page).toHaveScreenshot("settings-notifications.png", { fullPage: true });
+
+  await page.getByRole("link", { name: "Scheduling" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Scheduling", exact: true, level: 1 }),
+  ).toBeVisible();
+  await expect(page).toHaveScreenshot("settings-scheduling.png", { fullPage: true });
+
   await page.getByRole("link", { name: "Inbox" }).click();
   await expect(page.getByRole("heading", { name: "Your inbox" })).toBeVisible();
   await page.getByRole("button", { name: "Sign out", exact: true }).click();

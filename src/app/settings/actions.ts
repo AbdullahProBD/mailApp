@@ -1,9 +1,20 @@
 "use server";
 
 import { headers } from "next/headers";
+import { revalidatePath } from "next/cache";
 import { z } from "zod";
 
+import { isSupportedTimeZone } from "@/lib/datetime/timezone";
 import { assertSameOrigin } from "@/lib/security/request-context";
+import {
+  composingPreferencesSchema,
+  generalPreferencesSchema,
+  notificationPreferencesSchema,
+  readingPreferencesSchema,
+  schedulingPreferencesSchema,
+} from "@/lib/settings/preferences";
+import { appendAuditEntry } from "@/server/repositories/audit-log.repository";
+import { updateOwnerProfile } from "@/server/repositories/owner-profile.repository";
 import { SENDER_PROVIDER_KINDS } from "@/server/repositories/mail-sender-providers.repository";
 import {
   beginOwnerStepUp,
@@ -11,6 +22,7 @@ import {
   changeOwnerPassword,
   completeOwnerStepUp,
   configureOwnerEmailOtp,
+  getOwner,
   removeOwnerMfaMethod,
   regenerateOwnerRecoveryCodes,
   revokeAllOwnerSessions,
@@ -163,4 +175,136 @@ export async function verifyEmailEnrollmentAction(input: unknown) {
     .safeParse(input);
   if (!parsed.success) return { ok: false as const };
   return { ok: await verifyOwnerEmailOtpEnrollment(parsed.data) };
+}
+
+const timeFormatsSchema = z.object({
+  timezone: z.string().min(1).max(64),
+  hourCycle: z.union([z.literal(12), z.literal(24)]),
+  dateFormat: z.enum(["dmy", "mdy", "ymd"]),
+  weekStartsOn: z.int().min(0).max(6),
+});
+
+/** Saves the owner's time zone and format preferences. */
+export async function updateTimeFormatsAction(input: unknown) {
+  if (!(await validateMutation())) return { ok: false as const, error: "invalid" as const };
+
+  const parsed = timeFormatsSchema.safeParse(input);
+  if (!parsed.success || !isSupportedTimeZone(parsed.data.timezone)) {
+    return { ok: false as const, error: "invalid" as const };
+  }
+
+  const authenticated = await getOwner();
+  if (!authenticated) return { ok: false as const, error: "unauthorized" as const };
+
+  await updateOwnerProfile(authenticated.owner.id, parsed.data);
+  await appendAuditEntry({
+    action: "settings.time_formats.updated",
+    actor: "owner",
+    targetType: "owner_profile",
+    targetId: authenticated.owner.id,
+  });
+  revalidatePath("/settings/formats");
+  revalidatePath("/");
+  return { ok: true as const };
+}
+
+/** General appearance and start-page preferences. */
+export async function updateGeneralSettingsAction(input: unknown) {
+  if (!(await validateMutation())) return { ok: false as const, error: "invalid" as const };
+  const parsed = generalPreferencesSchema.safeParse(input);
+  if (!parsed.success) return { ok: false as const, error: "invalid" as const };
+
+  const authenticated = await getOwner();
+  if (!authenticated) return { ok: false as const, error: "unauthorized" as const };
+
+  await updateOwnerProfile(authenticated.owner.id, parsed.data);
+  await appendAuditEntry({
+    action: "settings.general.updated",
+    actor: "owner",
+    targetType: "owner_profile",
+    targetId: authenticated.owner.id,
+  });
+  revalidatePath("/settings/general");
+  revalidatePath("/");
+  return { ok: true as const };
+}
+
+/** Reading preferences: remote images, threads, read delay and pane position. */
+export async function updateReadingSettingsAction(input: unknown) {
+  if (!(await validateMutation())) return { ok: false as const, error: "invalid" as const };
+  const parsed = readingPreferencesSchema.safeParse(input);
+  if (!parsed.success) return { ok: false as const, error: "invalid" as const };
+
+  const authenticated = await getOwner();
+  if (!authenticated) return { ok: false as const, error: "unauthorized" as const };
+
+  await updateOwnerProfile(authenticated.owner.id, parsed.data);
+  await appendAuditEntry({
+    action: "settings.reading.updated",
+    actor: "owner",
+    targetType: "owner_profile",
+    targetId: authenticated.owner.id,
+  });
+  revalidatePath("/settings/reading");
+  return { ok: true as const };
+}
+
+/** Composing preferences: reply target and undo-send window. */
+export async function updateComposingSettingsAction(input: unknown) {
+  if (!(await validateMutation())) return { ok: false as const, error: "invalid" as const };
+  const parsed = composingPreferencesSchema.safeParse(input);
+  if (!parsed.success) return { ok: false as const, error: "invalid" as const };
+
+  const authenticated = await getOwner();
+  if (!authenticated) return { ok: false as const, error: "unauthorized" as const };
+
+  await updateOwnerProfile(authenticated.owner.id, parsed.data);
+  await appendAuditEntry({
+    action: "settings.composing.updated",
+    actor: "owner",
+    targetType: "owner_profile",
+    targetId: authenticated.owner.id,
+  });
+  revalidatePath("/settings/composing");
+  return { ok: true as const };
+}
+
+/** Notification channels and quiet hours. */
+export async function updateNotificationSettingsAction(input: unknown) {
+  if (!(await validateMutation())) return { ok: false as const, error: "invalid" as const };
+  const parsed = notificationPreferencesSchema.safeParse(input);
+  if (!parsed.success) return { ok: false as const, error: "invalid" as const };
+
+  const authenticated = await getOwner();
+  if (!authenticated) return { ok: false as const, error: "unauthorized" as const };
+
+  await updateOwnerProfile(authenticated.owner.id, parsed.data);
+  await appendAuditEntry({
+    action: "settings.notifications.updated",
+    actor: "owner",
+    targetType: "owner_profile",
+    targetId: authenticated.owner.id,
+  });
+  revalidatePath("/settings/notifications");
+  return { ok: true as const };
+}
+
+/** Scheduling defaults: drip spacing, caps and late-send threshold. */
+export async function updateSchedulingSettingsAction(input: unknown) {
+  if (!(await validateMutation())) return { ok: false as const, error: "invalid" as const };
+  const parsed = schedulingPreferencesSchema.safeParse(input);
+  if (!parsed.success) return { ok: false as const, error: "invalid" as const };
+
+  const authenticated = await getOwner();
+  if (!authenticated) return { ok: false as const, error: "unauthorized" as const };
+
+  await updateOwnerProfile(authenticated.owner.id, parsed.data);
+  await appendAuditEntry({
+    action: "settings.scheduling.updated",
+    actor: "owner",
+    targetType: "owner_profile",
+    targetId: authenticated.owner.id,
+  });
+  revalidatePath("/settings/scheduling");
+  return { ok: true as const };
 }

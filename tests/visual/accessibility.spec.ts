@@ -35,6 +35,25 @@ test("dark theme keeps contrast for alerts and cards", async ({ page }) => {
  * never mounted cannot be audited.
  */
 test.describe("open and focused states", () => {
+  test("split button menu", async ({ page }) => {
+    await openStory(page, "primitives-buttons--split-button-story");
+    await page.getByRole("button", { name: "More send options" }).click();
+    await expect(page.getByRole("menu")).toBeVisible();
+    await expectNoViolations(page);
+  });
+
+  test("chip input tags and removal controls", async ({ page }) => {
+    await openStory(page, "primitives-forms--chip-input-story");
+    await page.getByRole("textbox", { name: "Recipients" }).focus();
+    await expectNoViolations(page);
+  });
+
+  test("multi-select listbox", async ({ page }) => {
+    await openStory(page, "primitives-forms--multi-select-story");
+    await page.getByRole("combobox", { name: "People" }).click();
+    await expect(page.getByRole("listbox", { name: "People" })).toBeVisible();
+    await expectNoViolations(page);
+  });
   test("folder select listbox", async ({ page }) => {
     await openStory(page, "primitives-forms--select-and-combobox");
     await page.locator('[aria-haspopup="listbox"]').first().click();
@@ -56,10 +75,30 @@ test.describe("open and focused states", () => {
     await expectNoViolations(page);
   });
 
-  test("action menu", async ({ page }) => {
+  test("grouped combobox listbox", async ({ page }) => {
+    await openStory(page, "primitives-forms--combobox-groups");
+    await page.locator("#combobox-grouped").click();
+    await expect(page.getByRole("group", { name: "Engineering" })).toBeVisible();
+    await expectNoViolations(page);
+  });
+
+  test("action menu and nested submenu", async ({ page }) => {
     await openStory(page, "primitives-navigation--action-menu");
-    await page.locator('[aria-haspopup="menu"]').click();
-    await expect(page.getByRole("menu")).toBeVisible();
+    await page.getByRole("button", { name: "More actions" }).click();
+    await expect(page.getByRole("menu", { name: "More actions" })).toBeVisible();
+    await page.getByRole("button", { name: "Nested actions" }).click();
+    const submenuTrigger = page.getByRole("menuitem", { name: "Move to" });
+    await submenuTrigger.click();
+    await expect(page.getByRole("menu", { name: "Move to" })).toBeVisible();
+    await expectNoViolations(page);
+  });
+
+  test("context menu accessibility after keyboard invocation", async ({ page }) => {
+    await openStory(page, "primitives-navigation--action-menu");
+    const region = page.getByRole("group", { name: "Message actions" });
+    await region.focus();
+    await page.keyboard.press("Shift+F10");
+    await expect(page.getByRole("menu", { name: "Message actions" })).toBeVisible();
     await expectNoViolations(page);
   });
 

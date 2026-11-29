@@ -98,6 +98,54 @@ test.describe("keyboard operability", () => {
     await expect(trigger).toBeFocused();
   });
 
+  test("split button activates its primary action and menu action", async ({ page }) => {
+    await openStory(page, "primitives-keyboard--split-button-demo-story");
+    const primary = page.getByRole("button", { name: "Send", exact: true });
+    await primary.focus();
+    await page.keyboard.press("Enter");
+    await expect(page.getByTestId("split-button-value")).toHaveText("send");
+
+    const menuTrigger = page.getByRole("button", { name: "More send options" });
+    await menuTrigger.focus();
+    await page.keyboard.press("Enter");
+    await expect(page.getByRole("menu")).toBeVisible();
+    await page.keyboard.press("ArrowDown");
+    await page.keyboard.press("Enter");
+    await expect(page.getByTestId("split-button-value")).toHaveText("draft");
+    await expect(menuTrigger).toBeFocused();
+  });
+
+  test("chip input adds and removes tags with the keyboard", async ({ page }) => {
+    await openStory(page, "primitives-keyboard--chip-input-demo-story");
+    const input = page.getByRole("textbox", { name: "Recipients" });
+    await input.fill("grace@example.com");
+    await page.keyboard.press("Enter");
+    await expect(page.getByTestId("chip-input-value")).toHaveText(
+      "ada@example.com,grace@example.com",
+    );
+
+    const remove = page.getByRole("button", { name: "Remove grace@example.com" });
+    await remove.focus();
+    await page.keyboard.press("Enter");
+    await expect(page.getByTestId("chip-input-value")).toHaveText("ada@example.com");
+  });
+
+  test("multi-select filters, toggles and removes options", async ({ page }) => {
+    await openStory(page, "primitives-keyboard--multi-select-demo-story");
+    const input = page.getByRole("combobox", { name: "People" });
+    await input.fill("gra");
+    await expect(page.getByRole("option", { name: "Grace Hopper" })).toBeVisible();
+    await expect(page.getByRole("option")).toHaveCount(1);
+    await page.keyboard.press("Enter");
+    await expect(page.getByTestId("multi-select-value")).toHaveText("grace");
+
+    await input.fill("");
+    const remove = page.getByRole("button", { name: "Remove Grace Hopper" });
+    await remove.focus();
+    await page.keyboard.press("Enter");
+    await expect(page.getByTestId("multi-select-value")).toHaveText("none");
+  });
+
   test("combobox filters and selects with the keyboard", async ({ page }) => {
     await openStory(page, "primitives-keyboard--combobox-demo-story");
     const input = page.getByRole("combobox", { name: "Recipient" });
@@ -132,6 +180,95 @@ test.describe("keyboard operability", () => {
     await page.keyboard.press("Escape");
   });
 
+  test("menu supports first-letter type-ahead", async ({ page }) => {
+    await openStory(page, "primitives-keyboard--menu-demo-story");
+    await page.getByRole("button", { name: "More actions" }).focus();
+    await page.keyboard.press("Enter");
+    await expect(page.getByRole("menuitem", { name: "Reply" })).toBeFocused();
+    await page.keyboard.press("a");
+    await expect(page.getByRole("menuitem", { name: "Archive" })).toBeFocused();
+    await page.keyboard.press("Escape");
+  });
+
+  test("toggle reports pressed state with Enter and Space", async ({ page }) => {
+    await openStory(page, "primitives-buttons--toggles");
+    const bold = page.getByRole("button", { name: "Bold" });
+    await bold.focus();
+    await page.keyboard.press("Enter");
+    await expect(bold).toHaveAttribute("aria-pressed", "true");
+    await page.keyboard.press("Space");
+    await expect(bold).toHaveAttribute("aria-pressed", "false");
+    await expect(page.getByTestId("toggle-value")).toHaveText("false:false:false");
+  });
+
+  test("grouped select moves across groups with the keyboard", async ({ page }) => {
+    await openStory(page, "primitives-forms--select-groups");
+    const trigger = page.getByRole("button", { name: /Move to/ });
+    await trigger.focus();
+    await page.keyboard.press("Enter");
+    await expect(page.getByRole("group", { name: "System folders" })).toBeVisible();
+    await page.keyboard.press("End");
+    await expect(page.getByRole("option", { name: "Receipts" })).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(page.getByRole("listbox")).toBeHidden();
+    await expect(trigger).toBeFocused();
+  });
+
+  test("scroll area scrolls with the keyboard when focused", async ({ page }) => {
+    await openStory(page, "primitives-composition--scroll-area");
+    const region = page.getByRole("region", { name: "Folder list" });
+    await region.focus();
+    await expect
+      .poll(() => region.evaluate((element) => (element as HTMLElement).scrollTop))
+      .toBe(0);
+    await page.keyboard.press("PageDown");
+    await expect
+      .poll(() => region.evaluate((element) => (element as HTMLElement).scrollTop))
+      .toBeGreaterThan(0);
+  });
+
+  test("nested menu opens, traverses, closes and restores focus", async ({ page }) => {
+    await openStory(page, "primitives-navigation--action-menu");
+    const trigger = page.getByRole("button", { name: "Nested actions" });
+    await trigger.focus();
+    await page.keyboard.press("Enter");
+    const rootMenu = page.getByRole("menu", { name: "Nested actions" });
+    const submenuTrigger = rootMenu.getByRole("menuitem", { name: "Move to" });
+    await expect(rootMenu).toBeVisible();
+    await expect(submenuTrigger).toBeFocused();
+    await page.keyboard.press("ArrowRight");
+    const submenu = rootMenu.locator('[role="menu"][aria-labelledby]');
+    await expect(submenu).toBeVisible();
+    await expect(submenu.getByRole("menuitem", { name: "Inbox" })).toBeFocused();
+    await page.keyboard.press("ArrowDown");
+    await expect(submenu.getByRole("menuitem", { name: "Archive" })).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(submenu).toBeHidden();
+    await expect(submenuTrigger).toBeFocused();
+    await page.keyboard.press("ArrowRight");
+    await expect(submenu.getByRole("menuitem", { name: "Inbox" })).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(rootMenu).toBeHidden();
+    await expect(trigger).toBeFocused();
+  });
+
+  test("context menu opens by pointer and keyboard and restores focus", async ({ page }) => {
+    await openStory(page, "primitives-navigation--action-menu");
+    const region = page.getByRole("group", { name: "Message actions" });
+    await region.click({ button: "right" });
+    const menu = page.getByRole("menu", { name: "Message actions" });
+    await expect(menu).toBeVisible();
+    await expect(menu.getByRole("menuitem", { name: "Reply" })).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(menu).toBeHidden();
+    await expect(region).toBeFocused();
+
+    await page.keyboard.press("Shift+F10");
+    await expect(menu).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(region).toBeFocused();
+  });
+
   test("dialog traps focus, closes on Escape and restores focus", async ({ page }) => {
     await openStory(page, "primitives-keyboard--dialog-demo-story");
     const opener = page.getByRole("button", { name: "Open dialog" });
@@ -148,6 +285,18 @@ test.describe("keyboard operability", () => {
 
     await page.keyboard.press("Escape");
     await expect(dialog).toBeHidden();
+    await expect(opener).toBeFocused();
+  });
+
+  test("sheet opens, traps focus and restores focus on Escape", async ({ page }) => {
+    await openStory(page, "primitives-keyboard--sheet-demo-story");
+    const opener = page.getByRole("button", { name: "Open sheet" });
+    await opener.focus();
+    await page.keyboard.press("Enter");
+    const sheet = page.getByRole("dialog", { name: "Message actions" });
+    await expect(sheet).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(sheet).toBeHidden();
     await expect(opener).toBeFocused();
   });
 
@@ -234,7 +383,8 @@ test.describe("keyboard operability", () => {
       await openStory(page, "primitives-pickers--date-and-time");
       const zone = page.getByRole("combobox", { name: "Time zone" });
       await zone.fill(scenario.zone);
-      await page.getByRole("option", { name: scenario.zone, exact: true }).click();
+      await expect(page.getByRole("option")).toHaveCount(1);
+      await page.getByRole("option").click();
 
       for (let month = 3; month < scenario.month; month += 1) {
         await page.getByRole("button", { name: "Next month" }).click();
@@ -255,12 +405,29 @@ test.describe("keyboard operability", () => {
     }
   });
 
+  test("date-time presets update values", async ({ page }) => {
+    await openStory(page, "primitives-pickers--date-and-time");
+    const output = page.getByTestId("datetime-value");
+    await page.getByRole("button", { name: "Tomorrow morning" }).click();
+    await expect(output).toContainText("16 Mar 2026");
+    await expect(output).toContainText("09:00");
+  });
+
+  test("date-time presets respect inclusive bounds", async ({ page }) => {
+    await openStory(page, "primitives-pickers--date-and-time-bounds");
+    await expect(page.getByRole("button", { name: "Later today" })).toBeEnabled();
+    await expect(page.getByRole("button", { name: "Tomorrow morning" })).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Next Monday" })).toBeDisabled();
+  });
+
   test("date-time picker keeps the wall time and re-resolves when the zone changes", async ({
     page,
   }) => {
     await openStory(page, "primitives-pickers--date-and-time");
-    await page.getByRole("combobox", { name: "Time zone" }).fill("America/New_York");
-    await page.getByRole("option", { name: "America/New_York", exact: true }).click();
+    const zone = page.getByRole("combobox", { name: "Time zone" });
+    await zone.fill("America/New_York");
+    await expect(page.getByRole("option")).toHaveCount(1);
+    await page.getByRole("option").click();
 
     // The story starts at 09:30 Europe/London. 13:30Z is 09:30 in New York,
     // so the wall-clock value stays fixed while the UTC instant is re-resolved.

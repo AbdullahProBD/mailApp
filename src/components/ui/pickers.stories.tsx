@@ -58,7 +58,12 @@ function DateTimeExample() {
   });
   return (
     <div className="story-stack">
-      <DateTimePicker value={value} onChange={setValue} minuteStep={5} />
+      <DateTimePicker
+        value={value}
+        onChange={setValue}
+        minuteStep={5}
+        now={new Date("2026-03-15T12:00:00.000Z")}
+      />
       <output data-testid="datetime-value" className="font-mono text-xs">
         UTC {formatDateTime(value.instant, { timeZone: "UTC" })} · {value.timeZone}
       </output>
@@ -68,6 +73,22 @@ function DateTimeExample() {
 
 export const DateAndTime: Story = {
   render: () => <DateTimeExample />,
+};
+
+export const DateAndTimeBounds: Story = {
+  name: "Date and Time Bounds",
+  render: () => (
+    <div className="story-stack">
+      <DateTimePicker
+        value={{ instant: new Date("2026-03-15T09:30:00.000Z"), timeZone: "UTC" }}
+        onChange={() => undefined}
+        now={new Date("2026-03-15T12:00:00.000Z")}
+        minDate="2026-03-15"
+        maxDate="2026-03-15"
+      />
+      <output data-testid="datetime-bounds-value">2026-03-15T09:30:00Z · UTC</output>
+    </div>
+  ),
 };
 
 export const TimeZones: Story = {

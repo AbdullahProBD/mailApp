@@ -1,14 +1,25 @@
 # Phase 5 — Mail accounts, and the v2 scheduling foundation
 
-Status: implemented and validated. Mail sync/reading starts in Phase 6.
+Status: core account management implemented and validated; mail sync/reading starts in Phase 6.
 
 ## What was built
 
 - **Add-account flow** (`/settings/accounts`) with provider tiles for Gmail, Outlook /
   Microsoft 365, Yahoo, iCloud, Fastmail, Zoho and custom IMAP/SMTP.
-  Gmail and Microsoft are OAuth-scaffolded only until `GOOGLE_*` / `MICROSOFT_*`
-  client credentials exist; the server rejects them with a clear message and the
-  UI disables the action.
+- **OAuth 2.0 + PKCE** for Gmail and Microsoft:
+  - `/api/accounts/oauth/[provider]/start` requires a signed-in owner with a fresh
+    step-up, generates state + a 48-byte verifier, stores them in an encrypted,
+    HttpOnly, `SameSite=Lax` cookie with a ten-minute lifetime, and redirects to the
+    provider with the S256 challenge.
+  - `/api/accounts/oauth/[provider]/callback` rejects provider errors, validates the
+    state with a constant-time comparison, clears the cookie before the token
+    exchange, and rejects expired flows. Tokens are encrypted with the account row
+    id as associated data; the browser only receives a status code.
+  - Scopes are least-privilege (`gmail.modify` + `gmail.send` with offline access;
+    Graph `Mail.ReadWrite` + `Mail.Send` with `offline_access`). Reconnecting an
+    existing address replaces its tokens and clears `needs_reauth`.
+  - Without `GOOGLE_*` / `MICROSOFT_*` credentials the start route returns a clear
+    `not-configured` status; the IMAP path remains available.
 - **Connection test before saving** using `imapflow` (IMAP login + folder listing)
   and `nodemailer` (SMTP verify). Errors map to `invalid | auth | tls | network |
 timeout` with friendly messages; raw server responses never reach the UI or logs.
@@ -18,6 +29,13 @@ timeout` with friendly messages; raw server responses never reach the UI or logs
 - **Per-account personalization**: display name, icon colour from the Phase 4
   picker, reply-to, sync interval, default sender, and drag-and-drop / keyboard
   reordering.
+- **Account icon upload**: PNG/JPEG/WebP up to 512 KB is decoded with `sharp`,
+  rotated by EXIF and re-encoded to a square 256×256 WebP with metadata stripped.
+  The original file is never stored. Bytes live in `account_icons` (migration
+  `0012_account_icons.sql`) and are served only to the signed-in owner from
+  `/api/accounts/[accountId]/icon` with `nosniff`, a sandbox CSP, private caching
+  and an inline attachment filename. SVG and non-image uploads are rejected, and
+  decoding is bounded to 20 megapixels.
 - **Account health**: status badge (active, needs re-authentication, error,
   disconnected) plus a banner on the inbox for accounts that need attention.
 - **Safe disconnect**: requires a fresh password + 2FA step-up and typing the
@@ -25,6 +43,30 @@ timeout` with friendly messages; raw server responses never reach the UI or logs
   and scheduled rows.
 - **Unified inbox shell** with an account colour dot per chip and an
   "All accounts" filter that will scope the message list in Phase 6.
+- **Time zone and formats settings** (`/settings/formats`): searchable IANA zone,
+  12/24-hour clock, explicit day/month/year order, first day of the week, and a
+  live preview. Migration `0011_time_formats.sql` persists the defaults on
+  `owner_profile` with database checks; `formatDate` honours the explicit order
+  while still rendering in the selected zone.
+- **General, Reading and Composing settings** (`/settings/general`,
+  `/settings/reading`, `/settings/composing`):
+  - General: theme, accent, density, language and start page. Appearance applies
+    instantly through the existing theme provider and is persisted to the account;
+    a new device adopts the saved appearance only when the browser has no local
+    choice, so there is no theme flash.
+  - Reading: remote-image policy, conversation view, mark-as-read delay (0–60 s)
+    and reading-pane position.
+  - Composing: default reply mode and the undo-send window (5–30 s).
+  - Migration `0013_settings_preferences.sql` adds checked columns. Every form
+    validates in Zod, saves optimistically and restores the last saved values if
+    the action fails.
+- **Notification and Scheduling settings** (`/settings/notifications`,
+  `/settings/scheduling`):
+  - Notifications: in-app toggle, browser-push preference, and quiet-hours window
+    with `HH:MM` validation at both Zod and database level.
+  - Scheduling: default drip spacing (presets plus custom 5–3600 s), per-account
+    daily send cap, late-send threshold and maximum batch size (capped at 500).
+  - Migration `0014_notification_scheduling.sql` persists them with range checks.
 - **v2 time rule**: `src/lib/datetime/format.ts` is the only UI time formatter
   (`formatTime`, `formatDateTime`, `formatDate`, `formatMonthYear`), always minute
   precision. An ESLint rule rejects `Intl.DateTimeFormat` and locale methods in UI
@@ -55,19 +97,24 @@ timeout` with friendly messages; raw server responses never reach the UI or logs
 
 ## Residual risks / not yet implemented
 
-- **OAuth 2.0 with PKCE** is not wired: it needs registered client IDs/secrets and
-  callback URLs. Until then those providers are explicitly unavailable rather
-  than faked.
-- **Icon upload** (image validation, re-encoding, private bucket + signed URLs) is
-  not implemented; accounts use the colour/icon picker value only.
+- **Live OAuth end-to-end** still needs registered client IDs/secrets and callback
+  URLs. The flow, PKCE/state validation and token storage are implemented and
+  unit-tested, but CI cannot complete a real provider consent without credentials.
 - **Manual resync, quota/storage usage and the error log** depend on the Phase 6
   mail engine and provider APIs.
 - **Per-account send-as aliases and signatures** are schema-ready
   (`signature_id`) but the management UI lands with the composer.
+- **The wider settings area** (Rules and filters, Labels and folders, Keyboard
+  shortcuts, Data and privacy, About) is not built yet; Security, Accounts,
+  Time & formats, General, Reading, Composing, Notifications and Scheduling are
+  live. The browser-push preference is stored, but delivery needs the notification
+  service that arrives with the mail engine.
 - **Connection tests accept an arbitrary host/port** (TLS-verified). A full SSRF
   guard (private-range block, DNS re-resolution) is part of Phase 10 hardening;
   today the deployment target is serverless with no private network reachability.
 - Automated tests cover the pure mapping, encryption/tamper, repository updates,
-  migration constraints and the full account settings journey; a live IMAP/SMTP
-  test server (GreenMail/Dovecot) is still needed for a true end-to-end connect
-  test in CI.
+  migration constraints, OAuth PKCE/URL/profile parsing, icon re-encoding and
+  rejection (text, SVG, empty, oversized), date ordering, zone validation,
+  settings preference schemas/persistence, and the full account settings journey;
+  a live IMAP/SMTP test server (GreenMail/Dovecot) is still needed for a true
+  end-to-end connect test in CI.

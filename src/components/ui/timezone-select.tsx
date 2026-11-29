@@ -2,6 +2,7 @@
 
 import { useMemo } from "react";
 
+import { formatDateTime } from "@/lib/datetime/format";
 import { formatOffset } from "@/lib/datetime/timezone";
 import { Combobox } from "./combobox";
 
@@ -41,8 +42,22 @@ export interface TimezoneSelectProps {
 }
 
 export function TimezoneSelect({ value, onChange, className, now }: TimezoneSelectProps) {
-  const options = useMemo(() => supportedZones().map((zone) => ({ value: zone, label: zone })), []);
-  const offset = useMemo(() => formatOffset(now ?? new Date(), value), [now, value]);
+  const reference = useMemo(() => now ?? new Date(), [now]);
+  const options = useMemo(
+    () =>
+      supportedZones().map((zone) => {
+        const offset = formatOffset(reference, zone);
+        const localTime = formatDateTime(reference, { timeZone: zone, locale: "en-GB" });
+        return {
+          value: zone,
+          label: zone,
+          description: `${offset} · ${localTime}`,
+          keywords: [offset, localTime],
+        };
+      }),
+    [reference],
+  );
+  const offset = useMemo(() => formatOffset(reference, value), [reference, value]);
 
   return (
     <div className={className}>

@@ -9,10 +9,14 @@ import { Accordion } from "@/components/ui/accordion";
 import { Button } from "@/components/ui/button";
 import { Calendar } from "@/components/ui/calendar";
 import { Checkbox } from "@/components/ui/checkbox";
+import { ChipInput } from "@/components/ui/chip-input";
 import { Combobox } from "@/components/ui/combobox";
 import { Dialog } from "@/components/ui/dialog";
 import { DropdownMenu } from "@/components/ui/dropdown-menu";
+import { MultiSelect } from "@/components/ui/multi-select";
 import { Radio } from "@/components/ui/radio";
+import { Sheet } from "@/components/ui/sheet";
+import { SplitButton } from "@/components/ui/split-button";
 import { Select } from "@/components/ui/select";
 import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
@@ -201,6 +205,87 @@ export const ComboboxDemoStory: Story = {
   render: () => <ComboboxDemo />,
 };
 
+function ChipInputDemo() {
+  const [value, setValue] = useState(["ada@example.com"]);
+  return (
+    <div className="story-stack" style={{ maxWidth: "24rem" }}>
+      <ChipInput value={value} onChange={setValue} label="Recipients" />
+      <output data-testid="chip-input-value">{value.join(",") || "none"}</output>
+    </div>
+  );
+}
+
+export const ChipInputDemoStory: Story = {
+  name: "Chip Input",
+  render: () => <ChipInputDemo />,
+};
+
+const MULTI_SELECT_OPTIONS = [
+  { value: "ada", label: "Ada Lovelace" },
+  { value: "grace", label: "Grace Hopper" },
+  { value: "alan", label: "Alan Turing" },
+];
+
+function MultiSelectDemo() {
+  const [value, setValue] = useState<string[]>([]);
+  return (
+    <div className="story-stack" style={{ maxWidth: "24rem" }}>
+      <MultiSelect
+        value={value}
+        onChange={setValue}
+        options={MULTI_SELECT_OPTIONS}
+        label="People"
+        placeholder="Search people…"
+      />
+      <output data-testid="multi-select-value">{value.join(",") || "none"}</output>
+    </div>
+  );
+}
+
+export const MultiSelectDemoStory: Story = {
+  name: "Multi Select",
+  render: () => <MultiSelectDemo />,
+};
+
+function SplitButtonDemo() {
+  const [action, setAction] = useState("none");
+  return (
+    <div className="story-stack">
+      <SplitButton
+        label="Send"
+        menuLabel="More send options"
+        onClick={() => {
+          setAction("send");
+        }}
+        items={[
+          {
+            type: "item",
+            value: "schedule",
+            label: "Schedule send",
+            onSelect: () => {
+              setAction("schedule");
+            },
+          },
+          {
+            type: "item",
+            value: "draft",
+            label: "Save as draft",
+            onSelect: () => {
+              setAction("draft");
+            },
+          },
+        ]}
+      />
+      <output data-testid="split-button-value">{action}</output>
+    </div>
+  );
+}
+
+export const SplitButtonDemoStory: Story = {
+  name: "Split Button",
+  render: () => <SplitButtonDemo />,
+};
+
 function MenuDemo() {
   const [action, setAction] = useState("none");
   return (
@@ -294,6 +379,44 @@ function DialogDemo() {
 export const DialogDemoStory: Story = {
   name: "Dialog",
   render: () => <DialogDemo />,
+};
+
+function SheetDemo() {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <Button
+        onClick={() => {
+          setOpen(true);
+        }}
+      >
+        Open sheet
+      </Button>
+      <Sheet
+        open={open}
+        onOpenChange={setOpen}
+        title="Message actions"
+        description="Choose what to do with the selected message"
+        footer={
+          <Button
+            variant="ghost"
+            onClick={() => {
+              setOpen(false);
+            }}
+          >
+            Cancel
+          </Button>
+        }
+      >
+        <p style={{ fontSize: "0.875rem" }}>Sheet content is reachable by keyboard.</p>
+      </Sheet>
+    </>
+  );
+}
+
+export const SheetDemoStory: Story = {
+  name: "Sheet",
+  render: () => <SheetDemo />,
 };
 
 export const TooltipDemo: Story = {

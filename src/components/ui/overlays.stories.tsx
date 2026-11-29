@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { CommandPalette } from "@/components/ui/command";
 import { Dialog } from "@/components/ui/dialog";
 import { Drawer } from "@/components/ui/drawer";
+import { Sheet } from "@/components/ui/sheet";
 import { Input } from "@/components/ui/input";
 import { Popover } from "@/components/ui/popover";
 import { ToastProvider, useToast } from "@/components/ui/toast";
@@ -61,6 +62,35 @@ export const DrawerPanel: Story = {
         </p>
       </div>
     </Drawer>
+  ),
+};
+
+export const SheetPanel: Story = {
+  render: () => (
+    <Sheet
+      open
+      onOpenChange={() => undefined}
+      title="Message actions"
+      description="Choose what to do with the selected message"
+      footer={
+        <>
+          <Button variant="ghost">Cancel</Button>
+          <Button variant="danger">Delete</Button>
+        </>
+      }
+    >
+      <div style={{ display: "grid", gap: "0.25rem" }}>
+        <Button variant="ghost" size="sm">
+          Mark as unread
+        </Button>
+        <Button variant="ghost" size="sm">
+          Add star
+        </Button>
+        <Button variant="ghost" size="sm">
+          Move to folder
+        </Button>
+      </div>
+    </Sheet>
   ),
 };
 

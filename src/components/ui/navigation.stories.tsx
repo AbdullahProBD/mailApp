@@ -2,7 +2,7 @@ import type { Meta, StoryObj } from "@storybook/react-vite";
 
 import { Accordion } from "@/components/ui/accordion";
 import { Breadcrumb } from "@/components/ui/breadcrumb";
-import { DropdownMenu } from "@/components/ui/dropdown-menu";
+import { ContextMenu, DropdownMenu } from "@/components/ui/dropdown-menu";
 import { Pagination } from "@/components/ui/pagination";
 import { Tabs } from "@/components/ui/tabs";
 
@@ -92,20 +92,55 @@ export const PaginationControls: Story = {
 
 export const ActionMenu: Story = {
   render: () => (
-    <div className="story-row" style={{ paddingBottom: "14rem" }}>
-      <DropdownMenu
-        trigger="More"
-        triggerClassName={triggerClass}
-        triggerLabel="More actions"
+    <div className="story-stack" style={{ paddingBottom: "14rem" }}>
+      <div className="story-row">
+        <DropdownMenu
+          trigger="More actions"
+          triggerClassName={triggerClass}
+          triggerLabel="More actions"
+          items={[
+            { type: "label", label: "Message" },
+            { type: "item", value: "reply", label: "Reply", icon: "arrow-left", shortcut: "R" },
+            {
+              type: "item",
+              value: "forward",
+              label: "Forward",
+              icon: "arrow-right",
+              shortcut: "F",
+            },
+            { type: "separator" },
+            { type: "item", value: "archive", label: "Archive", icon: "archive" },
+            { type: "item", value: "delete", label: "Delete", icon: "trash", danger: true },
+          ]}
+        />
+        <DropdownMenu
+          trigger="Nested actions"
+          triggerClassName={triggerClass}
+          triggerLabel="Nested actions"
+          items={[
+            {
+              type: "submenu",
+              value: "move-to",
+              label: "Move to",
+              items: [
+                { type: "item", value: "inbox", label: "Inbox" },
+                { type: "item", value: "archive", label: "Archive" },
+              ],
+            },
+            { type: "item", value: "mark-read", label: "Mark as read" },
+          ]}
+        />
+      </div>
+      <ContextMenu
+        label="Message actions"
+        className="rounded-md border border-border bg-surface-2 p-4 text-sm"
         items={[
-          { type: "label", label: "Message" },
-          { type: "item", value: "reply", label: "Reply", icon: "arrow-left", shortcut: "R" },
-          { type: "item", value: "forward", label: "Forward", icon: "arrow-right", shortcut: "F" },
-          { type: "separator" },
-          { type: "item", value: "archive", label: "Archive", icon: "archive" },
-          { type: "item", value: "delete", label: "Delete", icon: "trash", danger: true },
+          { type: "item", value: "reply", label: "Reply" },
+          { type: "item", value: "archive", label: "Archive" },
         ]}
-      />
+      >
+        Right-click or press the context-menu key
+      </ContextMenu>
     </div>
   ),
 };

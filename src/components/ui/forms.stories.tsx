@@ -5,6 +5,8 @@ import type { Meta, StoryObj } from "@storybook/react-vite";
 import { StateGrid } from "../../../.storybook/states";
 import { Icon } from "@/components/icons/icon";
 import { Checkbox } from "@/components/ui/checkbox";
+import { ChipInput } from "@/components/ui/chip-input";
+import { MultiSelect } from "@/components/ui/multi-select";
 import { Combobox } from "@/components/ui/combobox";
 import { Input } from "@/components/ui/input";
 import { Radio } from "@/components/ui/radio";
@@ -149,6 +151,47 @@ const SELECT_OPTIONS = [
   { value: "archive", label: "Archive", icon: "archive" as const },
 ];
 
+function ChipInputDemo() {
+  const [value, setValue] = useState(["ada@example.com"]);
+  return (
+    <div className="story-stack" style={{ maxWidth: "24rem" }}>
+      <ChipInput
+        value={value}
+        onChange={setValue}
+        label="Recipients"
+        placeholder="Add an email address…"
+      />
+      <output data-testid="chip-input-value">{value.join(",") || "none"}</output>
+    </div>
+  );
+}
+
+export const ChipInputStory: Story = {
+  name: "Chip Input",
+  render: () => <ChipInputDemo />,
+};
+
+function MultiSelectDemo() {
+  const [value, setValue] = useState(["ada"]);
+  return (
+    <div className="story-stack" style={{ maxWidth: "24rem" }}>
+      <MultiSelect
+        value={value}
+        onChange={setValue}
+        options={PEOPLE}
+        label="People"
+        placeholder="Search people…"
+      />
+      <output data-testid="multi-select-value">{value.join(",") || "none"}</output>
+    </div>
+  );
+}
+
+export const MultiSelectStory: Story = {
+  name: "Multi Select",
+  render: () => <MultiSelectDemo />,
+};
+
 export const SelectAndCombobox: Story = {
   render: () => (
     <div className="story-stack" style={{ maxWidth: "22rem" }}>
@@ -193,6 +236,29 @@ export const SelectAndCombobox: Story = {
           onValueChange={() => undefined}
           options={SELECT_OPTIONS}
           disabled
+        />
+      </Field>
+    </div>
+  ),
+};
+
+export const SelectGroups: Story = {
+  name: "Select Groups",
+  render: () => (
+    <div className="story-stack" style={{ maxWidth: "22rem" }}>
+      <Field label="Move to" htmlFor="select-grouped">
+        <Select
+          id="select-grouped"
+          label="Move to"
+          value="inbox"
+          onValueChange={() => undefined}
+          options={[
+            { value: "inbox", label: "Inbox", icon: "inbox", group: "System folders" },
+            { value: "starred", label: "Starred", icon: "star", group: "System folders" },
+            { value: "archive", label: "Archive", icon: "archive", group: "System folders" },
+            { value: "work", label: "Work", icon: "folder", group: "Labels" },
+            { value: "receipts", label: "Receipts", icon: "folder", group: "Labels" },
+          ]}
         />
       </Field>
     </div>
@@ -377,10 +443,39 @@ export const SelectionStates: Story = {
 };
 
 const PEOPLE = [
-  { value: "ada", label: "Ada Lovelace", keywords: ["analytical", "engine"] },
-  { value: "grace", label: "Grace Hopper", keywords: ["compiler", "navy"] },
-  { value: "alan", label: "Alan Turing", keywords: ["enigma", "computing"] },
+  {
+    value: "ada",
+    label: "Ada Lovelace",
+    keywords: ["analytical", "engine"],
+    group: "Engineering",
+  },
+  {
+    value: "grace",
+    label: "Grace Hopper",
+    keywords: ["compiler", "navy"],
+    group: "Engineering",
+  },
+  { value: "alan", label: "Alan Turing", keywords: ["enigma", "computing"], group: "Research" },
+  { value: "katherine", label: "Katherine Johnson", keywords: ["orbits"], group: "Research" },
 ];
+
+export const ComboboxGroups: Story = {
+  name: "Combobox Groups",
+  render: () => (
+    <div className="story-stack" style={{ maxWidth: "22rem" }}>
+      <Field label="Recipient" htmlFor="combobox-grouped">
+        <Combobox
+          id="combobox-grouped"
+          label="Recipient"
+          value={null}
+          onValueChange={() => undefined}
+          placeholder="Search people…"
+          options={PEOPLE}
+        />
+      </Field>
+    </div>
+  ),
+};
 
 export const SelectStates: Story = {
   render: () => (

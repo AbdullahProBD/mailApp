@@ -13,6 +13,17 @@ import { formatDateTime } from "./format";
 
 const DTF_CACHE = new Map<string, Intl.DateTimeFormat>();
 
+/** True when `Intl` accepts the string as an IANA time zone. */
+export function isSupportedTimeZone(timeZone: string): boolean {
+  if (timeZone.length === 0 || timeZone.length > 64) return false;
+  try {
+    new Intl.DateTimeFormat("en-GB", { timeZone });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function formatterFor(timeZone: string): Intl.DateTimeFormat {
   const cached = DTF_CACHE.get(timeZone);
   if (cached) return cached;

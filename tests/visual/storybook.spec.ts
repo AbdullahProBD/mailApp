@@ -50,10 +50,25 @@ test.describe("interactive states", () => {
     await expect(page).toHaveScreenshot("primitives-forms--combobox-open.png");
   });
 
+  test("opens the grouped recipient combobox", async ({ page }) => {
+    await openStory(page, "primitives-forms--combobox-groups");
+    await page.locator("#combobox-grouped").click();
+    await expect(page.getByRole("listbox", { name: "Recipient" })).toBeVisible();
+    await expect(page.getByRole("group", { name: "Engineering" })).toBeVisible();
+    await expect(page).toHaveScreenshot("primitives-forms--combobox-groups-open.png");
+  });
+
+  test("opens the grouped multi-select", async ({ page }) => {
+    await openStory(page, "primitives-forms--multi-select-story");
+    await page.getByRole("combobox", { name: "People" }).click();
+    await expect(page.getByRole("group", { name: "Engineering" })).toBeVisible();
+    await expect(page).toHaveScreenshot("primitives-forms--multi-select-groups-open.png");
+  });
+
   test("opens the action menu", async ({ page }) => {
     await openStory(page, "primitives-navigation--action-menu");
-    await page.locator('[aria-haspopup="menu"]').click();
-    await expect(page.getByRole("menu")).toBeVisible();
+    await page.getByRole("button", { name: "More actions" }).click();
+    await expect(page.getByRole("menu", { name: "More actions" })).toBeVisible();
     await expect(page).toHaveScreenshot("primitives-navigation--action-menu-open.png");
   });
 

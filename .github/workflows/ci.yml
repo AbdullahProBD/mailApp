@@ -210,6 +210,9 @@ jobs:
       - name: Build Storybook
         run: pnpm build-storybook
 
+      - name: Run Lighthouse CLS checks
+        run: pnpm test:storybook:cls
+
       - name: Run visual and axe tests
         run: pnpm test:visual
 

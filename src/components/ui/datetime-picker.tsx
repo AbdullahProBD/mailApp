@@ -1,5 +1,11 @@
 "use client";
 
+import { Button } from "@/components/ui/button";
+import {
+  isDateTimePresetWithinBounds,
+  resolveDateTimePreset,
+  type DateTimePreset,
+} from "@/lib/datetime/presets";
 import { Calendar } from "./calendar";
 import { TimePicker } from "./time-picker";
 import { TimezoneSelect } from "./timezone-select";
@@ -19,6 +25,8 @@ export interface DateTimePickerProps {
   minuteStep?: number;
   minDate?: string;
   maxDate?: string;
+  /** Override current time for deterministic presets and tests. */
+  now?: Date;
   className?: string;
 }
 
@@ -40,17 +48,60 @@ export function DateTimePicker({
   minuteStep = 5,
   minDate,
   maxDate,
+  now,
   className,
 }: DateTimePickerProps) {
   const parts = dateTimePartsInZone(value.instant, value.timeZone);
   const date = dateKeyInZone(value.instant, value.timeZone);
+  const presetNow = now ?? new Date();
+  const presetDisabled = (preset: DateTimePreset) =>
+    !isDateTimePresetWithinBounds(preset, value.timeZone, presetNow, minDate, maxDate);
 
   function update(nextParts: DateTimeParts, timeZone = value.timeZone) {
     onChange(resolve({ ...nextParts, second: 0 }, timeZone));
   }
 
+  function applyPreset(preset: DateTimePreset) {
+    const currentTime = now ?? new Date();
+    if (!isDateTimePresetWithinBounds(preset, value.timeZone, currentTime, minDate, maxDate))
+      return;
+    onChange(resolveDateTimePreset(preset, value.timeZone, currentTime));
+  }
+
   return (
     <div className={className}>
+      <div className="mb-3 flex flex-wrap gap-2" role="group" aria-label="Date and time presets">
+        <Button
+          variant="secondary"
+          size="sm"
+          disabled={presetDisabled("later-today")}
+          onClick={() => {
+            applyPreset("later-today");
+          }}
+        >
+          Later today
+        </Button>
+        <Button
+          variant="secondary"
+          size="sm"
+          disabled={presetDisabled("tomorrow-morning")}
+          onClick={() => {
+            applyPreset("tomorrow-morning");
+          }}
+        >
+          Tomorrow morning
+        </Button>
+        <Button
+          variant="secondary"
+          size="sm"
+          disabled={presetDisabled("next-monday")}
+          onClick={() => {
+            applyPreset("next-monday");
+          }}
+        >
+          Next Monday
+        </Button>
+      </div>
       <div className="rounded-xl border border-border bg-surface p-4">
         <Calendar
           value={date}

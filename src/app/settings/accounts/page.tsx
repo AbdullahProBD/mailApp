@@ -3,18 +3,39 @@ import Link from "next/link";
 import { redirect } from "next/navigation";
 
 import { listMailAccounts } from "@/server/repositories/mail-accounts.repository";
-import { getOwner } from "@/server/services/auth.service";
+import { getOwner, isOwnerStepUpFresh } from "@/server/services/auth.service";
 import { AccountsPanel, type AccountView } from "./accounts-panel";
 import { SettingsNav } from "../settings-nav";
 
 export const dynamic = "force-dynamic";
 export const metadata: Metadata = { title: "Mail accounts" };
 
-export default async function AccountsSettingsPage() {
+/** Status codes the OAuth routes put in the redirect query string. */
+const OAUTH_MESSAGES: Readonly<Record<string, string>> = {
+  connected: "Account connected.",
+  "step-up": "Verify it’s you before connecting a mailbox, then choose the provider again.",
+  "not-configured":
+    "OAuth is not configured on this deployment for that provider. Use an IMAP app password instead.",
+  denied: "Authorization was cancelled at the provider.",
+  invalid: "The authorization response was missing or invalid. Start the connection again.",
+  invalid_state: "The authorization response expired or did not match this browser. Try again.",
+  expired: "The authorization took too long. Start the connection again.",
+  token_exchange: "The provider rejected the token exchange. Check the OAuth client configuration.",
+  profile: "The provider did not return a mailbox address for that account.",
+  unsupported: "That provider is not supported.",
+};
+
+export default async function AccountsSettingsPage({
+  searchParams,
+}: {
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
+}) {
   const authenticated = await getOwner();
   if (!authenticated) redirect("/login");
 
-  const accounts = await listMailAccounts();
+  const params = await searchParams;
+  const oauth = typeof params.oauth === "string" ? params.oauth : undefined;
+  const [accounts, stepUpFresh] = await Promise.all([listMailAccounts(), isOwnerStepUpFresh()]);
   const views: AccountView[] = accounts.map((account) => ({
     id: account.id,
     providerType: account.providerType,
@@ -46,7 +67,11 @@ export default async function AccountsSettingsPage() {
         </p>
         <SettingsNav active="accounts" />
         <div className="mt-8">
-          <AccountsPanel accounts={views} />
+          <AccountsPanel
+            accounts={views}
+            initiallyVerified={stepUpFresh}
+            {...(oauth ? { oauthNotice: OAUTH_MESSAGES[oauth] ?? OAUTH_MESSAGES.invalid } : {})}
+          />
         </div>
       </div>
     </main>
