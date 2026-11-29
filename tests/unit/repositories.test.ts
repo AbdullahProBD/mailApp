@@ -142,6 +142,7 @@ describe("owner profile repository", () => {
         defaultDailySendCap: 250,
         lateSendThresholdMinutes: 15,
         maxBatchSize: 400,
+        keybindings: { compose: "alt+c", archive: "shift+e" },
       },
       database.db,
     );
@@ -165,6 +166,9 @@ describe("owner profile repository", () => {
     expect(updated.defaultDailySendCap).toBe(250);
     expect(updated.lateSendThresholdMinutes).toBe(15);
     expect(updated.maxBatchSize).toBe(400);
+    expect(updated.keybindings.compose).toBe("alt+c");
+    expect(updated.keybindings.archive).toBe("shift+e");
+    expect(updated.keybindings.reply).toBe("r");
   });
 
   it("rejects invalid owner settings", async () => {

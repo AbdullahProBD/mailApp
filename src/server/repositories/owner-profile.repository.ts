@@ -16,6 +16,11 @@ import {
   type StartPage,
 } from "@/lib/settings/preferences";
 import {
+  resolveShortcutBindings,
+  shortcutOverridesSchema,
+  type ShortcutActionId,
+} from "@/lib/settings/shortcuts";
+import {
   ACCENTS,
   DENSITIES,
   THEMES,
@@ -63,6 +68,7 @@ export interface OwnerProfile {
   defaultDailySendCap: number;
   lateSendThresholdMinutes: number;
   maxBatchSize: number;
+  keybindings: Record<ShortcutActionId, string>;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -103,6 +109,7 @@ const profileUpdateSchema = z
     defaultDailySendCap: z.int().min(1).max(100_000).optional(),
     lateSendThresholdMinutes: z.int().min(0).max(1440).optional(),
     maxBatchSize: z.int().min(1).max(500).optional(),
+    keybindings: shortcutOverridesSchema.optional(),
     nonCriticalSecurityEmails: z.boolean().optional(),
     passwordHash: z.string().min(16).max(512).optional(),
   })
@@ -142,6 +149,7 @@ function toOwnerProfile(row: typeof ownerProfile.$inferSelect): OwnerProfile {
     defaultDailySendCap: row.defaultDailySendCap,
     lateSendThresholdMinutes: row.lateSendThresholdMinutes,
     maxBatchSize: row.maxBatchSize,
+    keybindings: resolveShortcutBindings(row.keybindings),
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };

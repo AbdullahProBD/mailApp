@@ -165,6 +165,21 @@ test("owner setup and authenticated screens", async ({ page }) => {
   await page.getByRole("button", { name: "Delete rule" }).click();
   await expect(page.getByText("No rules yet.")).toBeVisible();
 
+  await page.getByRole("link", { name: "Keyboard shortcuts" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Keyboard shortcuts", exact: true, level: 1 }),
+  ).toBeVisible();
+  const composeRow = page.getByRole("listitem").filter({ hasText: "Compose message" });
+  await composeRow.getByRole("button", { name: "Change" }).click();
+  await page.keyboard.press("Control+Alt+c");
+  await expect(composeRow.getByText("Ctrl+Alt+C")).toBeVisible();
+  await page.getByRole("button", { name: "Save changes" }).click();
+  await expect(page.getByRole("status")).toContainText("Keyboard shortcuts saved.");
+  await expect(page).toHaveScreenshot("settings-shortcuts.png", { fullPage: true });
+  await page.getByRole("button", { name: "Reset all to defaults" }).click();
+  await page.getByRole("button", { name: "Save changes" }).click();
+  await expect(page.getByRole("status")).toContainText("Keyboard shortcuts saved.");
+
   await page.getByRole("link", { name: "Inbox" }).click();
   await expect(page.getByRole("heading", { name: "Your inbox" })).toBeVisible();
   await page.getByRole("button", { name: "Sign out", exact: true }).click();
