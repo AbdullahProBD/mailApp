@@ -78,6 +78,12 @@ timeout` with friendly messages; raw server responses never reach the UI or logs
   default promotes the next signature, and deleting one clears the account
   assignment via the new foreign key. Migration
   `0017_signature_templates.sql` adds length checks and partial unique indexes.
+- **Send-as aliases** (inside each account's Aliases dialog): up to 20 addresses
+  per account with an optional display name, one default From address, and
+  case-insensitive duplicate rejection. Deleting the default promotes the oldest
+  remaining alias. Migration `0018_mail_account_aliases.sql` adds the table,
+  checks, partial unique indexes and deny-all RLS. Providers verify each alias at
+  send time.
 - **Templates** (`/settings/templates`): reusable name, subject, rich text and
   optional plain-text body with `{{variable}}` detection stored as a JSON array.
   Names are unique case-insensitively and the same migration adds length and
@@ -142,9 +148,10 @@ timeout` with friendly messages; raw server responses never reach the UI or logs
   unit-tested, but CI cannot complete a real provider consent without credentials.
 - **Manual resync, quota/storage usage and the error log** depend on the Phase 6
   mail engine and provider APIs.
-- **Signatures and templates** are live in settings; the composer that inserts
-  them and the send-as aliases UI land with the Phase 6 mailbox. Data imports
-  cover settings, labels, rules, signatures and templates; accounts must be
+- **Signatures, templates and send-as aliases** are live in settings; the
+  composer that inserts them lands with the Phase 6 mailbox. Aliases must be
+  verified by the provider when sending. Data imports cover settings, labels,
+  rules, signatures and templates; accounts and their aliases must be
   reconnected because secrets are never exported.
 - **Rule execution and keyboard shortcut handling** wait for the Phase 6 mailbox
   UI; both pages define and validate the stored contract. The browser-push
@@ -158,7 +165,7 @@ timeout` with friendly messages; raw server responses never reach the UI or logs
   rejection (text, SVG, empty, oversized), date ordering, zone validation,
   settings preference schemas/persistence, label CRUD and nesting, rule CRUD,
   label-reference validation and reordering, signature defaults/assignment,
-  template variables and duplicates, shortcut validation/conflicts,
-  export/import/delete round-trips, and the full account settings journey; a live
-  IMAP/SMTP test server (GreenMail/Dovecot) is still needed for a true end-to-end
-  connect test in CI.
+  template variables and duplicates, alias defaults and duplicates, shortcut
+  validation/conflicts, export/import/delete round-trips, and the full account
+  settings journey; a live IMAP/SMTP test server (GreenMail/Dovecot) is still
+  needed for a true end-to-end connect test in CI.

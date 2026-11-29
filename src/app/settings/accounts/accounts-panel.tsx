@@ -15,6 +15,7 @@ import { MAIL_PROVIDER_PRESETS, type MailProviderId } from "@/lib/mail/providers
 import { MAX_ICON_UPLOAD_BYTES } from "@/lib/mail/icon";
 import { cn } from "@/lib/utils/cn";
 import { beginStepUpAction, completeStepUpAction } from "../actions";
+import { AliasesDialog, type AliasView } from "./aliases-dialog";
 import {
   connectMailAccountAction,
   deleteMailAccountAction,
@@ -37,6 +38,7 @@ export interface AccountView {
   syncIntervalMinutes: number;
   lastSyncedAt: string | null;
   hasOauthTokens: boolean;
+  aliases: AliasView[];
 }
 
 const STATUS_LABELS: Record<AccountView["status"], string> = {
@@ -178,6 +180,7 @@ export function AccountsPanel({
   const [adding, setAdding] = useState(false);
   const [editing, setEditing] = useState<AccountView | null>(null);
   const [deleting, setDeleting] = useState<AccountView | null>(null);
+  const [aliasAccountId, setAliasAccountId] = useState<string | null>(null);
   const [message, setMessage] = useState(oauthNotice ?? "");
   const [iconMessage, setIconMessage] = useState("");
   const [iconPending, setIconPending] = useState(false);
@@ -199,6 +202,7 @@ export function AccountsPanel({
   const [deleteConfirmation, setDeleteConfirmation] = useState("");
 
   const preset = MAIL_PROVIDER_PRESETS.find((entry) => entry.id === providerId);
+  const aliasAccount = accounts.find((account) => account.id === aliasAccountId) ?? null;
 
   function openAdd() {
     setAdding(true);
@@ -471,6 +475,16 @@ export function AccountsPanel({
                     disabled={pending}
                   >
                     Edit
+                  </Button>
+                  <Button
+                    size="sm"
+                    onClick={() => {
+                      setAliasAccountId(account.id);
+                    }}
+                    disabled={pending}
+                  >
+                    Aliases
+                    {account.aliases.length > 0 ? ` (${String(account.aliases.length)})` : ""}
                   </Button>
                   <Button
                     size="sm"
@@ -829,6 +843,16 @@ export function AccountsPanel({
           </div>
         </form>
       </Dialog>
+
+      {aliasAccount ? (
+        <AliasesDialog
+          key={aliasAccount.id}
+          account={aliasAccount}
+          onClose={() => {
+            setAliasAccountId(null);
+          }}
+        />
+      ) : null}
     </div>
   );
 }
