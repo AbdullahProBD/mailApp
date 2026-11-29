@@ -67,3 +67,22 @@ export interface SyncResultSummary {
   messages: number;
   durationMs: number;
 }
+
+export type SyncProviderErrorCode = "auth" | "network" | "timeout" | "unknown";
+
+/**
+ * A provider failure that already carries a safe, user-facing message.
+ *
+ * Providers never surface raw API text, request URLs or credentials; the sync
+ * service only needs the stable code to choose the account status and backoff.
+ */
+export class SyncProviderError extends Error {
+  constructor(
+    message: string,
+    readonly code: SyncProviderErrorCode,
+    readonly status?: number,
+  ) {
+    super(message);
+    this.name = "SyncProviderError";
+  }
+}

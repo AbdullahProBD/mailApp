@@ -147,8 +147,10 @@ timeout` with friendly messages; raw server responses never reach the UI or logs
   URLs. The flow, PKCE/state validation and token storage are implemented and
   unit-tested, but CI cannot complete a real provider consent without credentials.
 - **Manual resync and last-error health** are implemented with the Phase 6 sync
-  foundation (`docs/phase-6-sync.md`). Quota/storage usage still needs provider
-  APIs, and OAuth accounts need the Gmail/Graph clients before they can sync.
+  foundation (`docs/phase-6-sync.md`). Gmail and Microsoft Graph header sync now
+  use refreshed OAuth tokens (`docs/phase-6-oauth-sync.md`), but live provider
+  verification still needs real client credentials; quota/storage usage still
+  needs provider APIs.
 - **Signatures, templates and send-as aliases** are live in settings; the
   composer that inserts them lands with the Phase 6 mailbox. Aliases must be
   verified by the provider when sending. Data imports cover settings, labels,

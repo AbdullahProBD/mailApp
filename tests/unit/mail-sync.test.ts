@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { messages } from "@/lib/db/schema";
-import type { MailSyncProvider, SyncMessage } from "@/lib/mail/sync";
+import { SyncProviderError, type MailSyncProvider, type SyncMessage } from "@/lib/mail/sync";
 import { createMailAccount, getMailAccount } from "@/server/repositories/mail-accounts.repository";
 import { getSyncStatus } from "@/server/repositories/mail-sync.repository";
 import { syncMailAccount } from "@/server/services/mail-sync/sync.service";
@@ -102,13 +102,12 @@ describe("mail sync service", () => {
     expect(calls).toBe(2);
   });
 
-  it("marks OAuth-only accounts as needing reconnection until IMAP credentials exist", async () => {
+  it("marks an OAuth account without stored tokens as needing reconnection", async () => {
     const account = await createMailAccount(
       {
         providerType: "gmail",
         address: "oauth-sync@example.com",
         displayName: "OAuth sync",
-        oauthTokens: { accessToken: "access", refreshToken: "refresh" },
       },
       database.db,
     );
@@ -117,6 +116,34 @@ describe("mail sync service", () => {
     expect(result.ok).toBe(false);
     if (result.ok) return;
     expect(result.error).toBe("oauth");
+
+    const refreshed = await getMailAccount(account.id, database.db);
+    expect(refreshed?.status).toBe("needs_reauth");
+  });
+
+  it("maps a provider authentication failure to needs_reauth", async () => {
+    const account = await createMailAccount(
+      {
+        providerType: "imap",
+        address: "auth-failure@example.com",
+        displayName: "Auth failure",
+        credentials: { user: "auth-failure@example.com", password: "super-secret" },
+      },
+      database.db,
+    );
+
+    const result = await syncMailAccount(account.id, {
+      db: database.db,
+      provider: {
+        providerId: "test",
+        sync() {
+          return Promise.reject(new SyncProviderError("Reconnect this account.", "auth"));
+        },
+      },
+    });
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error).toBe("auth");
 
     const refreshed = await getMailAccount(account.id, database.db);
     expect(refreshed?.status).toBe("needs_reauth");
