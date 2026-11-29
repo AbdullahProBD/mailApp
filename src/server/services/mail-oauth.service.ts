@@ -6,6 +6,7 @@ import { z } from "zod";
 import { constantTimeEqual } from "@/lib/crypto/hash";
 import { decryptString, encryptString } from "@/lib/crypto";
 import { getServerEnv } from "@/lib/env";
+import { getOAuthClient, type OAuthClient } from "./mail-oauth-client.service";
 import {
   buildAuthorizationUrl,
   codeChallengeS256,
@@ -55,20 +56,6 @@ export interface OAuthTokens {
 
 export type CompleteOAuthResult =
   { ok: true; profile: OAuthProfile; tokens: OAuthTokens } | { ok: false; error: OAuthFlowError };
-
-interface OAuthClient {
-  clientId: string;
-  clientSecret: string;
-}
-
-function getOAuthClient(provider: OAuthProviderId): OAuthClient | null {
-  const env = getServerEnv();
-  const clientId = provider === "gmail" ? env.GOOGLE_CLIENT_ID : env.MICROSOFT_CLIENT_ID;
-  const clientSecret =
-    provider === "gmail" ? env.GOOGLE_CLIENT_SECRET : env.MICROSOFT_CLIENT_SECRET;
-  if (!clientId || !clientSecret) return null;
-  return { clientId, clientSecret };
-}
 
 export function isOAuthConfigured(provider: string): boolean {
   return isOAuthProviderId(provider) && getOAuthClient(provider) !== null;

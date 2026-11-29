@@ -267,6 +267,25 @@ export async function replaceMailAccountOAuthTokens(
     .where(eq(mailAccounts.id, accountId));
 }
 
+/**
+ * Persists rotated OAuth tokens without changing the account status. Token
+ * refresh happens before a sync, so it must not clear an unrelated sync error.
+ */
+export async function storeRefreshedOAuthTokens(
+  accountId: string,
+  tokens: Record<string, unknown>,
+  db: DbExecutor = getDb(),
+): Promise<void> {
+  const encrypted = encryptString(JSON.stringify(credentialBagSchema.parse(tokens)), {
+    table: "mail_accounts",
+    rowId: accountId,
+  });
+  await db
+    .update(mailAccounts)
+    .set({ oauthTokensEncrypted: encrypted })
+    .where(eq(mailAccounts.id, accountId));
+}
+
 export async function recordMailAccountSync(
   accountId: string,
   syncedAt: Date = new Date(),

@@ -1,0 +1,538 @@
+import "server-only";
+
+import addressparser, { type Address } from "nodemailer/lib/addressparser";
+import { z } from "zod";
+
+import {
+  INITIAL_SYNC_DAYS,
+  SyncProviderError,
+  type MailFolderKind,
+  type MailSyncProvider,
+  type SyncAddress,
+  type SyncBatch,
+  type SyncFolder,
+  type SyncInput,
+  type SyncMessage,
+} from "@/lib/mail/sync";
+
+const GMAIL_API = "https://gmail.googleapis.com/gmail/v1/users/me";
+const MESSAGE_FETCH_CONCURRENCY = 8;
+const METADATA_HEADERS = [
+  "From",
+  "To",
+  "Cc",
+  "Subject",
+  "Message-ID",
+  "In-Reply-To",
+  "References",
+  "Date",
+] as const;
+
+const profileSchema = z.object({
+  historyId: z.string().min(1),
+  emailAddress: z.string().optional(),
+  messagesTotal: z.number().optional(),
+});
+
+const labelSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  type: z.string().optional(),
+  messagesTotal: z.number().optional(),
+  messagesUnread: z.number().optional(),
+});
+
+const labelsSchema = z.object({ labels: z.array(labelSchema) });
+
+const messageRefSchema = z.object({ id: z.string().min(1), threadId: z.string().optional() });
+
+const listSchema = z.object({
+  messages: z.array(messageRefSchema).optional(),
+  nextPageToken: z.string().optional(),
+});
+
+const historySchema = z.object({
+  historyId: z.string().min(1),
+  nextPageToken: z.string().optional(),
+  history: z
+    .array(
+      z.object({
+        messagesAdded: z.array(z.object({ message: messageRefSchema })).optional(),
+      }),
+    )
+    .optional(),
+});
+
+interface GmailPart {
+  filename?: string | null | undefined;
+  mimeType?: string | null | undefined;
+  body?: { attachmentId?: string | null | undefined } | null | undefined;
+  parts?: GmailPart[] | undefined;
+}
+
+const partSchema: z.ZodType<GmailPart> = z.lazy(() =>
+  z.object({
+    filename: z.string().nullish(),
+    mimeType: z.string().nullish(),
+    body: z.object({ attachmentId: z.string().nullish() }).nullish(),
+    parts: z.array(partSchema).optional(),
+  }),
+);
+
+const messageSchema = z.object({
+  id: z.string().min(1),
+  labelIds: z.array(z.string()).optional(),
+  snippet: z.string().nullish(),
+  internalDate: z.string().nullish(),
+  sizeEstimate: z.number().nullish(),
+  payload: z
+    .object({
+      filename: z.string().nullish(),
+      body: z.object({ attachmentId: z.string().nullish() }).nullish(),
+      headers: z.array(z.object({ name: z.string(), value: z.string() })).optional(),
+      parts: z.array(partSchema).optional(),
+    })
+    .nullish(),
+});
+
+type GmailLabel = z.infer<typeof labelSchema>;
+type GmailMessage = z.infer<typeof messageSchema>;
+type GmailList = z.infer<typeof listSchema>;
+type GmailHistory = z.infer<typeof historySchema>;
+
+interface GmailCursor {
+  historyId?: string | undefined;
+  backfillPageToken?: string | undefined;
+  historyPageToken?: string | undefined;
+  pendingMessageIds?: string[] | undefined;
+}
+
+const cursorSchema = z.object({
+  historyId: z.string().min(1).optional(),
+  backfillPageToken: z.string().min(1).optional(),
+  historyPageToken: z.string().min(1).optional(),
+  pendingMessageIds: z.array(z.string().min(1)).max(2000).optional(),
+});
+
+export interface GmailProviderAccount {
+  address: string;
+  accessToken: string;
+}
+
+export interface GmailProviderOptions {
+  fetchImpl?: typeof fetch;
+}
+
+function readCursor(value: Record<string, unknown>): GmailCursor {
+  const parsed = cursorSchema.safeParse(value);
+  return parsed.success ? parsed.data : {};
+}
+
+/** Maps Gmail system labels to app folders; unsupported labels are skipped. */
+export function gmailLabelKind(label: Pick<GmailLabel, "id" | "type">): MailFolderKind | null {
+  switch (label.id) {
+    case "INBOX":
+      return "inbox";
+    case "SENT":
+      return "sent";
+    case "DRAFT":
+      return "drafts";
+    case "SPAM":
+      return "spam";
+    case "TRASH":
+      return "trash";
+    default:
+      break;
+  }
+  if (label.type === "user") return "custom";
+  return null;
+}
+
+function foldersFromLabels(labels: readonly GmailLabel[]): SyncFolder[] {
+  const folders: SyncFolder[] = [];
+  for (const label of labels) {
+    const kind = gmailLabelKind(label);
+    if (!kind) continue;
+    folders.push({
+      providerId: label.id,
+      name: label.name,
+      kind,
+      parentProviderId: null,
+      unreadCount: label.messagesUnread ?? 0,
+      totalCount: label.messagesTotal ?? 0,
+    });
+  }
+  return folders;
+}
+
+function headerMap(message: GmailMessage): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const header of message.payload?.headers ?? []) {
+    map.set(header.name.toLowerCase(), header.value);
+  }
+  return map;
+}
+
+function parseAddressList(value: string | null): SyncAddress[] {
+  if (!value) return [];
+  try {
+    const parsed = addressparser(value, { flatten: true });
+    return parsed.flatMap((entry: Address) => {
+      if (!("address" in entry) || !entry.address) return [];
+      return [{ address: entry.address.trim(), name: entry.name.trim() || null }];
+    });
+  } catch {
+    return [];
+  }
+}
+
+function splitReferences(value: string | null): string[] {
+  return (value?.match(/<[^<>]+>/gu) ?? []).slice(0, 50);
+}
+
+function partHasAttachment(part: GmailPart | undefined): boolean {
+  if (!part) return false;
+  if (part.filename && part.filename.length > 0) return true;
+  if (part.body?.attachmentId) return true;
+  return (part.parts ?? []).some(partHasAttachment);
+}
+
+function hasAttachments(message: GmailMessage): boolean {
+  if (partHasAttachment(message.payload ?? undefined)) return true;
+  return false;
+}
+
+function pickFolder(
+  labelIds: readonly string[],
+  folderIdByLabel: ReadonlyMap<string, string>,
+): string | null {
+  for (const id of ["INBOX", "SENT", "DRAFT", "SPAM", "TRASH"]) {
+    if (labelIds.includes(id) && folderIdByLabel.has(id)) return id;
+  }
+  for (const id of labelIds) {
+    if (folderIdByLabel.has(id)) return id;
+  }
+  // An archived message with no user label has no folder we can represent
+  // without pretending it belongs to the inbox.
+  return null;
+}
+
+function mapMessage(
+  message: GmailMessage,
+  folderIdByLabel: ReadonlyMap<string, string>,
+): SyncMessage | null {
+  const headers = headerMap(message);
+  const from = parseAddressList(headers.get("from") ?? null)[0];
+  if (!from) return null;
+
+  const labelIds = message.labelIds ?? [];
+  const folderProviderId = pickFolder(labelIds, folderIdByLabel);
+  if (!folderProviderId) return null;
+  const internalDate = message.internalDate ? Number.parseInt(message.internalDate, 10) : NaN;
+  const headerDate = headers.get("date") ? new Date(headers.get("date") ?? "") : null;
+  const receivedAt = Number.isFinite(internalDate)
+    ? new Date(internalDate)
+    : headerDate && !Number.isNaN(headerDate.getTime())
+      ? headerDate
+      : new Date();
+
+  return {
+    providerMessageId: message.id,
+    folderProviderId,
+    messageIdHeader: headers.get("message-id") ?? null,
+    inReplyTo: headers.get("in-reply-to") ?? null,
+    references: splitReferences(headers.get("references") ?? null),
+    from,
+    to: parseAddressList(headers.get("to") ?? null),
+    cc: parseAddressList(headers.get("cc") ?? null),
+    subject: headers.get("subject") ?? null,
+    snippet: message.snippet?.trim() || null,
+    receivedAt: Number.isNaN(receivedAt.getTime()) ? new Date() : receivedAt,
+    sizeBytes: typeof message.sizeEstimate === "number" ? message.sizeEstimate : null,
+    isRead: !labelIds.includes("UNREAD"),
+    isStarred: labelIds.includes("STARRED"),
+    isFlagged: labelIds.includes("STARRED"),
+    isDraft: labelIds.includes("DRAFT"),
+    hasAttachments: hasAttachments(message),
+  };
+}
+
+async function gmailRequest<T>(
+  path: string,
+  params: Readonly<Record<string, string | readonly string[]>> | undefined,
+  schema: z.ZodType<T>,
+  accessToken: string,
+  fetchImpl: typeof fetch,
+): Promise<T> {
+  const url = new URL(`${GMAIL_API}/${path}`);
+  for (const [key, value] of Object.entries(params ?? {})) {
+    if (typeof value === "string") {
+      url.searchParams.set(key, value);
+    } else {
+      for (const item of value) url.searchParams.append(key, item);
+    }
+  }
+
+  let response: Response;
+  try {
+    response = await fetchImpl(url, {
+      headers: { authorization: `Bearer ${accessToken}`, accept: "application/json" },
+      cache: "no-store",
+      signal: AbortSignal.timeout(30_000),
+    });
+  } catch (error) {
+    if (error instanceof Error && error.name === "TimeoutError") {
+      throw new SyncProviderError("Gmail took too long to respond.", "timeout");
+    }
+    throw new SyncProviderError("Could not reach Gmail. Try again shortly.", "network");
+  }
+
+  if (response.status === 401 || response.status === 403) {
+    throw new SyncProviderError(
+      "Gmail rejected this connection. Reconnect the account.",
+      "auth",
+      response.status,
+    );
+  }
+  if (response.status === 429) {
+    throw new SyncProviderError(
+      "Gmail is limiting requests. Try again shortly.",
+      "network",
+      response.status,
+    );
+  }
+  if (!response.ok) {
+    throw new SyncProviderError(
+      "Gmail is temporarily unavailable. Try again shortly.",
+      "network",
+      response.status,
+    );
+  }
+
+  const parsed = schema.safeParse(await response.json().catch(() => null));
+  if (!parsed.success) {
+    throw new SyncProviderError("Gmail returned an unexpected response.", "unknown");
+  }
+  return parsed.data;
+}
+
+function historyMessageIds(page: GmailHistory): string[] {
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  for (const record of page.history ?? []) {
+    for (const added of record.messagesAdded ?? []) {
+      if (seen.has(added.message.id)) continue;
+      seen.add(added.message.id);
+      ids.push(added.message.id);
+    }
+  }
+  return ids;
+}
+
+/**
+ * Gmail API provider.
+ *
+ * The first run lists the newest 30 days and keeps the page token so older mail
+ * backfills across ticks. After that, the Gmail history API returns only newly
+ * added message ids; each id is fetched in metadata format so bodies never
+ * leave Google. An expired history cursor falls back to a fresh recent list.
+ */
+export function createGmailProvider(
+  account: GmailProviderAccount,
+  options: GmailProviderOptions = {},
+): MailSyncProvider {
+  const fetchImpl = options.fetchImpl ?? fetch;
+
+  return {
+    providerId: "gmail",
+    async sync(input: SyncInput): Promise<SyncBatch> {
+      const labels = await gmailRequest(
+        "labels",
+        undefined,
+        labelsSchema,
+        account.accessToken,
+        fetchImpl,
+      );
+      const folders = foldersFromLabels(labels.labels);
+      const folderIdByLabel = new Map(
+        folders.map((folder) => [folder.providerId, folder.providerId] as const),
+      );
+
+      const cursor = readCursor(input.cursor);
+      let selected: string[] = [];
+      const nextCursor: GmailCursor = {};
+
+      if (cursor.pendingMessageIds?.length) {
+        selected = cursor.pendingMessageIds.slice(0, input.limit);
+        const rest = cursor.pendingMessageIds.slice(input.limit);
+        if (rest.length > 0) nextCursor.pendingMessageIds = rest;
+        if (cursor.historyId) nextCursor.historyId = cursor.historyId;
+        if (cursor.historyPageToken) nextCursor.historyPageToken = cursor.historyPageToken;
+        if (cursor.backfillPageToken) nextCursor.backfillPageToken = cursor.backfillPageToken;
+      } else if (cursor.historyPageToken && cursor.historyId) {
+        let page: GmailHistory | null = null;
+        try {
+          page = await gmailRequest(
+            "history",
+            {
+              startHistoryId: cursor.historyId,
+              pageToken: cursor.historyPageToken,
+              maxResults: String(Math.min(input.limit, 500)),
+            },
+            historySchema,
+            account.accessToken,
+            fetchImpl,
+          );
+        } catch (error) {
+          // An expired history page token is safe to drop: the saved
+          // historyId still establishes the next checkpoint.
+          if (!(error instanceof SyncProviderError) || error.status !== 400) throw error;
+        }
+
+        if (!page) {
+          nextCursor.historyId = cursor.historyId;
+        } else {
+          const ids = historyMessageIds(page);
+          selected = ids.slice(0, input.limit);
+          const rest = ids.slice(input.limit);
+          if (rest.length > 0) nextCursor.pendingMessageIds = rest;
+          if (page.nextPageToken) {
+            nextCursor.historyId = cursor.historyId;
+            nextCursor.historyPageToken = page.nextPageToken;
+          } else {
+            nextCursor.historyId = page.historyId;
+          }
+        }
+      } else if (cursor.backfillPageToken && cursor.historyId) {
+        let page: GmailList | null = null;
+        try {
+          page = await gmailRequest(
+            "messages",
+            {
+              q: `newer_than:${String(INITIAL_SYNC_DAYS)}d`,
+              maxResults: String(Math.min(input.limit, 500)),
+              pageToken: cursor.backfillPageToken,
+            },
+            listSchema,
+            account.accessToken,
+            fetchImpl,
+          );
+        } catch (error) {
+          // Expired page tokens are expected after a long pause. Drop the
+          // backfill rather than failing every subsequent run.
+          if (!(error instanceof SyncProviderError) || error.status !== 400) throw error;
+        }
+        selected = (page?.messages ?? []).map((message) => message.id).slice(0, input.limit);
+        nextCursor.historyId = cursor.historyId;
+        if (page?.nextPageToken) nextCursor.backfillPageToken = page.nextPageToken;
+      } else if (cursor.historyId) {
+        let page: GmailHistory | null = null;
+        try {
+          page = await gmailRequest(
+            "history",
+            {
+              startHistoryId: cursor.historyId,
+              maxResults: String(Math.min(input.limit, 500)),
+            },
+            historySchema,
+            account.accessToken,
+            fetchImpl,
+          );
+        } catch (error) {
+          if (!(error instanceof SyncProviderError) || error.status !== 404) throw error;
+        }
+
+        if (page) {
+          const ids = historyMessageIds(page);
+          selected = ids.slice(0, input.limit);
+          const rest = ids.slice(input.limit);
+          if (rest.length > 0) nextCursor.pendingMessageIds = rest;
+          if (page.nextPageToken) {
+            nextCursor.historyId = cursor.historyId;
+            nextCursor.historyPageToken = page.nextPageToken;
+          } else {
+            nextCursor.historyId = page.historyId;
+          }
+        } else {
+          // History expired: restart from the recent window with a new
+          // checkpoint. Existing messages upsert idempotently.
+          const profile = await gmailRequest(
+            "profile",
+            undefined,
+            profileSchema,
+            account.accessToken,
+            fetchImpl,
+          );
+          const page = await gmailRequest(
+            "messages",
+            {
+              q: `newer_than:${String(INITIAL_SYNC_DAYS)}d`,
+              maxResults: String(Math.min(input.limit, 500)),
+            },
+            listSchema,
+            account.accessToken,
+            fetchImpl,
+          );
+          selected = (page.messages ?? []).map((message) => message.id).slice(0, input.limit);
+          nextCursor.historyId = profile.historyId;
+          if (page.nextPageToken) nextCursor.backfillPageToken = page.nextPageToken;
+        }
+      } else {
+        const profile = await gmailRequest(
+          "profile",
+          undefined,
+          profileSchema,
+          account.accessToken,
+          fetchImpl,
+        );
+        const page = await gmailRequest(
+          "messages",
+          {
+            q: `newer_than:${String(INITIAL_SYNC_DAYS)}d`,
+            maxResults: String(Math.min(input.limit, 500)),
+          },
+          listSchema,
+          account.accessToken,
+          fetchImpl,
+        );
+        selected = (page.messages ?? []).map((message) => message.id).slice(0, input.limit);
+        nextCursor.historyId = profile.historyId;
+        if (page.nextPageToken) nextCursor.backfillPageToken = page.nextPageToken;
+      }
+
+      const messages: SyncMessage[] = [];
+      for (let start = 0; start < selected.length; start += MESSAGE_FETCH_CONCURRENCY) {
+        const chunk = selected.slice(start, start + MESSAGE_FETCH_CONCURRENCY);
+        const fetched = await Promise.all(
+          chunk.map(async (id) => {
+            try {
+              const message = await gmailRequest(
+                `messages/${encodeURIComponent(id)}`,
+                {
+                  format: "metadata",
+                  metadataHeaders: METADATA_HEADERS,
+                },
+                messageSchema,
+                account.accessToken,
+                fetchImpl,
+              );
+              return mapMessage(message, folderIdByLabel);
+            } catch (error) {
+              // A message deleted between list and fetch is not a sync failure.
+              if (error instanceof SyncProviderError && error.status === 404) return null;
+              throw error;
+            }
+          }),
+        );
+        for (const message of fetched) {
+          if (message) messages.push(message);
+        }
+      }
+
+      return { folders, messages, cursor: { ...nextCursor } };
+    },
+  };
+}
+
+/** Exported for tests without network access. */
+export const __test = { mapMessage, parseAddressList, splitReferences, foldersFromLabels };

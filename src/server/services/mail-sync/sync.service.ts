@@ -1,5 +1,6 @@
 import "server-only";
 
+import { SyncProviderError } from "@/lib/mail/sync";
 import type { MailSyncProvider, SyncResultSummary } from "@/lib/mail/sync";
 import { MAX_SYNC_MESSAGES_PER_RUN } from "@/lib/mail/sync";
 import {
@@ -21,7 +22,10 @@ import {
   classifyConnectionError,
   type MailConnectionError,
 } from "@/server/services/mail-connection.service";
+import { createGmailProvider } from "./gmail.provider";
+import { createGraphProvider } from "./graph.provider";
 import { createImapProvider, SyncConfigurationError } from "./imap.provider";
+import { getFreshOAuthAccessToken } from "@/server/services/mail-oauth-tokens.service";
 import type { DbExecutor } from "@/lib/db/client";
 
 export type SyncFailureCode =
@@ -44,6 +48,8 @@ export interface SyncMailAccountOptions {
   limit?: number;
   provider?: MailSyncProvider;
   db?: DbExecutor;
+  /** Test seam for OAuth API providers; production uses the global fetch. */
+  fetchImpl?: typeof fetch;
 }
 
 const LEASE_MS = 5 * 60_000;
@@ -89,18 +95,42 @@ export async function syncMailAccount(
   try {
     let provider = options.provider;
     if (!provider) {
-      const { credentials } = await getMailAccountCredentials(accountId, db);
-      if (!credentials) {
-        throw new SyncConfigurationError(
-          "OAuth mailbox sync is not available yet. Reconnect this account with an app password to sync over IMAP.",
-          "credentials-missing",
-        );
+      const { credentials, oauthTokens } = await getMailAccountCredentials(accountId, db);
+      if (account.providerType === "gmail" || account.providerType === "microsoft") {
+        if (!oauthTokens) {
+          throw new SyncConfigurationError(
+            "Reconnect this account to sign in again.",
+            "credentials-missing",
+          );
+        }
+        const accessToken = await getFreshOAuthAccessToken(accountId, account.providerType, {
+          now,
+          ...(db ? { db } : {}),
+          ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+        });
+        provider =
+          account.providerType === "gmail"
+            ? createGmailProvider(
+                { address: account.address, accessToken },
+                options.fetchImpl ? { fetchImpl: options.fetchImpl } : {},
+              )
+            : createGraphProvider(
+                { address: account.address, accessToken },
+                options.fetchImpl ? { fetchImpl: options.fetchImpl } : {},
+              );
+      } else {
+        if (!credentials) {
+          throw new SyncConfigurationError(
+            "This account needs an app password to sync over IMAP.",
+            "credentials-missing",
+          );
+        }
+        provider = createImapProvider({
+          address: account.address,
+          providerType: account.providerType,
+          credentials,
+        });
       }
-      provider = createImapProvider({
-        address: account.address,
-        providerType: account.providerType,
-        credentials,
-      });
     }
 
     const batch = await provider.sync({
@@ -124,7 +154,10 @@ export async function syncMailAccount(
     let code: SyncFailureCode;
     let message: string;
 
-    if (error instanceof SyncConfigurationError) {
+    if (error instanceof SyncProviderError) {
+      code = error.code;
+      message = error.message;
+    } else if (error instanceof SyncConfigurationError) {
       code = error.reason === "credentials-missing" ? "oauth" : "credentials";
       message = error.message;
     } else {
