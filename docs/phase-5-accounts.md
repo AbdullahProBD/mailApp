@@ -67,6 +67,11 @@ timeout` with friendly messages; raw server responses never reach the UI or logs
   - Scheduling: default drip spacing (presets plus custom 5–3600 s), per-account
     daily send cap, late-send threshold and maximum batch size (capped at 500).
   - Migration `0014_notification_scheduling.sql` persists them with range checks.
+- **Labels and folders** (`/settings/labels`): create, rename, recolour and
+  delete global labels, with one level of nesting, case-insensitive duplicate
+  rejection, self/cycle prevention and child promotion when a parent is deleted.
+  Writes are origin-checked, owner-only, rate-limited and audited. Provider
+  folders will join this page with the Phase 6 mail engine.
 - **v2 time rule**: `src/lib/datetime/format.ts` is the only UI time formatter
   (`formatTime`, `formatDateTime`, `formatDate`, `formatMonthYear`), always minute
   precision. An ESLint rule rejects `Intl.DateTimeFormat` and locale methods in UI
@@ -104,10 +109,10 @@ timeout` with friendly messages; raw server responses never reach the UI or logs
   mail engine and provider APIs.
 - **Per-account send-as aliases and signatures** are schema-ready
   (`signature_id`) but the management UI lands with the composer.
-- **The wider settings area** (Rules and filters, Labels and folders, Keyboard
-  shortcuts, Data and privacy, About) is not built yet; Security, Accounts,
-  Time & formats, General, Reading, Composing, Notifications and Scheduling are
-  live. The browser-push preference is stored, but delivery needs the notification
+- **The wider settings area** (Rules and filters, Keyboard shortcuts, Data and
+  privacy, About) is not built yet; Security, Accounts, Time & formats, General,
+  Reading, Composing, Notifications, Scheduling and Labels & folders are live.
+  The browser-push preference is stored, but delivery needs the notification
   service that arrives with the mail engine.
 - **Connection tests accept an arbitrary host/port** (TLS-verified). A full SSRF
   guard (private-range block, DNS re-resolution) is part of Phase 10 hardening;
@@ -115,6 +120,6 @@ timeout` with friendly messages; raw server responses never reach the UI or logs
 - Automated tests cover the pure mapping, encryption/tamper, repository updates,
   migration constraints, OAuth PKCE/URL/profile parsing, icon re-encoding and
   rejection (text, SVG, empty, oversized), date ordering, zone validation,
-  settings preference schemas/persistence, and the full account settings journey;
-  a live IMAP/SMTP test server (GreenMail/Dovecot) is still needed for a true
-  end-to-end connect test in CI.
+  settings preference schemas/persistence, label CRUD and nesting, and the full
+  account settings journey; a live IMAP/SMTP test server (GreenMail/Dovecot) is
+  still needed for a true end-to-end connect test in CI.

@@ -76,6 +76,12 @@ import {
   peekRateLimit,
   resetRateLimit,
 } from "@/server/repositories/rate-limits.repository";
+import {
+  createLabel,
+  deleteLabel,
+  listLabels,
+  updateLabel,
+} from "@/server/repositories/labels.repository";
 
 const HMAC = (seed: string): string => seed.repeat(64).slice(0, 64);
 
@@ -740,5 +746,61 @@ describe("audit log repository", () => {
     await expect(
       appendAuditEntry({ action: "Login Succeeded!", actor: "owner" }, database.db),
     ).rejects.toThrow();
+  });
+});
+
+describe("label repository", () => {
+  it("creates nested labels and rejects duplicate names case-insensitively", async () => {
+    const parent = await createLabel({ name: "Projects", color: "#4f46e5" }, database.db);
+    expect(parent.ok).toBe(true);
+    if (!parent.ok) return;
+
+    const child = await createLabel(
+      { name: "Alpha project", color: "#059669", parentId: parent.label.id },
+      database.db,
+    );
+    expect(child.ok).toBe(true);
+    if (!child.ok) return;
+
+    const duplicate = await createLabel({ name: "projects" }, database.db);
+    expect(duplicate).toEqual({ ok: false, error: "duplicate" });
+
+    const deep = await createLabel({ name: "Too deep", parentId: child.label.id }, database.db);
+    expect(deep).toEqual({ ok: false, error: "invalid-parent" });
+
+    const listed = await listLabels(database.db);
+    expect(listed.map((label) => label.name)).toEqual(
+      expect.arrayContaining(["Projects", "Alpha project"]),
+    );
+  });
+
+  it("updates, rejects self-parenting and promotes children when deleted", async () => {
+    const parent = await createLabel({ name: "Archive labels" }, database.db);
+    expect(parent.ok).toBe(true);
+    if (!parent.ok) return;
+    const child = await createLabel({ name: "2026", parentId: parent.label.id }, database.db);
+    expect(child.ok).toBe(true);
+    if (!child.ok) return;
+
+    const updated = await updateLabel(
+      child.label.id,
+      { name: "2026 archive", color: "#dc2626" },
+      database.db,
+    );
+    expect(updated.ok).toBe(true);
+    if (!updated.ok) return;
+    expect(updated.label.name).toBe("2026 archive");
+    expect(updated.label.color).toBe("#dc2626");
+
+    const selfParent = await updateLabel(
+      parent.label.id,
+      { name: "Archive labels", parentId: parent.label.id },
+      database.db,
+    );
+    expect(selfParent).toEqual({ ok: false, error: "invalid-parent" });
+
+    expect(await deleteLabel(parent.label.id, database.db)).toBe(true);
+    const remaining = await listLabels(database.db);
+    expect(remaining.find((label) => label.id === child.label.id)?.parentId).toBeNull();
   });
 });

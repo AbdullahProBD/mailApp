@@ -132,6 +132,21 @@ test("owner setup and authenticated screens", async ({ page }) => {
   ).toBeVisible();
   await expect(page).toHaveScreenshot("settings-scheduling.png", { fullPage: true });
 
+  await page.getByRole("link", { name: "Labels & folders" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Labels & folders", exact: true, level: 1 }),
+  ).toBeVisible();
+  await expect(page.getByText("No labels yet.")).toBeVisible();
+  await page.getByRole("button", { name: "New label" }).click();
+  await page.getByLabel("Name").fill("Receipts");
+  await page.getByRole("button", { name: "Save label" }).click();
+  await expect(page.getByRole("status")).toContainText("Label created.");
+  await expect(page.getByRole("listitem").getByText("Receipts", { exact: true })).toBeVisible();
+  await expect(page).toHaveScreenshot("settings-labels.png", { fullPage: true });
+  await page.getByRole("button", { name: "Delete Receipts" }).click();
+  await page.getByRole("button", { name: "Delete label" }).click();
+  await expect(page.getByText("No labels yet.")).toBeVisible();
+
   await page.getByRole("link", { name: "Inbox" }).click();
   await expect(page.getByRole("heading", { name: "Your inbox" })).toBeVisible();
   await page.getByRole("button", { name: "Sign out", exact: true }).click();
