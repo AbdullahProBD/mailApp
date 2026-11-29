@@ -1,0 +1,144 @@
+import "server-only";
+
+import type { MailSyncProvider, SyncResultSummary } from "@/lib/mail/sync";
+import { MAX_SYNC_MESSAGES_PER_RUN } from "@/lib/mail/sync";
+import {
+  claimSyncLease,
+  completeSyncSuccess,
+  getSyncStatus,
+  recordSyncFailure,
+  upsertSyncFolders,
+  upsertSyncMessages,
+} from "@/server/repositories/mail-sync.repository";
+import {
+  getMailAccount,
+  getMailAccountCredentials,
+  recordMailAccountSync,
+  setMailAccountStatus,
+} from "@/server/repositories/mail-accounts.repository";
+import {
+  CONNECTION_ERROR_MESSAGES,
+  classifyConnectionError,
+  type MailConnectionError,
+} from "@/server/services/mail-connection.service";
+import { createImapProvider, SyncConfigurationError } from "./imap.provider";
+import type { DbExecutor } from "@/lib/db/client";
+
+export type SyncFailureCode =
+  | "account-not-found"
+  | "locked"
+  | "credentials"
+  | "oauth"
+  | "auth"
+  | "tls"
+  | "network"
+  | "timeout"
+  | "unknown";
+
+export type SyncRunResult =
+  { ok: true; summary: SyncResultSummary } | { ok: false; error: SyncFailureCode; message: string };
+
+export interface SyncMailAccountOptions {
+  now?: Date;
+  leaseMs?: number;
+  limit?: number;
+  provider?: MailSyncProvider;
+  db?: DbExecutor;
+}
+
+const LEASE_MS = 5 * 60_000;
+
+function failure(error: MailConnectionError | "unknown"): {
+  code: SyncFailureCode;
+  message: string;
+} {
+  if (error === "unknown" || error === "invalid") {
+    return { code: "unknown", message: "Sync failed. Try again in a few minutes." };
+  }
+  return { code: error, message: CONNECTION_ERROR_MESSAGES[error] };
+}
+
+/**
+ * Runs one bounded sync for an account. A database lease prevents overlapping
+ * runs, and every failure is stored as a friendly message plus a backoff time.
+ */
+export async function syncMailAccount(
+  accountId: string,
+  options: SyncMailAccountOptions = {},
+): Promise<SyncRunResult> {
+  const now = options.now ?? new Date();
+  const db = options.db;
+  const account = await getMailAccount(accountId, db);
+  if (!account) {
+    return { ok: false, error: "account-not-found", message: "That account no longer exists." };
+  }
+
+  const claimed = await claimSyncLease(accountId, options.leaseMs ?? LEASE_MS, now, db);
+  if (!claimed) {
+    return {
+      ok: false,
+      error: "locked",
+      message: "A sync is already running for this account.",
+    };
+  }
+
+  const startedAt = Date.now();
+  const status = await getSyncStatus(accountId, db);
+  const cursor = status?.cursor ?? {};
+
+  try {
+    let provider = options.provider;
+    if (!provider) {
+      const { credentials } = await getMailAccountCredentials(accountId, db);
+      if (!credentials) {
+        throw new SyncConfigurationError(
+          "OAuth mailbox sync is not available yet. Reconnect this account with an app password to sync over IMAP.",
+          "credentials-missing",
+        );
+      }
+      provider = createImapProvider({
+        address: account.address,
+        providerType: account.providerType,
+        credentials,
+      });
+    }
+
+    const batch = await provider.sync({
+      cursor,
+      now,
+      limit: options.limit ?? MAX_SYNC_MESSAGES_PER_RUN,
+    });
+    const folderIds = await upsertSyncFolders(accountId, batch.folders, db);
+    const written = await upsertSyncMessages(accountId, batch.messages, folderIds, db);
+    const summary: SyncResultSummary = {
+      folders: batch.folders.length,
+      messages: written,
+      durationMs: Date.now() - startedAt,
+    };
+
+    await completeSyncSuccess(accountId, { cursor: batch.cursor, result: { ...summary }, now }, db);
+    await recordMailAccountSync(accountId, now, db);
+    await setMailAccountStatus(accountId, "active", db);
+    return { ok: true, summary };
+  } catch (error) {
+    let code: SyncFailureCode;
+    let message: string;
+
+    if (error instanceof SyncConfigurationError) {
+      code = error.reason === "credentials-missing" ? "oauth" : "credentials";
+      message = error.message;
+    } else {
+      const classified = failure(classifyConnectionError(error));
+      code = classified.code;
+      message = classified.message;
+    }
+
+    await recordSyncFailure(accountId, message, now, db);
+    await setMailAccountStatus(
+      accountId,
+      code === "auth" || code === "oauth" || code === "credentials" ? "needs_reauth" : "error",
+      db,
+    );
+    return { ok: false, error: code, message };
+  }
+}

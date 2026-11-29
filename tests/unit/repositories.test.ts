@@ -2,7 +2,10 @@ import { randomUUID } from "node:crypto";
 
 import { beforeAll, afterAll, describe, expect, it } from "vitest";
 
+import { eq } from "drizzle-orm";
+
 import { CryptoError } from "@/lib/crypto";
+import { messages, threads } from "@/lib/db/schema";
 import { createTestDatabase, type TestDatabase } from "../helpers/test-database";
 
 import {
@@ -98,6 +101,16 @@ import {
   setDefaultAlias,
   updateAlias,
 } from "@/server/repositories/mail-account-aliases.repository";
+import {
+  claimSyncLease,
+  completeSyncSuccess,
+  getSyncStatus,
+  listSyncStatuses,
+  recordSyncFailure,
+  upsertSyncFolders,
+  upsertSyncMessages,
+} from "@/server/repositories/mail-sync.repository";
+import type { SyncMessage } from "@/lib/mail/sync";
 import {
   assignSignatureToAccount,
   createSignature,
@@ -1126,5 +1139,141 @@ describe("mail account alias repository", () => {
       database.db,
     );
     expect(missing).toEqual({ ok: false, error: "account-not-found" });
+  });
+});
+
+describe("mail sync repository", () => {
+  it("claims one lease at a time and records success or backoff", async () => {
+    const account = await createMailAccount(
+      {
+        providerType: "imap",
+        address: "sync@example.com",
+        displayName: "Sync",
+        credentials: { username: "sync@example.com", password: "super-secret" },
+      },
+      database.db,
+    );
+    const now = new Date("2026-02-01T10:00:00Z");
+
+    expect(await claimSyncLease(account.id, 60_000, now, database.db)).toBe(true);
+    expect(await claimSyncLease(account.id, 60_000, now, database.db)).toBe(false);
+
+    await completeSyncSuccess(
+      account.id,
+      { cursor: { highestUid: 12 }, result: { messages: 3 }, now },
+      database.db,
+    );
+    let status = await getSyncStatus(account.id, database.db);
+    expect(status?.cursor).toEqual({ highestUid: 12 });
+    expect(status?.lastError).toBeNull();
+    expect(status?.lastSuccessAt?.toISOString()).toBe(now.toISOString());
+
+    expect(await claimSyncLease(account.id, 60_000, new Date(now.getTime() + 1), database.db)).toBe(
+      true,
+    );
+    await recordSyncFailure(account.id, "first failure", now, database.db);
+    status = await getSyncStatus(account.id, database.db);
+    expect(status?.lastError).toBe("first failure");
+    expect(status?.consecutiveFailures).toBe(1);
+    expect(status?.leaseExpiresAt).toBeNull();
+    expect(status?.nextAttemptAt?.getTime()).toBe(now.getTime() + 5 * 60_000);
+
+    await recordSyncFailure(account.id, "second failure", now, database.db);
+    status = await getSyncStatus(account.id, database.db);
+    expect(status?.consecutiveFailures).toBe(2);
+    expect(status?.nextAttemptAt?.getTime()).toBe(now.getTime() + 10 * 60_000);
+
+    const statuses = await listSyncStatuses([account.id], database.db);
+    expect(statuses.get(account.id)?.lastError).toBe("second failure");
+  });
+
+  it("upserts folders and messages idempotently with thread aggregates", async () => {
+    const account = await createMailAccount(
+      {
+        providerType: "imap",
+        address: "sync-messages@example.com",
+        displayName: "Sync messages",
+        credentials: { username: "sync-messages@example.com", password: "super-secret" },
+      },
+      database.db,
+    );
+
+    const folders = await upsertSyncFolders(
+      account.id,
+      [
+        {
+          providerId: "INBOX",
+          name: "Inbox",
+          kind: "inbox",
+          parentProviderId: null,
+          unreadCount: 2,
+          totalCount: 10,
+        },
+        {
+          providerId: "Projects",
+          name: "Projects",
+          kind: "custom",
+          parentProviderId: "INBOX",
+          unreadCount: 0,
+          totalCount: 2,
+        },
+      ],
+      database.db,
+    );
+    expect(folders.size).toBe(2);
+
+    const base: Omit<SyncMessage, "providerMessageId" | "isRead" | "isStarred"> = {
+      folderProviderId: "INBOX",
+      messageIdHeader: "<root@example.com>",
+      inReplyTo: null,
+      references: [],
+      from: { address: "sender@example.com", name: "Sender" },
+      to: [{ address: "owner@example.com", name: null }],
+      cc: [],
+      subject: "Hello",
+      snippet: "Hello there",
+      receivedAt: new Date("2026-02-01T09:00:00Z"),
+      sizeBytes: 1200,
+      isFlagged: false,
+      isDraft: false,
+      hasAttachments: false,
+    };
+
+    const firstMessages: SyncMessage[] = [
+      {
+        ...base,
+        providerMessageId: "1",
+        isRead: false,
+        isStarred: true,
+        receivedAt: new Date("2026-02-01T09:00:00Z"),
+      },
+      {
+        ...base,
+        providerMessageId: "2",
+        messageIdHeader: "<reply@example.com>",
+        inReplyTo: "<root@example.com>",
+        isRead: true,
+        isStarred: false,
+        receivedAt: new Date("2026-02-01T10:00:00Z"),
+      },
+    ];
+
+    expect(await upsertSyncMessages(account.id, firstMessages, folders, database.db)).toBe(2);
+    expect(await upsertSyncMessages(account.id, firstMessages, folders, database.db)).toBe(2);
+
+    const rows = await database.db
+      .select()
+      .from(messages)
+      .where(eq(messages.accountId, account.id));
+    expect(rows).toHaveLength(2);
+    const threadRows = await database.db
+      .select()
+      .from(threads)
+      .where(eq(threads.accountId, account.id));
+    expect(threadRows).toHaveLength(1);
+    expect(threadRows[0]?.messageCount).toBe(2);
+    expect(threadRows[0]?.isRead).toBe(false);
+    expect(threadRows[0]?.isStarred).toBe(true);
+    expect(threadRows[0]?.lastMessageAt.toISOString()).toBe("2026-02-01T10:00:00.000Z");
   });
 });

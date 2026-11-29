@@ -37,6 +37,8 @@ export interface AccountView {
   replyTo: string | null;
   syncIntervalMinutes: number;
   lastSyncedAt: string | null;
+  lastSyncedLabel: string | null;
+  syncError: string | null;
   hasOauthTokens: boolean;
   aliases: AliasView[];
 }
@@ -184,6 +186,7 @@ export function AccountsPanel({
   const [message, setMessage] = useState(oauthNotice ?? "");
   const [iconMessage, setIconMessage] = useState("");
   const [iconPending, setIconPending] = useState(false);
+  const [syncPending, setSyncPending] = useState(false);
   const [pending, startTransition] = useTransition();
 
   const [providerId, setProviderId] = useState<MailProviderId>("gmail");
@@ -328,6 +331,31 @@ export function AccountsPanel({
     });
   }
 
+  function syncNow(account: AccountView) {
+    setMessage("");
+    setSyncPending(true);
+    void (async () => {
+      try {
+        const response = await fetch(`/api/accounts/${account.id}/sync`, { method: "POST" });
+        const payload = (await response.json().catch(() => null)) as {
+          ok: boolean;
+          message?: string;
+          summary?: { messages: number };
+        } | null;
+        if (!response.ok || !payload?.ok) {
+          setMessage(payload?.message ?? "Sync failed. Try again in a few minutes.");
+          return;
+        }
+        setMessage(`Synced ${String(payload.summary?.messages ?? 0)} messages.`);
+        router.refresh();
+      } catch {
+        setMessage("Could not reach the sync service. Check your connection and try again.");
+      } finally {
+        setSyncPending(false);
+      }
+    })();
+  }
+
   function makeDefault(accountId: string) {
     setMessage("");
     startTransition(async () => {
@@ -448,6 +476,17 @@ export function AccountsPanel({
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-sm font-medium">{account.displayName}</p>
                   <p className="truncate text-xs text-muted-foreground">{account.address}</p>
+                  {account.syncError ? (
+                    <p className="line-clamp-2 text-2xs text-danger">
+                      Sync failed: {account.syncError}
+                    </p>
+                  ) : (
+                    <p className="text-2xs text-muted-foreground">
+                      {account.lastSyncedLabel
+                        ? `Synced ${account.lastSyncedLabel}`
+                        : "Not synced yet"}
+                    </p>
+                  )}
                 </div>
                 <div className="flex items-center gap-2">
                   <Badge tone={STATUS_TONE[account.status]} dot>
@@ -470,9 +509,19 @@ export function AccountsPanel({
                   <Button
                     size="sm"
                     onClick={() => {
+                      syncNow(account);
+                    }}
+                    disabled={pending || syncPending}
+                    loading={syncPending}
+                  >
+                    Sync now
+                  </Button>
+                  <Button
+                    size="sm"
+                    onClick={() => {
                       openEdit(account);
                     }}
-                    disabled={pending}
+                    disabled={pending || syncPending}
                   >
                     Edit
                   </Button>
