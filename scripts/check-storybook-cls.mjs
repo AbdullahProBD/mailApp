@@ -242,7 +242,15 @@ async function run() {
       executablePath: chromium.executablePath(),
       headless: true,
       env: getSafeEnvironment(),
-      args: ["--disable-gpu"],
+      // GitHub's Ubuntu runners disable unprivileged user namespaces, so the
+      // Chromium sandbox cannot start. This browser only loads the local static
+      // Storybook build; no external page is ever opened.
+      args: [
+        "--disable-gpu",
+        "--no-sandbox",
+        "--disable-setuid-sandbox",
+        "--disable-dev-shm-usage",
+      ],
     });
 
     const measurements = [];
