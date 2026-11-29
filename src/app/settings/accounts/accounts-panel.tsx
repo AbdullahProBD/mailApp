@@ -1,6 +1,7 @@
 "use client";
 
 import { useRouter } from "next/navigation";
+import Link from "next/link";
 import { useState, useTransition, type SubmitEvent } from "react";
 
 import { Icon } from "@/components/icons/icon";
@@ -11,6 +12,7 @@ import { IconButton } from "@/components/ui/icon-button";
 import { IconPicker } from "@/components/ui/icon-picker";
 import { CodeInput } from "@/app/_components/code-input";
 import { MAIL_PROVIDER_PRESETS, type MailProviderId } from "@/lib/mail/providers";
+import { MAX_ICON_UPLOAD_BYTES } from "@/lib/mail/icon";
 import { cn } from "@/lib/utils/cn";
 import { beginStepUpAction, completeStepUpAction } from "../actions";
 import {
@@ -19,6 +21,7 @@ import {
   reorderMailAccountsAction,
   setDefaultSenderAction,
   updateMailAccountAction,
+  uploadAccountIconAction,
 } from "./actions";
 
 export interface AccountView {
@@ -161,13 +164,23 @@ function AccountAvatar({ account }: { account: AccountView }) {
   );
 }
 
-export function AccountsPanel({ accounts }: { accounts: AccountView[] }) {
+export function AccountsPanel({
+  accounts,
+  initiallyVerified = false,
+  oauthNotice,
+}: {
+  accounts: AccountView[];
+  initiallyVerified?: boolean;
+  oauthNotice?: string;
+}) {
   const router = useRouter();
-  const [verified, setVerified] = useState(false);
+  const [verified, setVerified] = useState(initiallyVerified);
   const [adding, setAdding] = useState(false);
   const [editing, setEditing] = useState<AccountView | null>(null);
   const [deleting, setDeleting] = useState<AccountView | null>(null);
-  const [message, setMessage] = useState("");
+  const [message, setMessage] = useState(oauthNotice ?? "");
+  const [iconMessage, setIconMessage] = useState("");
+  const [iconPending, setIconPending] = useState(false);
   const [pending, startTransition] = useTransition();
 
   const [providerId, setProviderId] = useState<MailProviderId>("gmail");
@@ -232,10 +245,38 @@ export function AccountsPanel({ accounts }: { accounts: AccountView[] }) {
   function openEdit(account: AccountView) {
     setEditing(account);
     setMessage("");
+    setIconMessage("");
     setEditName(account.displayName);
     setEditColor(account.iconColor ?? "#4f46e5");
     setEditReplyTo(account.replyTo ?? "");
     setEditInterval(account.syncIntervalMinutes);
+  }
+
+  function submitIcon(file: File | null, input: HTMLInputElement) {
+    if (!file || !editing) return;
+    if (file.size > MAX_ICON_UPLOAD_BYTES) {
+      setIconMessage("That image is too large. Use a file under 512 KB.");
+      input.value = "";
+      return;
+    }
+    const accountId = editing.id;
+    setIconMessage("");
+    setIconPending(true);
+    startTransition(async () => {
+      const form = new FormData();
+      form.set("accountId", accountId);
+      form.set("file", file);
+      const result = await uploadAccountIconAction(form);
+      setIconPending(false);
+      input.value = "";
+      if (!result.ok) {
+        setIconMessage(result.error ?? "Could not upload that image.");
+        return;
+      }
+      setEditing((current) => (current ? { ...current, icon: result.iconUrl } : current));
+      setIconMessage("Icon updated.");
+      router.refresh();
+    });
   }
 
   function submitEdit(event: SubmitEvent<HTMLFormElement>) {
@@ -492,10 +533,18 @@ export function AccountsPanel({ accounts }: { accounts: AccountView[] }) {
           </fieldset>
 
           {preset?.auth === "oauth" ? (
-            <p className="rounded-lg border border-border bg-surface-2 p-3 text-sm text-muted-foreground">
-              OAuth for {preset.label} is not configured on this deployment. Set the provider client
-              ID and secret to enable it, or use the IMAP/SMTP option with an app password.
-            </p>
+            <div className="space-y-3 rounded-lg border border-border bg-surface-2 p-3">
+              <p className="text-sm text-muted-foreground">
+                Continue to {preset.label} to authorize read and send access for this mailbox.
+                MailApp never sees your password, and only the granted scopes are requested.
+              </p>
+              <Link
+                href={`/api/accounts/oauth/${providerId}/start`}
+                className="inline-flex h-[var(--control-h-md)] select-none items-center justify-center rounded-md bg-accent px-[var(--control-px)] text-sm font-medium text-accent-foreground shadow-sm transition-[background-color,box-shadow] hover:bg-accent-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)] active:brightness-95"
+              >
+                Continue with {preset.label}
+              </Link>
+            </div>
           ) : (
             <>
               <label className="block text-sm font-medium">
@@ -637,14 +686,11 @@ export function AccountsPanel({ accounts }: { accounts: AccountView[] }) {
             >
               Cancel
             </Button>
-            <Button
-              type="submit"
-              variant="primary"
-              loading={pending}
-              disabled={preset?.auth === "oauth"}
-            >
-              Connect account
-            </Button>
+            {preset?.auth === "oauth" ? null : (
+              <Button type="submit" variant="primary" loading={pending}>
+                Connect account
+              </Button>
+            )}
           </div>
         </form>
       </Dialog>
@@ -706,6 +752,27 @@ export function AccountsPanel({ accounts }: { accounts: AccountView[] }) {
                 }}
               />
             </div>
+          </div>
+          <div>
+            <p className="text-sm font-medium">Icon image</p>
+            <p className="mt-1 text-xs text-muted-foreground">
+              PNG, JPEG or WebP up to 512 KB. The image is re-encoded to a square 256px WebP.
+            </p>
+            <input
+              type="file"
+              accept="image/png,image/jpeg,image/webp"
+              aria-label="Upload account icon"
+              disabled={pending || iconPending}
+              onChange={(event) => {
+                submitIcon(event.target.files?.[0] ?? null, event.currentTarget);
+              }}
+              className="mt-2 block text-sm text-muted-foreground file:mr-3 file:rounded-md file:border file:border-border file:bg-surface file:px-3 file:py-1.5 file:text-sm file:text-foreground"
+            />
+            {iconMessage ? (
+              <p role="status" className="mt-2 text-sm text-muted-foreground">
+                {iconMessage}
+              </p>
+            ) : null}
           </div>
           <div className="flex justify-end gap-2">
             <Button

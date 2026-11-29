@@ -1,6 +1,13 @@
 "use client";
 
-import { useId, useState, type ReactNode } from "react";
+import {
+  cloneElement,
+  isValidElement,
+  useId,
+  useState,
+  type ReactElement,
+  type ReactNode,
+} from "react";
 
 import { cn } from "@/lib/utils/cn";
 
@@ -27,6 +34,20 @@ export function Tooltip({ content, children, side = "top", className }: TooltipP
   const [open, setOpen] = useState(false);
   const id = useId();
 
+  // The description must sit on the focusable element, not on a wrapper: a
+  // screen reader announces aria-describedby from the element it is on.
+  const described =
+    open && isValidElement(children)
+      ? cloneElement(children as ReactElement<{ "aria-describedby"?: string }>, {
+          "aria-describedby": [
+            (children.props as { "aria-describedby"?: string })["aria-describedby"],
+            id,
+          ]
+            .filter(Boolean)
+            .join(" "),
+        })
+      : children;
+
   return (
     <span
       className="relative inline-flex"
@@ -38,7 +59,6 @@ export function Tooltip({ content, children, side = "top", className }: TooltipP
       }}
     >
       <span
-        aria-describedby={open ? id : undefined}
         onFocus={() => {
           setOpen(true);
         }}
@@ -50,7 +70,7 @@ export function Tooltip({ content, children, side = "top", className }: TooltipP
         }}
         className="inline-flex"
       >
-        {children}
+        {described}
       </span>
       {open ? (
         <span

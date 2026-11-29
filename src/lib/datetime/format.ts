@@ -25,6 +25,8 @@ export interface DateFormatOptions {
   /** Defaults to "medium" (e.g. "18 Nov 2026"). */
   dateStyle?: "short" | "medium" | "long" | "full";
   locale?: string;
+  /** Explicit day/month/year order, overriding the locale's default order. */
+  dateFormat?: "dmy" | "mdy" | "ymd";
 }
 
 const DEFAULT_LOCALE = "en-GB";
@@ -66,12 +68,46 @@ export function formatDateTime(
   return `${date}, ${formatTime(value, options)}`;
 }
 
-/** Renders just the date, e.g. "18 Nov 2026". */
+/** Renders just the date, e.g. "18 Nov 2026" or an explicit order. */
 export function formatDate(value: Date | number, options: DateFormatOptions): string {
-  return new Intl.DateTimeFormat(options.locale ?? DEFAULT_LOCALE, {
+  const formatter = new Intl.DateTimeFormat(options.locale ?? DEFAULT_LOCALE, {
     timeZone: options.timeZone,
-    dateStyle: options.dateStyle ?? "medium",
-  }).format(value);
+    ...(options.dateFormat
+      ? { day: "numeric", month: "short", year: "numeric" }
+      : { dateStyle: options.dateStyle ?? "medium" }),
+  });
+  const text = formatter.format(value);
+  if (!options.dateFormat) return text;
+
+  if (options.dateFormat === "ymd") {
+    return new Intl.DateTimeFormat("en-CA", {
+      timeZone: options.timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(value);
+  }
+
+  const parts = new Map(
+    formatter
+      .formatToParts(value)
+      .filter((part) => part.type !== "literal")
+      .map((part) => [part.type, part.value] as const),
+  );
+  const day = parts.get("day") ?? "";
+  const month = parts.get("month") ?? "";
+  const year = parts.get("year") ?? "";
+  if (options.dateFormat === "mdy") return `${month} ${day}, ${year}`;
+  return `${day} ${month} ${year}`;
+}
+
+/** Renders just the month name, e.g. "November". */
+export function formatMonth(
+  value: Date | number,
+  timeZone: string,
+  locale: string = DEFAULT_LOCALE,
+): string {
+  return new Intl.DateTimeFormat(locale, { timeZone, month: "long" }).format(value);
 }
 
 /** Renders a month heading, e.g. "November 2026". */

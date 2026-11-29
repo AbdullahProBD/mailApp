@@ -58,7 +58,14 @@ import { Select } from "@/components/ui/select";
 import { TimePicker } from "@/components/ui/time-picker";
 import { TimezoneSelect } from "@/components/ui/timezone-select";
 import { useToast } from "@/components/ui/toast";
-import { formatInZone, zonedTimeToUtc } from "@/lib/datetime/timezone";
+import {
+  dateKeyInZone,
+  dateTimePartsInZone,
+  formatInZone,
+  type DateTimeParts,
+  type DateTimeValue,
+  zonedTimeToUtc,
+} from "@/lib/datetime/timezone";
 
 function Section({
   title,
@@ -102,9 +109,14 @@ export function GalleryShowcase() {
   const [combobox, setCombobox] = useState<string | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [commandOpen, setCommandOpen] = useState(false);
-  const [date, setDate] = useState<string | null>(null);
-  const [time, setTime] = useState("09:00");
-  const [timeZone, setTimeZone] = useState("UTC");
+  const [dateTime, setDateTime] = useState<DateTimeValue>({
+    instant: new Date("2026-03-18T09:00:00.000Z"),
+    timeZone: "UTC",
+  });
+  const date = dateKeyInZone(dateTime.instant, dateTime.timeZone);
+  const parts = dateTimePartsInZone(dateTime.instant, dateTime.timeZone);
+  const time = `${String(parts.hour).padStart(2, "0")}:${String(parts.minute).padStart(2, "0")}`;
+  const timeZone = dateTime.timeZone;
   const [icon, setIcon] = useState<IconColorValue>({ icon: "mail", color: "#4f46e5" });
   const [page, setPage] = useState(1);
   const [notes, setNotes] = useState("");
@@ -163,22 +175,29 @@ export function GalleryShowcase() {
     { id: "logout", label: "Sign out", icon: "log-out", onSelect: () => {} },
   ];
 
-  function toInstant(): Date | null {
-    if (!date) return null;
-    const [year, month, day] = date.split("-").map(Number);
-    const [hour, minute] = time.split(":").map(Number);
-    return zonedTimeToUtc(
-      {
-        year: year ?? 1970,
-        month: month ?? 1,
-        day: day ?? 1,
-        hour: hour ?? 0,
-        minute: minute ?? 0,
-      },
-      timeZone,
-    );
+  function updateDate(nextDate: string) {
+    const [year, month, day] = nextDate.split("-").map(Number);
+    const nextParts: DateTimeParts = {
+      ...parts,
+      year: year ?? parts.year,
+      month: month ?? parts.month,
+      day: day ?? parts.day,
+    };
+    setDateTime({ instant: zonedTimeToUtc(nextParts, timeZone), timeZone });
   }
-  const instant = toInstant();
+
+  function updateTime(nextTime: string) {
+    const [hour, minute] = nextTime.split(":").map(Number);
+    setDateTime({
+      instant: zonedTimeToUtc(
+        { ...parts, hour: hour ?? parts.hour, minute: minute ?? parts.minute, second: 0 },
+        timeZone,
+      ),
+      timeZone,
+    });
+  }
+
+  const instant = dateTime.instant;
   const triggerClass =
     "inline-flex h-[var(--control-h-md)] items-center justify-center rounded-md border border-border bg-surface px-[var(--control-px)] text-sm font-medium text-foreground shadow-xs transition-colors hover:bg-surface-2";
 
@@ -691,39 +710,34 @@ export function GalleryShowcase() {
           <div className="flex flex-col gap-5">
             <Row label="Calendar">
               <div className="w-72">
-                <Calendar value={date} onChange={setDate} />
+                <Calendar value={date} onChange={updateDate} />
               </div>
-              <span className="text-sm text-muted-foreground">{date ?? "none"}</span>
+              <span className="text-sm text-muted-foreground">{date}</span>
             </Row>
             <Row label="Time">
-              <TimePicker value={time} onChange={setTime} hour12 />
+              <TimePicker value={time} onChange={updateTime} hour12 />
               <span className="text-sm tabular text-muted-foreground">{time}</span>
             </Row>
             <Row label="Time zone">
               <div className="w-64">
-                <TimezoneSelect value={timeZone} onChange={setTimeZone} />
+                <TimezoneSelect
+                  value={timeZone}
+                  onChange={(nextTimeZone) => {
+                    setDateTime({ instant: dateTime.instant, timeZone: nextTimeZone });
+                  }}
+                />
               </div>
             </Row>
             <div className="rounded-xl border border-border bg-surface-2 p-4">
               <p className="text-sm font-medium">Resolved instant</p>
               <p className="mt-1 font-mono text-xs text-muted-foreground">
-                {instant ? instant.toISOString() : "Select a date to see the UTC instant"}
+                {formatInZone(instant, "UTC")}
               </p>
-              {instant ? (
-                <p className="mt-1 text-xs text-muted-foreground">
-                  In {timeZone}: {formatInZone(instant, timeZone)}
-                </p>
-              ) : null}
+              <p className="mt-1 text-xs text-muted-foreground">
+                In {timeZone}: {formatInZone(instant, timeZone)}
+              </p>
             </div>
-            <DateTimePicker
-              date={date}
-              time={time}
-              timeZone={timeZone}
-              onDateChange={setDate}
-              onTimeChange={setTime}
-              onTimeZoneChange={setTimeZone}
-              hour12
-            />
+            <DateTimePicker value={dateTime} onChange={setDateTime} hour12 />
           </div>
         </Section>
 

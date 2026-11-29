@@ -45,6 +45,7 @@ next-env.d.ts
 /test-results/
 /playwright-report/
 /playwright-report-visual/
+/playwright-report-app-visual/
 /blob-report/
 /playwright/.cache/
 

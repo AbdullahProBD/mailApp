@@ -151,6 +151,23 @@ export async function getMailAccount(
   });
 }
 
+export async function findMailAccountByAddress(
+  address: string,
+  db: DbExecutor = getDb(),
+): Promise<MailAccount | null> {
+  const rows = await db
+    .select()
+    .from(mailAccounts)
+    .where(eq(mailAccounts.address, address))
+    .limit(1);
+  const row = rows[0];
+  if (!row) return null;
+  return toMailAccount(row, {
+    hasCredentials: row.credentialsEncrypted !== null,
+    hasOauthTokens: row.oauthTokensEncrypted !== null,
+  });
+}
+
 const updateAccountSchema = z
   .object({
     displayName: z.string().min(1).max(120).optional(),
@@ -226,6 +243,25 @@ export async function setMailAccountStatus(
   await db
     .update(mailAccounts)
     .set({ status: statusPatchSchema.parse(status) })
+    .where(eq(mailAccounts.id, accountId));
+}
+
+/**
+ * Replaces encrypted OAuth tokens (initial connect or reconnect) and clears a
+ * previous needs-reauthentication state. Tokens are never returned.
+ */
+export async function replaceMailAccountOAuthTokens(
+  accountId: string,
+  tokens: Record<string, unknown>,
+  db: DbExecutor = getDb(),
+): Promise<void> {
+  const encrypted = encryptString(JSON.stringify(credentialBagSchema.parse(tokens)), {
+    table: "mail_accounts",
+    rowId: accountId,
+  });
+  await db
+    .update(mailAccounts)
+    .set({ oauthTokensEncrypted: encrypted, status: "active" })
     .where(eq(mailAccounts.id, accountId));
 }
 

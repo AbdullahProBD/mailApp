@@ -5,6 +5,28 @@ import { z } from "zod";
 
 import { getDb, type DbExecutor } from "@/lib/db/client";
 import { ownerProfile } from "@/lib/db/schema";
+import {
+  READING_PANE_POSITIONS,
+  REMOTE_IMAGE_POLICIES,
+  REPLY_BEHAVIORS,
+  START_PAGES,
+  type ReadingPanePosition,
+  type RemoteImagePolicy,
+  type ReplyBehavior,
+  type StartPage,
+} from "@/lib/settings/preferences";
+import {
+  ACCENTS,
+  DENSITIES,
+  THEMES,
+  type Accent,
+  type Density,
+  type Theme,
+} from "@/lib/theme/theme";
+
+function oneOf<T extends string>(value: string, allowed: readonly T[], fallback: T): T {
+  return (allowed as readonly string[]).includes(value) ? (value as T) : fallback;
+}
 
 /**
  * The owner row is a singleton: the schema enforces it with a unique index on a
@@ -19,7 +41,28 @@ export interface OwnerProfile {
   nonCriticalSecurityEmails: boolean;
   timezone: string;
   locale: string;
-  theme: string;
+  theme: Theme;
+  hourCycle: 12 | 24;
+  dateFormat: "dmy" | "mdy" | "ymd";
+  weekStartsOn: number;
+  accent: Accent;
+  density: Density;
+  startPage: StartPage;
+  remoteImagePolicy: RemoteImagePolicy;
+  conversationView: boolean;
+  markReadDelaySeconds: number;
+  readingPanePosition: ReadingPanePosition;
+  replyBehavior: ReplyBehavior;
+  undoSendSeconds: number;
+  notifyInApp: boolean;
+  notifyBrowserPush: boolean;
+  quietHoursEnabled: boolean;
+  quietHoursStart: string;
+  quietHoursEnd: string;
+  dripIntervalSeconds: number;
+  defaultDailySendCap: number;
+  lateSendThresholdMinutes: number;
+  maxBatchSize: number;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -32,7 +75,34 @@ const profileUpdateSchema = z
   .object({
     timezone: z.string().min(1).max(64).optional(),
     locale: z.string().min(2).max(35).optional(),
-    theme: z.enum(["light", "dark", "system"]).optional(),
+    theme: z.enum(THEMES).optional(),
+    hourCycle: z.union([z.literal(12), z.literal(24)]).optional(),
+    dateFormat: z.enum(["dmy", "mdy", "ymd"]).optional(),
+    weekStartsOn: z.int().min(0).max(6).optional(),
+    accent: z.enum(ACCENTS).optional(),
+    density: z.enum(DENSITIES).optional(),
+    startPage: z.enum(START_PAGES).optional(),
+    remoteImagePolicy: z.enum(REMOTE_IMAGE_POLICIES).optional(),
+    conversationView: z.boolean().optional(),
+    markReadDelaySeconds: z.int().min(0).max(60).optional(),
+    readingPanePosition: z.enum(READING_PANE_POSITIONS).optional(),
+    replyBehavior: z.enum(REPLY_BEHAVIORS).optional(),
+    undoSendSeconds: z.int().min(5).max(30).optional(),
+    notifyInApp: z.boolean().optional(),
+    notifyBrowserPush: z.boolean().optional(),
+    quietHoursEnabled: z.boolean().optional(),
+    quietHoursStart: z
+      .string()
+      .regex(/^([01][0-9]|2[0-3]):[0-5][0-9]$/u)
+      .optional(),
+    quietHoursEnd: z
+      .string()
+      .regex(/^([01][0-9]|2[0-3]):[0-5][0-9]$/u)
+      .optional(),
+    dripIntervalSeconds: z.int().min(5).max(3600).optional(),
+    defaultDailySendCap: z.int().min(1).max(100_000).optional(),
+    lateSendThresholdMinutes: z.int().min(0).max(1440).optional(),
+    maxBatchSize: z.int().min(1).max(500).optional(),
     nonCriticalSecurityEmails: z.boolean().optional(),
     passwordHash: z.string().min(16).max(512).optional(),
   })
@@ -50,7 +120,28 @@ function toOwnerProfile(row: typeof ownerProfile.$inferSelect): OwnerProfile {
     nonCriticalSecurityEmails: row.nonCriticalSecurityEmails,
     timezone: row.timezone,
     locale: row.locale,
-    theme: row.theme,
+    theme: oneOf(row.theme, THEMES, "system"),
+    hourCycle: row.hourCycle === 12 ? 12 : 24,
+    dateFormat: row.dateFormat === "mdy" || row.dateFormat === "ymd" ? row.dateFormat : "dmy",
+    weekStartsOn: row.weekStartsOn,
+    accent: oneOf(row.accent, ACCENTS, "indigo"),
+    density: oneOf(row.density, DENSITIES, "comfortable"),
+    startPage: oneOf(row.startPage, START_PAGES, "inbox"),
+    remoteImagePolicy: oneOf(row.remoteImagePolicy, REMOTE_IMAGE_POLICIES, "block"),
+    conversationView: row.conversationView,
+    markReadDelaySeconds: row.markReadDelaySeconds,
+    readingPanePosition: oneOf(row.readingPanePosition, READING_PANE_POSITIONS, "right"),
+    replyBehavior: oneOf(row.replyBehavior, REPLY_BEHAVIORS, "reply"),
+    undoSendSeconds: row.undoSendSeconds,
+    notifyInApp: row.notifyInApp,
+    notifyBrowserPush: row.notifyBrowserPush,
+    quietHoursEnabled: row.quietHoursEnabled,
+    quietHoursStart: row.quietHoursStart,
+    quietHoursEnd: row.quietHoursEnd,
+    dripIntervalSeconds: row.dripIntervalSeconds,
+    defaultDailySendCap: row.defaultDailySendCap,
+    lateSendThresholdMinutes: row.lateSendThresholdMinutes,
+    maxBatchSize: row.maxBatchSize,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };

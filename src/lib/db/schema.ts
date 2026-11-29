@@ -25,6 +25,10 @@ const tsvector = customType<{ data: string; notNull: false; default: false }>({
   dataType: () => "tsvector",
 });
 
+const bytea = customType<{ data: Buffer; notNull: true; default: false }>({
+  dataType: () => "bytea",
+});
+
 const timestamps = {
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
@@ -43,6 +47,27 @@ export const ownerProfile = pgTable(
     timezone: text("timezone").notNull().default("UTC"),
     locale: text("locale").notNull().default("en"),
     theme: text("theme").notNull().default("system"),
+    hourCycle: smallint("hour_cycle").notNull().default(24),
+    dateFormat: text("date_format").notNull().default("dmy"),
+    weekStartsOn: smallint("week_starts_on").notNull().default(1),
+    accent: text("accent").notNull().default("indigo"),
+    density: text("density").notNull().default("comfortable"),
+    startPage: text("start_page").notNull().default("inbox"),
+    remoteImagePolicy: text("remote_image_policy").notNull().default("block"),
+    conversationView: boolean("conversation_view").notNull().default(true),
+    markReadDelaySeconds: smallint("mark_read_delay_seconds").notNull().default(0),
+    readingPanePosition: text("reading_pane_position").notNull().default("right"),
+    replyBehavior: text("reply_behavior").notNull().default("reply"),
+    undoSendSeconds: smallint("undo_send_seconds").notNull().default(10),
+    notifyInApp: boolean("notify_in_app").notNull().default(true),
+    notifyBrowserPush: boolean("notify_browser_push").notNull().default(false),
+    quietHoursEnabled: boolean("quiet_hours_enabled").notNull().default(false),
+    quietHoursStart: text("quiet_hours_start").notNull().default("22:00"),
+    quietHoursEnd: text("quiet_hours_end").notNull().default("07:00"),
+    dripIntervalSeconds: integer("drip_interval_seconds").notNull().default(20),
+    defaultDailySendCap: integer("default_daily_send_cap").notNull().default(500),
+    lateSendThresholdMinutes: smallint("late_send_threshold_minutes").notNull().default(10),
+    maxBatchSize: integer("max_batch_size").notNull().default(500),
     ...timestamps,
   },
   (table) => [
@@ -149,6 +174,21 @@ export const mailAccounts = pgTable(
     ...timestamps,
   },
   (table) => [uniqueIndex("mail_accounts_address_unique").on(table.address)],
+);
+
+export const accountIcons = pgTable(
+  "account_icons",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    accountId: uuid("account_id")
+      .notNull()
+      .references(() => mailAccounts.id, { onDelete: "cascade" }),
+    contentType: text("content_type").notNull(),
+    bytes: bytea("bytes").notNull(),
+    sizeBytes: integer("size_bytes").notNull(),
+    ...timestamps,
+  },
+  (table) => [uniqueIndex("account_icons_account_unique").on(table.accountId)],
 );
 
 export const folders = pgTable(

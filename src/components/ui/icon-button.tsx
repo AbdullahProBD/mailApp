@@ -7,9 +7,10 @@ export type IconButtonVariant = "secondary" | "ghost" | "primary";
 export type IconButtonSize = "sm" | "md";
 
 const VARIANTS: Record<IconButtonVariant, string> = {
-  secondary: "border border-border bg-surface text-foreground hover:bg-surface-2",
-  ghost: "text-muted-foreground hover:bg-surface-2 hover:text-foreground",
-  primary: "bg-accent text-accent-foreground hover:bg-accent-hover",
+  secondary:
+    "border border-border bg-surface text-foreground hover:bg-surface-2 active:bg-surface-3",
+  ghost: "text-muted-foreground hover:bg-surface-2 hover:text-foreground active:bg-surface-3",
+  primary: "bg-accent text-accent-foreground hover:bg-accent-hover active:brightness-95",
 };
 
 const SIZES: Record<IconButtonSize, string> = {
