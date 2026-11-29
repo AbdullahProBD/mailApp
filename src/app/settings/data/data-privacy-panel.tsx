@@ -75,7 +75,7 @@ export function DataPrivacyPanel({ ownerEmail }: { ownerEmail: string }) {
         return;
       }
       setMessage(
-        `Import complete: ${String(result.labelsAdded)} labels and ${String(result.rulesAdded)} rules added, settings applied. ${String(result.labelsSkipped + result.rulesSkipped)} duplicates skipped.`,
+        `Import complete: ${String(result.labelsAdded)} labels, ${String(result.rulesAdded)} rules, ${String(result.signaturesAdded)} signatures and ${String(result.templatesAdded)} templates added, settings applied. ${String(result.labelsSkipped + result.rulesSkipped + result.signaturesSkipped + result.templatesSkipped)} duplicates skipped.`,
       );
       setImportPayload(null);
       setImportName("");
@@ -159,8 +159,8 @@ export function DataPrivacyPanel({ ownerEmail }: { ownerEmail: string }) {
       <section className="rounded-xl border border-border bg-surface p-6">
         <h2 className="text-lg font-semibold">Export your data</h2>
         <p className="mt-1 text-sm text-muted-foreground">
-          Download settings, labels, rules and account metadata as JSON. Passwords, OAuth tokens,
-          message bodies and attachments are never included.
+          Download settings, labels, rules, signatures, templates and account metadata as JSON.
+          Passwords, OAuth tokens, message bodies and attachments are never included.
         </p>
         <a className={cn(downloadLinkClass, "mt-4")} href="/api/settings/export" download>
           <Icon name="download" size={16} />
@@ -171,8 +171,9 @@ export function DataPrivacyPanel({ ownerEmail }: { ownerEmail: string }) {
       <section className="rounded-xl border border-border bg-surface p-6">
         <h2 className="text-lg font-semibold">Import data</h2>
         <p className="mt-1 text-sm text-muted-foreground">
-          Merge a MailApp export into this installation. Labels and rules with the same name are
-          skipped, and account credentials are never imported — reconnect accounts separately.
+          Merge a MailApp export into this installation. Labels, rules, signatures and templates
+          with the same name are skipped, and account credentials are never imported — reconnect
+          accounts separately.
         </p>
         <label className="mt-4 block max-w-md text-sm font-medium">
           Export file

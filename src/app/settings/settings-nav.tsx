@@ -6,6 +6,8 @@ export type SettingsSection =
   | "general"
   | "security"
   | "accounts"
+  | "signatures"
+  | "templates"
   | "formats"
   | "reading"
   | "composing"
@@ -20,6 +22,8 @@ export type SettingsSection =
 const SECTIONS: ReadonlyArray<{ id: SettingsSection; href: string; label: string }> = [
   { id: "general", href: "/settings/general", label: "General" },
   { id: "accounts", href: "/settings/accounts", label: "Accounts" },
+  { id: "signatures", href: "/settings/signatures", label: "Signatures" },
+  { id: "templates", href: "/settings/templates", label: "Templates" },
   { id: "formats", href: "/settings/formats", label: "Time & formats" },
   { id: "reading", href: "/settings/reading", label: "Reading" },
   { id: "composing", href: "/settings/composing", label: "Composing" },

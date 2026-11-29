@@ -27,6 +27,7 @@ export interface MailAccount {
   sortOrder: number;
   isDefaultSender: boolean;
   replyTo: string | null;
+  signatureId: string | null;
   syncIntervalMinutes: number;
   lastSyncedAt: Date | null;
   maskedCredentials: string | null;
@@ -71,6 +72,7 @@ function toMailAccount(
     sortOrder: row.sortOrder,
     isDefaultSender: row.isDefaultSender,
     replyTo: row.replyTo ?? null,
+    signatureId: row.signatureId ?? null,
     syncIntervalMinutes: row.syncIntervalMinutes,
     lastSyncedAt: row.lastSyncedAt ?? null,
     maskedCredentials: credentials.hasCredentials ? "stored" : null,

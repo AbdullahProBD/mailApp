@@ -90,6 +90,20 @@ import {
   setRuleEnabled,
   updateRule,
 } from "@/server/repositories/rules.repository";
+import {
+  assignSignatureToAccount,
+  createSignature,
+  deleteSignature,
+  listSignatures,
+  setDefaultSignature,
+  updateSignature,
+} from "@/server/repositories/signatures.repository";
+import {
+  createTemplate,
+  deleteTemplate,
+  listTemplates,
+  updateTemplate,
+} from "@/server/repositories/templates.repository";
 
 const HMAC = (seed: string): string => seed.repeat(64).slice(0, 64);
 
@@ -920,5 +934,112 @@ describe("rule repository", () => {
 
     expect(await deleteRule(first.rule.id, database.db)).toBe(true);
     expect(await deleteRule(first.rule.id, database.db)).toBe(false);
+  });
+});
+
+describe("signature repository", () => {
+  it("creates signatures, keeps one default and assigns them to accounts", async () => {
+    const first = await createSignature(
+      { name: "Work", bodyHtml: "<p>Kind regards</p>", isDefault: false },
+      database.db,
+    );
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+    // The first signature becomes the default even when not requested.
+    expect(first.signature.isDefault).toBe(true);
+
+    const second = await createSignature(
+      { name: "Personal", bodyHtml: "<p>Cheers</p>", isDefault: true },
+      database.db,
+    );
+    expect(second.ok).toBe(true);
+    if (!second.ok) return;
+    expect(second.signature.isDefault).toBe(true);
+
+    const afterSecond = await listSignatures(database.db);
+    expect(afterSecond.find((item) => item.id === first.signature.id)?.isDefault).toBe(false);
+
+    const duplicate = await createSignature(
+      { name: "work", bodyHtml: "<p>Duplicate</p>", isDefault: false },
+      database.db,
+    );
+    expect(duplicate).toEqual({ ok: false, error: "duplicate" });
+
+    const updated = await updateSignature(
+      first.signature.id,
+      { name: "Work updated", bodyHtml: "<p>All the best</p>", isDefault: false },
+      database.db,
+    );
+    expect(updated.ok).toBe(true);
+    if (!updated.ok) return;
+    expect(updated.signature.name).toBe("Work updated");
+
+    expect(await setDefaultSignature(first.signature.id, database.db)).toBe(true);
+    expect(
+      (await listSignatures(database.db)).find((item) => item.id === second.signature.id)
+        ?.isDefault,
+    ).toBe(false);
+
+    const account = await createMailAccount(
+      {
+        providerType: "imap",
+        address: "signatures@example.com",
+        displayName: "Signatures",
+        credentials: { username: "signatures@example.com", password: "super-secret" },
+      },
+      database.db,
+    );
+    expect(await assignSignatureToAccount(account.id, first.signature.id, database.db)).toBe(true);
+    expect((await getMailAccount(account.id, database.db))?.signatureId).toBe(first.signature.id);
+    expect(await assignSignatureToAccount(account.id, randomUUID(), database.db)).toBe(false);
+
+    expect(await deleteSignature(first.signature.id, database.db)).toBe(true);
+    const remaining = await listSignatures(database.db);
+    expect(remaining.find((item) => item.id === second.signature.id)?.isDefault).toBe(true);
+    expect(await deleteSignature(first.signature.id, database.db)).toBe(false);
+  });
+});
+
+describe("template repository", () => {
+  it("creates templates, extracts variables and rejects duplicate names", async () => {
+    const created = await createTemplate(
+      {
+        name: "Welcome",
+        subject: "Hello {{name}}",
+        bodyHtml: "<p>Welcome {{name}}, from {{company}}.</p>",
+        bodyText: null,
+      },
+      database.db,
+    );
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    expect(created.template.variables).toEqual(["name", "company"]);
+
+    const duplicate = await createTemplate(
+      { name: "welcome", subject: null, bodyHtml: "<p>Again</p>", bodyText: null },
+      database.db,
+    );
+    expect(duplicate).toEqual({ ok: false, error: "duplicate" });
+
+    const updated = await updateTemplate(
+      created.template.id,
+      {
+        name: "Welcome v2",
+        subject: "Hi {{first_name}}",
+        bodyHtml: "<p>Updated</p>",
+        bodyText: "Plain {{first_name}}",
+      },
+      database.db,
+    );
+    expect(updated.ok).toBe(true);
+    if (!updated.ok) return;
+    expect(updated.template.variables).toEqual(["first_name"]);
+    expect(updated.template.subject).toBe("Hi {{first_name}}");
+
+    const listed = await listTemplates(database.db);
+    expect(listed.find((item) => item.id === created.template.id)?.name).toBe("Welcome v2");
+
+    expect(await deleteTemplate(created.template.id, database.db)).toBe(true);
+    expect(await deleteTemplate(created.template.id, database.db)).toBe(false);
   });
 });

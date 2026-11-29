@@ -12,6 +12,8 @@ import {
   requireOwnerProfile,
 } from "@/server/repositories/owner-profile.repository";
 import { createRule, listRules } from "@/server/repositories/rules.repository";
+import { createSignature, listSignatures } from "@/server/repositories/signatures.repository";
+import { createTemplate, listTemplates } from "@/server/repositories/templates.repository";
 import { createTestDatabase, type TestDatabase } from "../helpers/test-database";
 
 let database: TestDatabase;
@@ -52,6 +54,23 @@ describe("data privacy", () => {
     );
     expect(rule.ok).toBe(true);
 
+    const signature = await createSignature(
+      { name: "Regards", bodyHtml: "<p>Kind regards</p>", isDefault: true },
+      database.db,
+    );
+    expect(signature.ok).toBe(true);
+
+    const template = await createTemplate(
+      {
+        name: "Welcome",
+        subject: "Hello {{name}}",
+        bodyHtml: "<p>Welcome {{name}}</p>",
+        bodyText: null,
+      },
+      database.db,
+    );
+    expect(template.ok).toBe(true);
+
     const exported = await buildOwnerDataExport(new Date("2026-01-02T03:04:05Z"), database.db);
     expect(exported.format).toBe("mailapp-export");
     expect(exported.exportedAt).toBe("2026-01-02T03:04:05.000Z");
@@ -60,6 +79,10 @@ describe("data privacy", () => {
     );
     expect(exported.labels.find((label) => label.name === "Alpha")?.parentName).toBe("Projects");
     expect(exported.rules[0]?.actions).toEqual([{ type: "add_label", labelName: "Alpha" }]);
+    expect(exported.signatures).toEqual([
+      { name: "Regards", bodyHtml: "<p>Kind regards</p>", isDefault: true },
+    ]);
+    expect(exported.templates[0]).toMatchObject({ name: "Welcome", subject: "Hello {{name}}" });
 
     const serialised = JSON.stringify(exported);
     expect(serialised).not.toContain("credentials");
@@ -72,6 +95,8 @@ describe("data privacy", () => {
     await deleteAllOwnerData(database.db);
     expect(await listLabels(database.db)).toHaveLength(0);
     expect(await listRules(database.db)).toHaveLength(0);
+    expect(await listSignatures(database.db)).toHaveLength(0);
+    expect(await listTemplates(database.db)).toHaveLength(0);
     expect((await requireOwnerProfile(database.db)).email).toBe("owner@example.com");
 
     const imported = await importOwnerData(exported, database.db);
@@ -80,6 +105,10 @@ describe("data privacy", () => {
       labelsSkipped: 0,
       rulesAdded: 1,
       rulesSkipped: 0,
+      signaturesAdded: 1,
+      signaturesSkipped: 0,
+      templatesAdded: 1,
+      templatesSkipped: 0,
       settingsApplied: true,
     });
 
@@ -93,6 +122,8 @@ describe("data privacy", () => {
     const second = await importOwnerData(exported, database.db);
     expect(second.labelsSkipped).toBe(2);
     expect(second.rulesSkipped).toBe(1);
+    expect(second.signaturesSkipped).toBe(1);
+    expect(second.templatesSkipped).toBe(1);
   });
 
   it("rejects exports from another format or an unknown time zone", async () => {
