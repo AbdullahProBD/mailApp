@@ -17,10 +17,8 @@ export const RULE_TEXT_OPERATORS = [
   "ends_with",
 ] as const;
 export const RULE_MATCH_MODES = ["all", "any"] as const;
-export const RULE_ACTION_TYPES = [
-  "add_label",
-  "remove_label",
-  "move_to_label",
+export const RULE_LABEL_ACTION_TYPES = ["add_label", "remove_label", "move_to_label"] as const;
+export const RULE_FLAG_ACTION_TYPES = [
   "star",
   "unstar",
   "mark_read",
@@ -29,6 +27,7 @@ export const RULE_ACTION_TYPES = [
   "delete",
   "mark_spam",
 ] as const;
+export const RULE_ACTION_TYPES = [...RULE_LABEL_ACTION_TYPES, ...RULE_FLAG_ACTION_TYPES] as const;
 
 export type RuleTextField = (typeof RULE_TEXT_FIELDS)[number];
 export type RuleTextOperator = (typeof RULE_TEXT_OPERATORS)[number];
@@ -53,12 +52,12 @@ export const ruleConditionSchema = z.discriminatedUnion("field", [
 ]);
 
 const labelActionSchema = z.object({
-  type: z.enum(["add_label", "remove_label", "move_to_label"]),
+  type: z.enum(RULE_LABEL_ACTION_TYPES),
   labelId: z.uuid(),
 });
 
 const flagActionSchema = z.object({
-  type: z.enum(["star", "unstar", "mark_read", "mark_unread", "archive", "delete", "mark_spam"]),
+  type: z.enum(RULE_FLAG_ACTION_TYPES),
 });
 
 export const ruleActionSchema = z.union([labelActionSchema, flagActionSchema]);

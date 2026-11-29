@@ -86,6 +86,17 @@ timeout` with friendly messages; raw server responses never reach the UI or logs
   object (migration `0016_keyboard_shortcuts.sql`) and merged over defaults, and
   macOS renders symbols while other platforms show `Ctrl`. The key handler that
   uses these bindings lands with the Phase 6 mailbox UI.
+- **Data and privacy** (`/settings/data`): a credential-free JSON export served
+  from `/api/settings/export` (settings, labels, rules and account metadata; no
+  passwords, tokens, bodies or attachments), a size-limited import that merges
+  labels and rules by name and applies settings inside one transaction, and a
+  "delete everything" flow that requires typing the owner email plus a fresh
+  password-and-code step-up. Deletion removes accounts, cached mail, labels,
+  rules, drafts, scheduled sends, signatures, templates, contacts, notes,
+  calendar events and saved searches while keeping the owner login, security
+  settings and append-only audit log.
+- **About** (`/settings/about`): version, build commit, environment, Node and
+  framework versions plus a plain-language privacy summary.
 - **v2 time rule**: `src/lib/datetime/format.ts` is the only UI time formatter
   (`formatTime`, `formatDateTime`, `formatDate`, `formatMonthYear`), always minute
   precision. An ESLint rule rejects `Intl.DateTimeFormat` and locale methods in UI
@@ -121,14 +132,14 @@ timeout` with friendly messages; raw server responses never reach the UI or logs
   unit-tested, but CI cannot complete a real provider consent without credentials.
 - **Manual resync, quota/storage usage and the error log** depend on the Phase 6
   mail engine and provider APIs.
-- **Per-account send-as aliases and signatures** are schema-ready
-  (`signature_id`) but the management UI lands with the composer.
-- **The wider settings area** (Data and privacy, About) is not built yet;
-  Security, Accounts, Time & formats, General, Reading, Composing, Notifications,
-  Scheduling, Rules & filters, Labels & folders and Keyboard shortcuts are live.
-  Rule execution and shortcut handling wait for the Phase 6 mailbox UI. The
-  browser-push preference is stored, but delivery needs the notification service
-  that arrives with the mail engine.
+- **Signatures, templates and send-as aliases** are schema-ready
+  (`signature_id`) but their management UI lands with the composer. Data imports
+  cover settings, labels and rules; accounts must be reconnected because secrets
+  are never exported.
+- **Rule execution and keyboard shortcut handling** wait for the Phase 6 mailbox
+  UI; both pages define and validate the stored contract. The browser-push
+  preference is stored, but delivery needs the notification service that arrives
+  with the mail engine.
 - **Connection tests accept an arbitrary host/port** (TLS-verified). A full SSRF
   guard (private-range block, DNS re-resolution) is part of Phase 10 hardening;
   today the deployment target is serverless with no private network reachability.
@@ -136,6 +147,7 @@ timeout` with friendly messages; raw server responses never reach the UI or logs
   migration constraints, OAuth PKCE/URL/profile parsing, icon re-encoding and
   rejection (text, SVG, empty, oversized), date ordering, zone validation,
   settings preference schemas/persistence, label CRUD and nesting, rule CRUD,
-  label-reference validation and reordering, shortcut validation/conflicts and
-  the full account settings journey; a live IMAP/SMTP test server
-  (GreenMail/Dovecot) is still needed for a true end-to-end connect test in CI.
+  label-reference validation and reordering, shortcut validation/conflicts,
+  export/import/delete round-trips, and the full account settings journey; a live
+  IMAP/SMTP test server (GreenMail/Dovecot) is still needed for a true end-to-end
+  connect test in CI.

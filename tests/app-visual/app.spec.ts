@@ -180,6 +180,24 @@ test("owner setup and authenticated screens", async ({ page }) => {
   await page.getByRole("button", { name: "Save changes" }).click();
   await expect(page.getByRole("status")).toContainText("Keyboard shortcuts saved.");
 
+  await page.getByRole("link", { name: "Data & privacy" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Data & privacy", exact: true, level: 1 }),
+  ).toBeVisible();
+  await expect(page.getByRole("link", { name: "Download JSON export" })).toBeVisible();
+  await expect(page.getByText("Merge a MailApp export into this installation.")).toBeVisible();
+  await expect(page).toHaveScreenshot("settings-data.png", { fullPage: true });
+  await page.getByRole("button", { name: "Delete all data…" }).click();
+  await expect(page.getByRole("heading", { name: "Delete all mail data?" })).toBeVisible();
+  await page.getByLabel("Owner email").fill(OWNER_EMAIL);
+  await page.getByRole("button", { name: "Cancel" }).click();
+  await expect(page.getByRole("heading", { name: "Delete all mail data?" })).toBeHidden();
+
+  await page.getByRole("link", { name: "About" }).click();
+  await expect(page.getByRole("heading", { name: "About", exact: true, level: 1 })).toBeVisible();
+  await expect(page.getByText("A private, self-hosted mailbox")).toBeVisible();
+  await expect(page).toHaveScreenshot("settings-about.png", { fullPage: true });
+
   await page.getByRole("link", { name: "Inbox" }).click();
   await expect(page.getByRole("heading", { name: "Your inbox" })).toBeVisible();
   await page.getByRole("button", { name: "Sign out", exact: true }).click();
