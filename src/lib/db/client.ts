@@ -23,8 +23,9 @@ export function withTransaction<T>(
   executor: DbExecutor,
   run: (transaction: DbExecutor) => Promise<T>,
 ): Promise<T> {
-  if (executor === getDb()) {
-    return (executor as Database).transaction((transaction) => run(transaction));
+  const database = getDb();
+  if (executor === database) {
+    return database.transaction((transaction) => run(transaction));
   }
   return run(executor);
 }
