@@ -32,7 +32,7 @@ export const generalPreferencesSchema = z.object({
           index === 0 ? /^[a-z]{2,3}$/u.test(part) : /^[A-Za-z0-9]{2,8}$/u.test(part),
         );
       },
-      { message: "Use a BCP 47 locale such as en-GB" },
+      { error: "Use a BCP 47 locale such as en-GB" },
     ),
 });
 
