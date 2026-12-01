@@ -97,10 +97,18 @@ export async function resolveMicrosoftNotifications(
       subscription.provider !== "microsoft" ||
       subscription.status !== "active" ||
       subscription.expiresAt.getTime() <= now.getTime() ||
-      !subscription.secretHash ||
-      !notification.clientState ||
-      !verifyHmac(notification.clientState, subscription.secretHash, pepper)
+      !subscription.secretHash
     ) {
+      rejected += 1;
+      continue;
+    }
+
+    const clientState = notification.clientState;
+    if (typeof clientState !== "string" || clientState.length === 0) {
+      rejected += 1;
+      continue;
+    }
+    if (!verifyHmac(clientState, subscription.secretHash, pepper)) {
       rejected += 1;
       continue;
     }
