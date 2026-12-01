@@ -148,10 +148,134 @@ const ALLOWED_ATTRIBUTES: sanitizeHtml.IOptions["allowedAttributes"] = {
   h6: ["align"],
 };
 
+function safeHeaderAttribute(raw: string | undefined, max = 1024): string | null {
+  if (!raw) return null;
+  const value = raw.trim();
+  if (!value || value.length > max || /[\u0000-\u001f\u007f]/u.test(value)) return null;
+  return value;
+}
+
+function safeOutboundLink(raw: string | undefined): string | null {
+  if (!raw) return null;
+  const value = raw.trim();
+  if (!value || value.length > 4096 || /[\u0000-\u001f\u007f]/u.test(value)) return null;
+  try {
+    const url = new URL(value);
+    if (!["http:", "https:", "mailto:"].includes(url.protocol)) return null;
+    if ((url.protocol === "http:" || url.protocol === "https:") && (url.username || url.password)) {
+      return null;
+    }
+    return value;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Sanitises composer HTML for an outgoing message.
+ *
+ * This uses the same allow-list as the reader, but keeps safe http(s)/mailto
+ * links and http(s) images instead of rewriting them through the app's proxy.
+ * Scripts, event handlers, forms, frames, SVG/MathML, remote CSS and data URLs
+ * never reach the MIME builder.
+ */
+export function sanitizeOutboundHtml(html: string): string {
+  const transformTags: NonNullable<sanitizeHtml.IOptions["transformTags"]> = {
+    a(tagName, attribs) {
+      const href = safeOutboundLink(attribs.href);
+      if (!href) return { tagName: "span", attribs: {} };
+      const title = safeHeaderAttribute(attribs.title, 4096);
+      return {
+        tagName,
+        attribs: {
+          href,
+          rel: "noopener noreferrer",
+          ...(title ? { title } : {}),
+        },
+      };
+    },
+    img(tagName, attribs) {
+      const url = safeRemoteImage(attribs.src);
+      if (!url) return { tagName: "span", attribs: {} };
+
+      const next: Record<string, string> = { src: url.toString() };
+      for (const name of ["alt", "title", "width", "height"]) {
+        const value = safeHeaderAttribute(
+          attribs[name],
+          name === "alt" || name === "title" ? 1024 : 16,
+        );
+        if (value) next[name] = value;
+      }
+      return { tagName, attribs: next };
+    },
+  };
+
+  return sanitizeHtml(html, {
+    allowedTags: ALLOWED_TAGS,
+    allowedAttributes: ALLOWED_ATTRIBUTES,
+    allowedStyles: { "*": ALLOWED_STYLES },
+    allowedSchemes: ["http", "https", "mailto"],
+    allowProtocolRelative: false,
+    disallowedTagsMode: "discard",
+    nonTextTags: [
+      "script",
+      "style",
+      "textarea",
+      "option",
+      "noscript",
+      "iframe",
+      "object",
+      "embed",
+      "svg",
+      "math",
+      "template",
+    ],
+    transformTags,
+    parser: { lowerCaseTags: true, lowerCaseAttributeNames: true },
+    nestingLimit: 80,
+  });
+}
+
+/** Plain-text fallback for a sanitised HTML part. */
+export function htmlToPlainText(html: string): string {
+  const withBreaks = html
+    .replace(/<\s*br\s*\/?>/giu, "\n")
+    .replace(/<\s*li\b[^>]*>/giu, "• ")
+    .replace(/<\s*\/\s*(?:p|div|li|tr|h[1-6]|blockquote|pre|table)\s*>/giu, "\n");
+  const stripped = sanitizeHtml(withBreaks, {
+    allowedTags: [],
+    allowedAttributes: {},
+    disallowedTagsMode: "discard",
+  });
+  return stripped
+    .replace(/&#(\d+);/gu, (_match, code: string) => {
+      const value = Number(code);
+      return Number.isSafeInteger(value) && value >= 0 && value <= 0x10ffff
+        ? String.fromCodePoint(value)
+        : "";
+    })
+    .replace(/&#x([0-9a-f]+);/giu, (_match, code: string) => {
+      const value = Number.parseInt(code, 16);
+      return Number.isSafeInteger(value) && value >= 0 && value <= 0x10ffff
+        ? String.fromCodePoint(value)
+        : "";
+    })
+    .replace(/&nbsp;/giu, " ")
+    .replace(/\u00a0/gu, " ")
+    .replace(/&lt;/giu, "<")
+    .replace(/&gt;/giu, ">")
+    .replace(/&quot;/giu, '"')
+    .replace(/&#39;|&apos;/giu, "'")
+    .replace(/&amp;/giu, "&")
+    .replace(/[ \t]+\n/gu, "\n")
+    .replace(/\n{3,}/gu, "\n\n")
+    .trim();
+}
+
 function safeRemoteImage(raw: string | undefined): URL | null {
   if (!raw) return null;
   const value = raw.trim();
-  if (!value || value.length > 4096) return null;
+  if (!value || value.length > 4096 || /[\u0000-\u001f\u007f]/u.test(value)) return null;
   try {
     const url = new URL(value);
     if (url.protocol !== "http:" && url.protocol !== "https:") return null;

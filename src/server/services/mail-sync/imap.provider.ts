@@ -125,7 +125,7 @@ function headerValue(headers: Buffer | undefined, name: string): string | null {
   return null;
 }
 
-function createImapClient(server: ImapServer, user: string, password: string): ImapFlow {
+export function createImapClient(server: ImapServer, user: string, password: string): ImapFlow {
   return new ImapFlow({
     host: server.host,
     port: server.port,

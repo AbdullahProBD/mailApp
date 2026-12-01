@@ -1,0 +1,263 @@
+import "server-only";
+
+import { z } from "zod";
+
+import { getDb, type DbExecutor } from "@/lib/db/client";
+import type { DraftRecord } from "@/lib/mail/compose";
+import { logger } from "@/lib/logger";
+import {
+  MAIL_SEND_ERROR_CODES,
+  MailSendProviderError,
+  MailSendValidationError,
+  replyHeaders,
+  type MailSendErrorCode,
+} from "@/lib/mail/send";
+import { SyncProviderError } from "@/lib/mail/sync";
+import { appendAuditEntry } from "@/server/repositories/audit-log.repository";
+import { listAccountAliases } from "@/server/repositories/mail-account-aliases.repository";
+import {
+  getMailAccount,
+  getMailAccountCredentials,
+  setMailAccountStatus,
+  type MailAccount,
+} from "@/server/repositories/mail-accounts.repository";
+import { deleteDraftIfVersion, getDraft } from "@/server/repositories/drafts.repository";
+import { getReplySourceMessage } from "@/server/repositories/mail-send.repository";
+import { getFreshOAuthAccessToken } from "@/server/services/mail-oauth-tokens.service";
+import type { ImapClientFactory } from "@/server/services/mail-sync/imap.provider";
+import { sendGmailRaw } from "./gmail.provider";
+import { sendGraphMessage } from "./graph.provider";
+import { buildOutboundMessage, type OutboundMessage } from "./message";
+import {
+  sendSmtpMessage,
+  SmtpConfigurationError,
+  type SmtpTransportFactory,
+} from "./smtp.provider";
+
+export interface SendDraftOptions {
+  now?: Date;
+  db?: DbExecutor;
+  /** Test seam for OAuth token refresh and provider requests. */
+  fetchImpl?: typeof fetch;
+  /** Test seam for IMAP/SMTP delivery. */
+  smtpTransportFactory?: SmtpTransportFactory;
+  imapClientFactory?: ImapClientFactory;
+}
+
+export type SendDraftServiceResult =
+  | { ok: true; messageId: string; draftRetained?: boolean }
+  | { ok: false; error: MailSendErrorCode; status: number };
+
+const ERROR_STATUS: Record<MailSendErrorCode, number> = {
+  invalid: 422,
+  "not-found": 404,
+  conflict: 409,
+  "recipients-required": 422,
+  "account-unavailable": 409,
+  "account-needs-reauth": 409,
+  "smtp-not-configured": 422,
+  "smtp-credentials-missing": 422,
+  "provider-auth": 502,
+  "provider-network": 502,
+  "provider-timeout": 504,
+  "provider-rejected": 422,
+  "send-failed": 500,
+  "rate-limited": 429,
+};
+
+function failure(error: MailSendErrorCode): SendDraftServiceResult {
+  return { ok: false, error, status: ERROR_STATUS[error] };
+}
+
+function providerFailure(error: unknown): { error: MailSendErrorCode; auth: boolean } {
+  if (error instanceof MailSendProviderError) {
+    switch (error.failure) {
+      case "auth":
+        return { error: "provider-auth", auth: true };
+      case "network":
+        return { error: "provider-network", auth: false };
+      case "timeout":
+        return { error: "provider-timeout", auth: false };
+      case "rejected":
+        return { error: "provider-rejected", auth: false };
+      case "unknown":
+        return { error: "send-failed", auth: false };
+    }
+  }
+  if (error instanceof SyncProviderError) {
+    switch (error.code) {
+      case "auth":
+        return { error: "provider-auth", auth: true };
+      case "network":
+        return { error: "provider-network", auth: false };
+      case "timeout":
+        return { error: "provider-timeout", auth: false };
+      case "unknown":
+        return { error: "send-failed", auth: false };
+    }
+  }
+  if (error instanceof SmtpConfigurationError) {
+    return {
+      error: error.reason === "server-missing" ? "smtp-not-configured" : "smtp-credentials-missing",
+      auth: false,
+    };
+  }
+  if (error instanceof MailSendValidationError) {
+    return { error: "invalid", auth: false };
+  }
+  return { error: "send-failed", auth: false };
+}
+
+async function deliver(
+  account: MailAccount,
+  message: OutboundMessage,
+  options: SendDraftOptions,
+): Promise<void> {
+  const now = options.now ?? new Date();
+  const db = options.db;
+
+  if (account.providerType === "gmail" || account.providerType === "microsoft") {
+    // The same refresh-and-persist path used by sync, so a rotated token is
+    // shared between reading and sending.
+    const accessToken = await getFreshOAuthAccessToken(account.id, account.providerType, {
+      now,
+      ...(db ? { db } : {}),
+      ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+    });
+    if (account.providerType === "gmail") {
+      await sendGmailRaw(accessToken, message.raw, {
+        ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+      });
+      return;
+    }
+    await sendGraphMessage(accessToken, message, {
+      ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+    });
+    return;
+  }
+
+  const { credentials } = await getMailAccountCredentials(account.id, db);
+  await sendSmtpMessage(account, credentials, message, {
+    ...(options.smtpTransportFactory ? { transportFactory: options.smtpTransportFactory } : {}),
+    ...(options.imapClientFactory ? { imapClientFactory: options.imapClientFactory } : {}),
+  });
+}
+
+/**
+ * Sends one saved draft exactly once per call.
+ *
+ * There is no Outbox or idempotency key in this slice: a client retry after a
+ * lost response can send twice. The Phase 7 send-safety/Outbox work owns that
+ * guarantee. Failures never delete the draft.
+ */
+export async function sendDraft(
+  draftId: string,
+  input: { version: number },
+  options: SendDraftOptions = {},
+): Promise<SendDraftServiceResult> {
+  const db = options.db ?? getDb();
+  const now = options.now ?? new Date();
+  let draft: DraftRecord | null;
+  try {
+    draft = await getDraft(draftId, db);
+  } catch (error) {
+    // Stored JSON is re-validated on read. A malformed row must fail safely,
+    // not crash the route or reach the provider.
+    return failure(error instanceof z.ZodError ? "invalid" : "send-failed");
+  }
+  if (!draft) return failure("not-found");
+  if (draft.version !== input.version) return failure("conflict");
+
+  if (draft.to.length + draft.cc.length + draft.bcc.length === 0) {
+    return failure("recipients-required");
+  }
+
+  const account = await getMailAccount(draft.accountId, db);
+  if (!account || account.status === "disconnected") {
+    return failure("account-unavailable");
+  }
+  if (account.status === "needs_reauth") {
+    return failure("account-needs-reauth");
+  }
+
+  let from = { address: account.address, name: account.displayName };
+  if (draft.fromAliasId) {
+    const aliases = await listAccountAliases(account.id, db);
+    const alias = aliases.find((entry) => entry.id === draft.fromAliasId);
+    if (!alias) return failure("account-unavailable");
+    from = { address: alias.address, name: alias.displayName ?? account.displayName };
+  }
+
+  const parent = draft.inReplyToMessageId
+    ? await getReplySourceMessage(draft.inReplyToMessageId, db)
+    : null;
+  // A parent from another account or removed by a later sync must not block the
+  // send. It only means the message loses threading headers.
+  const threading = replyHeaders(parent && parent.accountId === draft.accountId ? parent : null);
+
+  let message: OutboundMessage;
+  try {
+    message = await buildOutboundMessage({
+      from,
+      to: draft.to,
+      cc: draft.cc,
+      bcc: draft.bcc,
+      subject: draft.subject,
+      bodyHtml: draft.bodyHtml,
+      bodyText: draft.bodyText,
+      inReplyTo: threading.inReplyTo,
+      references: threading.references,
+      now,
+    });
+  } catch (error) {
+    const mapped = providerFailure(error);
+    return { ok: false, error: mapped.error, status: ERROR_STATUS[mapped.error] };
+  }
+
+  try {
+    await deliver(account, message, { ...options, now });
+  } catch (error) {
+    const mapped = providerFailure(error);
+    if (mapped.auth) {
+      await setMailAccountStatus(account.id, "needs_reauth", db);
+    }
+    return { ok: false, error: mapped.error, status: ERROR_STATUS[mapped.error] };
+  }
+
+  // A later autosave may have advanced the version while the provider was
+  // working. Keep those newer edits instead of deleting work the owner can
+  // still see; the send itself already succeeded.
+  const deleted = await deleteDraftIfVersion(draftId, input.version, db);
+  try {
+    await appendAuditEntry(
+      {
+        action: "mail.message.sent",
+        actor: "owner",
+        targetType: "mail_draft",
+        targetId: draftId,
+        metadata: {
+          provider: account.providerType,
+          messageId: message.messageId,
+          draftRetained: !deleted,
+        },
+      },
+      db,
+    );
+  } catch {
+    // The provider already accepted the message; an audit hiccup must not turn
+    // a successful send into a failure the client might retry.
+    logger.warn({ event: "mail.send.audit_failed" }, "Could not append send audit entry");
+  }
+  return {
+    ok: true,
+    messageId: message.messageId,
+    ...(deleted ? {} : { draftRetained: true }),
+  };
+}
+
+export const __test = {
+  ERROR_STATUS,
+  providerFailure,
+  // Keep the union checked if a future route maps statuses itself.
+  codes: MAIL_SEND_ERROR_CODES,
+};

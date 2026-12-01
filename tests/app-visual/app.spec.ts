@@ -1,5 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { Secret, TOTP } from "otpauth";
+import postgres from "postgres";
 
 /**
  * Whole-screen snapshots against the production build.
@@ -232,7 +233,52 @@ test("owner setup and authenticated screens", async ({ page }) => {
   await expect(page.getByText("A private, self-hosted mailbox")).toBeVisible();
   await expect(page).toHaveScreenshot("settings-about.png", { fullPage: true });
 
+  // The composer needs a sender. Seed one directly (no provider credentials)
+  // after the account settings screenshots so their empty state stays stable.
+  const sql = postgres(process.env.DATABASE_URL ?? "postgresql://e2e:e2e@127.0.0.1:5434/mailapp", {
+    prepare: false,
+    max: 1,
+  });
+  await sql`
+    INSERT INTO mail_accounts
+      (provider_type, address, display_name, icon_color, status, is_default_sender, sync_interval_minutes)
+    VALUES
+      ('imap', 'composer@example.com', 'Composer Test', '#2563eb', 'active', true, 5)
+    ON CONFLICT (address) DO NOTHING
+  `;
+  await sql.end({ timeout: 5 });
+
   await page.getByRole("link", { name: "Inbox" }).click();
+  await expect(page.getByRole("heading", { name: "Your inbox" })).toBeVisible();
+  await page.getByRole("button", { name: "Compose", exact: true }).click();
+  await page.getByLabel("To", { exact: true }).fill("ada@example.com");
+  await page.getByLabel("To", { exact: true }).press("Enter");
+  await page.getByRole("textbox", { name: "Subject", exact: true }).fill("A saved draft");
+  await page.getByRole("textbox", { name: "Message body" }).click();
+  await page.keyboard.type("This draft autosaves in the composer.");
+  await expect(page.getByText("Saved", { exact: true })).toBeVisible();
+  await expect(page).toHaveScreenshot("composer-draft.png");
+  await page.getByRole("button", { name: "Minimise composer" }).click();
+  await page.getByRole("button", { name: "Drafts", exact: true }).click();
+  await expect(page.getByText("Drafts on this device")).toBeVisible();
+  await expect(page.getByRole("button", { name: /To ada@example.com/ })).toBeVisible();
+  await page.addStyleTag({ content: "[data-draft-time] { color: transparent; }" });
+  await expect(page).toHaveScreenshot("drafts-local.png", { fullPage: true });
+  // A cold reload must restore the draft from the server, not just memory.
+  await page.reload();
+  await page.getByRole("button", { name: "Drafts", exact: true }).click();
+  await expect(page.getByRole("button", { name: /To ada@example.com/ })).toBeVisible();
+  await page.getByRole("button", { name: /To ada@example.com/ }).click();
+  await expect(page.getByRole("dialog", { name: /A saved draft/ })).toBeVisible();
+  await expect(page.getByRole("textbox", { name: "Message body" })).toContainText(
+    "This draft autosaves in the composer.",
+  );
+  // The seeded sender has no SMTP credentials, so this exercises the real send
+  // endpoint and the safe error path without network delivery.
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await expect(page.getByText("Add SMTP settings for this account before sending.")).toBeVisible();
+
+  await page.goto("/");
   await expect(page.getByRole("heading", { name: "Your inbox" })).toBeVisible();
   await page.getByRole("button", { name: "Sign out", exact: true }).click();
   await expect(page).toHaveURL(/\/login$/);
