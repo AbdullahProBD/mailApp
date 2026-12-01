@@ -10,6 +10,8 @@ import { Button } from "@/components/ui/button";
 import { EmptyState, ErrorState } from "@/components/ui/states";
 import { Skeleton, SkeletonGroup } from "@/components/ui/skeleton";
 import { Icon, type IconName } from "@/components/icons/icon";
+import { ComposeDraftList } from "@/features/compose/compose-draft-list";
+import { useCompose } from "@/features/compose/compose-provider";
 import {
   MAILBOX_PAGE_SIZE,
   MAILBOX_VIEW_LABELS,
@@ -170,6 +172,7 @@ async function requestSearch(
  * observer loads older pages and a button stays available as a fallback.
  */
 export function Mailbox({ accounts, navigation, initialPage }: MailboxProps) {
+  const { drafts: localDrafts } = useCompose();
   const [accountId, setAccountId] = useState<string | null>(null);
   const [selection, setSelection] = useState<Selection>({ view: "inbox", folderId: null });
   const [nav, setNav] = useState(navigation);
@@ -225,6 +228,13 @@ export function Mailbox({ accounts, navigation, initialPage }: MailboxProps) {
   const activeCount =
     selectedFolder?.totalCount ??
     nav.views.find((view) => view.view === selection.view)?.totalCount;
+  const localDraftCount = localDrafts.filter(
+    (draft) => !accountId || draft.accountId === accountId,
+  ).length;
+  const displayCount =
+    selection.view === "drafts" && !activeSearch
+      ? (activeCount ?? 0) + localDraftCount
+      : activeCount;
   const allVisibleSelected =
     page.items.length > 0 && page.items.every((thread) => selectedIds.has(thread.id));
   const someVisibleSelected = page.items.some((thread) => selectedIds.has(thread.id));
@@ -865,6 +875,11 @@ export function Mailbox({ accounts, navigation, initialPage }: MailboxProps) {
           ) : null}
         </form>
 
+        <ComposeDraftList
+          accountId={accountId}
+          visible={!activeSearch && selection.view === "drafts"}
+        />
+
         <div className="mt-3 overflow-hidden rounded-xl border border-border bg-surface">
           <div className="flex items-center gap-3 border-b border-border px-4 py-3">
             {!error && !loading && page.items.length > 0 ? (
@@ -890,9 +905,15 @@ export function Mailbox({ accounts, navigation, initialPage }: MailboxProps) {
                   ? "1 result"
                   : `${String(page.items.length)}${page.nextCursor ? "+" : ""} results`}
               </p>
-            ) : typeof activeCount === "number" ? (
+            ) : typeof displayCount === "number" ? (
               <p className="shrink-0 text-2xs text-muted-foreground">
-                {activeCount === 1 ? "1 conversation" : `${String(activeCount)} conversations`}
+                {selection.view === "drafts"
+                  ? displayCount === 1
+                    ? "1 draft"
+                    : `${String(displayCount)} drafts`
+                  : displayCount === 1
+                    ? "1 conversation"
+                    : `${String(displayCount)} conversations`}
               </p>
             ) : null}
           </div>
@@ -1025,14 +1046,18 @@ export function Mailbox({ accounts, navigation, initialPage }: MailboxProps) {
                       ? "No accounts connected"
                       : selectedFolder
                         ? `No mail in ${selectedFolder.name} yet`
-                        : `Nothing in ${title} yet`
+                        : selection.view === "drafts" && localDraftCount > 0
+                          ? "No synced drafts yet"
+                          : `Nothing in ${title} yet`
                 }
                 description={
                   activeSearch
                     ? `Nothing matched “${activeSearch}”. Try fewer words or remove an operator.`
-                    : accounts.length === 0
-                      ? "Connect a mailbox to start reading and sending mail."
-                      : "Sync an account from account settings to bring in the latest messages."
+                    : selection.view === "drafts" && localDraftCount > 0
+                      ? "Your local drafts are above. Provider drafts appear here after the next sync."
+                      : accounts.length === 0
+                        ? "Connect a mailbox to start reading and sending mail."
+                        : "Sync an account from account settings to bring in the latest messages."
                 }
                 action={
                   activeSearch ? null : accounts.length === 0 ? (

@@ -1,0 +1,886 @@
+"use client";
+
+import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
+
+import { Icon } from "@/components/icons/icon";
+import { Button } from "@/components/ui/button";
+import { Dialog } from "@/components/ui/dialog";
+import { IconButton } from "@/components/ui/icon-button";
+import { Popover } from "@/components/ui/popover";
+import { Select } from "@/components/ui/select";
+import { Spinner } from "@/components/ui/spinner";
+import { useToast } from "@/components/ui/toast";
+import {
+  DRAFT_AUTOSAVE_DELAY_MS,
+  DRAFT_RECOVERY_PREFIX,
+  draftFieldsSchema,
+  plainTextToHtml,
+  type ComposeBootstrap,
+  type ComposeTemplate,
+  type DraftFields,
+  type DraftRecord,
+} from "@/lib/mail/compose";
+import { cn } from "@/lib/utils/cn";
+import { ComposeEditor, type ComposeEditorHandle } from "./compose-editor";
+import { RecipientField } from "./compose-recipient-field";
+
+type SaveStatus = "saved" | "dirty" | "saving" | "error" | "conflict";
+
+interface RecoverySnapshot {
+  savedAt: number;
+  fields: DraftFields;
+}
+
+interface ComposeWindowProps {
+  initialDraft: DraftRecord;
+  bootstrap: ComposeBootstrap;
+  active: boolean;
+  onActivate: () => void;
+  onMinimize: () => void;
+  onClose: () => void;
+  onDiscard: () => Promise<void>;
+  onSaved: (draft: DraftRecord) => void;
+  onSent: () => void;
+}
+
+const SEND_ERRORS: Record<string, string> = {
+  "needs-reauth": "Reconnect this account before sending.",
+  auth: "This account needs to be reconnected before sending.",
+  "smtp-missing": "Add SMTP settings for this account before sending.",
+  credentials: "This account is missing its sending credentials.",
+  "invalid-recipients": "Check the recipient addresses and try again.",
+  invalid: "Check the message details and try again.",
+  conflict: "This draft changed elsewhere. Resolve the conflict and try again.",
+  "send-failed": "The message could not be sent. Your draft is still here.",
+};
+
+function fieldsOf(draft: DraftRecord): DraftFields {
+  return {
+    to: draft.to,
+    cc: draft.cc,
+    bcc: draft.bcc,
+    subject: draft.subject,
+    bodyHtml: draft.bodyHtml,
+    bodyText: draft.bodyText,
+    fromAliasId: draft.fromAliasId,
+  };
+}
+
+function readRecovery(draft: DraftRecord): RecoverySnapshot | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(`${DRAFT_RECOVERY_PREFIX}${draft.id}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { savedAt?: unknown; fields?: unknown };
+    if (typeof parsed.savedAt !== "number") return null;
+    const fields = draftFieldsSchema.safeParse(parsed.fields);
+    if (!fields.success) return null;
+    if (parsed.savedAt <= Date.parse(draft.updatedAt) + 1_000) return null;
+    if (JSON.stringify(fields.data) === JSON.stringify(fieldsOf(draft))) return null;
+    return { savedAt: parsed.savedAt, fields: fields.data };
+  } catch {
+    return null;
+  }
+}
+
+function writeRecovery(draft: DraftRecord): void {
+  try {
+    window.localStorage.setItem(
+      `${DRAFT_RECOVERY_PREFIX}${draft.id}`,
+      JSON.stringify({ savedAt: Date.now(), fields: fieldsOf(draft) }),
+    );
+  } catch {
+    // Recovery is best-effort when storage is unavailable.
+  }
+}
+
+function clearRecovery(draftId: string): void {
+  try {
+    window.localStorage.removeItem(`${DRAFT_RECOVERY_PREFIX}${draftId}`);
+  } catch {
+    // Storage is optional.
+  }
+}
+
+export function ComposeWindow({
+  initialDraft,
+  bootstrap,
+  active,
+  onActivate,
+  onMinimize,
+  onClose,
+  onDiscard,
+  onSaved,
+  onSent,
+}: ComposeWindowProps) {
+  const { toast } = useToast();
+  const [draft, setDraft] = useState(initialDraft);
+  const draftRef = useRef(draft);
+  const [status, setStatus] = useState<SaveStatus>("saved");
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [conflict, setConflict] = useState<DraftRecord | null>(null);
+  const [recovery, setRecovery] = useState<RecoverySnapshot | null>(() =>
+    readRecovery(initialDraft),
+  );
+  const [ccVisible, setCcVisible] = useState(initialDraft.cc.length > 0);
+  const [bccVisible, setBccVisible] = useState(initialDraft.bcc.length > 0);
+  const [plainMode, setPlainMode] = useState(false);
+  const [plainText, setPlainText] = useState(initialDraft.bodyText);
+  const [editorKey, setEditorKey] = useState(0);
+  const [fullscreen, setFullscreen] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [sendError, setSendError] = useState<string | null>(null);
+  const [confirmNoSubject, setConfirmNoSubject] = useState(false);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const [discarding, setDiscarding] = useState(false);
+  const editorRef = useRef<ComposeEditorHandle>(null);
+  const editSeqRef = useRef(0);
+  const savePromiseRef = useRef<Promise<DraftRecord | null> | null>(null);
+  const titleId = useId();
+  const subjectId = useId();
+
+  const account = bootstrap.accounts.find((candidate) => candidate.id === draft.accountId) ?? null;
+  const signature =
+    bootstrap.signatures.find((candidate) => candidate.id === account?.signatureId) ??
+    bootstrap.signatures.find((candidate) => candidate.isDefault) ??
+    null;
+  const fromOptions = account
+    ? [
+        {
+          value: "primary",
+          label: `${account.displayName} <${account.address}>`,
+          searchText: account.address,
+        },
+        ...account.aliases.map((alias) => ({
+          value: alias.id,
+          label: `${alias.displayName ?? alias.address} <${alias.address}>`,
+          searchText: alias.address,
+        })),
+      ]
+    : [];
+
+  const applyFields = useCallback((fields: DraftFields, version?: number) => {
+    editSeqRef.current += 1;
+    const next: DraftRecord = {
+      ...draftRef.current,
+      ...fields,
+      ...(version === undefined ? {} : { version }),
+    };
+    draftRef.current = next;
+    setDraft(next);
+    setStatus("dirty");
+    setSaveError(null);
+    writeRecovery(next);
+  }, []);
+
+  const saveNow = useCallback((): Promise<DraftRecord | null> => {
+    if (savePromiseRef.current) return savePromiseRef.current;
+    const snapshot = draftRef.current;
+    const sequence = editSeqRef.current;
+    setStatus("saving");
+    setSaveError(null);
+
+    const run = (async () => {
+      try {
+        const response = await fetch(`/api/mail/drafts/${snapshot.id}`, {
+          method: "PATCH",
+          headers: { "content-type": "application/json", accept: "application/json" },
+          body: JSON.stringify({ ...fieldsOf(snapshot), version: snapshot.version }),
+        });
+        const payload = (await response.json().catch(() => null)) as {
+          ok: boolean;
+          draft?: DraftRecord;
+          error?: string;
+        } | null;
+
+        if (response.status === 409 && payload?.draft) {
+          setConflict(payload.draft);
+          setStatus("conflict");
+          return null;
+        }
+        if (!response.ok || !payload?.ok || !payload.draft) {
+          setStatus("error");
+          setSaveError("Could not save this draft. Check your connection and retry.");
+          return null;
+        }
+
+        const merged: DraftRecord = {
+          ...draftRef.current,
+          version: payload.draft.version,
+          updatedAt: payload.draft.updatedAt,
+        };
+        draftRef.current = merged;
+        setDraft(merged);
+        if (editSeqRef.current === sequence) {
+          clearRecovery(snapshot.id);
+          setStatus("saved");
+        } else {
+          setStatus("dirty");
+        }
+        onSaved(merged);
+        return payload.draft;
+      } catch {
+        setStatus("error");
+        setSaveError("Could not reach the server. Your draft is kept on this device.");
+        return null;
+      }
+    })();
+
+    savePromiseRef.current = run;
+    void run.finally(() => {
+      savePromiseRef.current = null;
+    });
+    return run;
+  }, [onSaved]);
+
+  useEffect(() => {
+    if (status !== "dirty") return;
+    const timer = window.setTimeout(() => {
+      void saveNow();
+    }, DRAFT_AUTOSAVE_DELAY_MS);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [draft, saveNow, status]);
+
+  useEffect(() => {
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      if (status === "dirty" || status === "saving" || status === "error") {
+        event.preventDefault();
+      }
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden" && status === "dirty") void saveNow();
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("beforeunload", onBeforeUnload);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [saveNow, status]);
+
+  const mutate = useCallback(
+    (patch: Partial<DraftFields>): void => {
+      const next = { ...draftRef.current, ...patch };
+      draftRef.current = next;
+      editSeqRef.current += 1;
+      setDraft(next);
+      if (status !== "conflict") setStatus("dirty");
+      setSaveError(null);
+      writeRecovery(next);
+    },
+    [status],
+  );
+
+  async function handleMinimize(): Promise<void> {
+    if (status === "dirty" || status === "error") await saveNow();
+    onMinimize();
+  }
+
+  async function handleClose(): Promise<void> {
+    if (status === "conflict") {
+      setSendError("Resolve the version conflict before closing, or discard this draft.");
+      return;
+    }
+    if (status === "dirty" || status === "error") {
+      const saved = await saveNow();
+      if (!saved) {
+        setSendError("Finish saving this draft before closing, or discard it.");
+        return;
+      }
+    }
+    onClose();
+  }
+
+  async function handleDiscard(): Promise<void> {
+    setDiscarding(true);
+    try {
+      await onDiscard();
+      clearRecovery(draft.id);
+    } catch {
+      toast({
+        title: "Could not discard this draft",
+        description: "Check your connection and try again.",
+        tone: "danger",
+      });
+      setDiscarding(false);
+    }
+  }
+
+  function recipientCount(): number {
+    return draft.to.length + draft.cc.length + draft.bcc.length;
+  }
+
+  async function handleSend(skipSubjectCheck = false): Promise<void> {
+    if (sending) return;
+    setSendError(null);
+    if (recipientCount() === 0) {
+      setSendError("Add at least one recipient before sending.");
+      return;
+    }
+    if (!skipSubjectCheck && !draftRef.current.subject.trim()) {
+      setConfirmNoSubject(true);
+      return;
+    }
+    setConfirmNoSubject(false);
+    setSending(true);
+    try {
+      if (status === "conflict") {
+        setSendError(SEND_ERRORS.conflict ?? "Resolve the conflict first.");
+        return;
+      }
+      const startSequence = editSeqRef.current;
+      const saved = await saveNow();
+      if (!saved) {
+        setSendError("Wait for the draft to save before sending.");
+        return;
+      }
+      if (editSeqRef.current !== startSequence) {
+        // A keystroke landed while the save was in flight; send exactly the
+        // latest local fields rather than the earlier snapshot.
+        const latest = await saveNow();
+        if (!latest) {
+          setSendError("Wait for the draft to save before sending.");
+          return;
+        }
+      }
+      const response = await fetch(`/api/mail/drafts/${draft.id}/send`, {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json" },
+        body: JSON.stringify({ version: draftRef.current.version }),
+      });
+      const payload = (await response.json().catch(() => null)) as {
+        ok: boolean;
+        messageId?: string;
+        error?: string;
+      } | null;
+      if (!response.ok || !payload?.ok) {
+        const code = payload?.error ?? "send-failed";
+        setSendError(SEND_ERRORS[code] ?? SEND_ERRORS["send-failed"] ?? "Send failed.");
+        return;
+      }
+      clearRecovery(draft.id);
+      toast({
+        title: "Message sent",
+        description: `To ${draftRef.current.to.map((recipient) => recipient.address).join(", ")}`,
+        tone: "success",
+      });
+      onSent();
+    } catch {
+      setSendError(
+        "Could not reach the server. Your draft is safe and will retry when you send again.",
+      );
+    } finally {
+      setSending(false);
+    }
+  }
+
+  function onKeyDown(event: KeyboardEvent<HTMLDivElement>): void {
+    if (event.nativeEvent.isComposing) return;
+    if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+      event.preventDefault();
+      void handleSend();
+      return;
+    }
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
+      event.preventDefault();
+      void saveNow();
+      return;
+    }
+    if (event.key === "Escape") {
+      const target = event.target as HTMLElement;
+      if (target.tagName === "INPUT" || target.tagName === "TEXTAREA") return;
+      event.preventDefault();
+      void handleMinimize();
+    }
+  }
+
+  const togglePlainMode = useCallback(() => {
+    if (!plainMode) {
+      const text = editorRef.current?.getText() ?? draftRef.current.bodyText;
+      setPlainText(text);
+      mutate({ bodyText: text, bodyHtml: plainTextToHtml(text) });
+      setPlainMode(true);
+      return;
+    }
+    const html = plainTextToHtml(plainText);
+    setPlainMode(false);
+    mutate({ bodyHtml: html, bodyText: plainText });
+    window.requestAnimationFrame(() => {
+      editorRef.current?.setHtml(html);
+      editorRef.current?.focus();
+    });
+  }, [plainMode, plainText, mutate]);
+
+  function insertTemplate(template: ComposeTemplate): void {
+    if (plainMode) {
+      const nextText = `${plainText}${plainText ? "\n\n" : ""}${template.bodyText ?? ""}`;
+      setPlainText(nextText);
+      mutate({ bodyText: nextText, bodyHtml: plainTextToHtml(nextText) });
+    } else {
+      editorRef.current?.insertHtml(template.bodyHtml);
+    }
+    if (!draftRef.current.subject.trim() && template.subject) {
+      mutate({ subject: template.subject });
+    }
+  }
+
+  const statusLabel =
+    status === "saving"
+      ? "Saving…"
+      : status === "dirty"
+        ? "Unsaved"
+        : status === "error"
+          ? "Not saved"
+          : status === "conflict"
+            ? "Conflict"
+            : "Saved";
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="false"
+      aria-labelledby={titleId}
+      onFocus={onActivate}
+      onKeyDown={onKeyDown}
+      className={cn(
+        "pointer-events-auto flex flex-col overflow-hidden border border-border bg-surface text-foreground shadow-xl",
+        "animate-[dialog-in_var(--motion-base)_var(--ease-out)]",
+        fullscreen
+          ? "fixed inset-0 z-[var(--z-modal)] h-dvh w-full rounded-none"
+          : "fixed inset-0 z-[var(--z-overlay)] h-dvh w-full rounded-none sm:inset-auto sm:bottom-5 sm:right-5 sm:h-[min(42rem,calc(100dvh-2.5rem))] sm:w-[min(46rem,calc(100vw-2.5rem))] sm:rounded-xl",
+        !active && "hidden",
+      )}
+    >
+      <header className="flex items-center gap-2 border-b border-border bg-surface-2 px-3 py-2">
+        <span
+          aria-hidden="true"
+          className="size-2.5 shrink-0 rounded-full"
+          style={{ backgroundColor: account?.iconColor ?? "var(--accent)" }}
+        />
+        <h2 id={titleId} className="min-w-0 flex-1 truncate text-sm font-semibold">
+          {draft.subject.trim() || "New message"}
+        </h2>
+        <span
+          aria-live="polite"
+          className={cn(
+            "hidden items-center gap-1 text-2xs sm:inline-flex",
+            status === "error" || status === "conflict" ? "text-danger" : "text-muted-foreground",
+          )}
+        >
+          {status === "saving" ? <Spinner className="size-3" /> : null}
+          {status === "error" || status === "conflict" ? (
+            <Icon name="alert-circle" size={12} />
+          ) : status === "saved" ? (
+            <Icon name="check-circle" size={12} />
+          ) : null}
+          {statusLabel}
+        </span>
+        <IconButton
+          label="Minimise composer"
+          size="sm"
+          onClick={() => {
+            void handleMinimize();
+          }}
+        >
+          <Icon name="minus" size={15} />
+        </IconButton>
+        <IconButton
+          label={fullscreen ? "Exit full screen" : "Full screen"}
+          size="sm"
+          aria-pressed={fullscreen}
+          onClick={() => {
+            setFullscreen((current) => !current);
+          }}
+        >
+          <Icon name={fullscreen ? "minus" : "monitor"} size={15} />
+        </IconButton>
+        <IconButton
+          label="Close and save draft"
+          size="sm"
+          onClick={() => {
+            void handleClose();
+          }}
+        >
+          <Icon name="x" size={16} />
+        </IconButton>
+      </header>
+
+      {conflict ? (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center gap-2 border-b border-danger/30 bg-danger-soft px-4 py-2 text-xs text-danger"
+        >
+          <span className="min-w-0 flex-1">
+            This draft was changed in another window. Choose which copy to keep.
+          </span>
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={() => {
+              const next = { ...draftRef.current, version: conflict.version };
+              draftRef.current = next;
+              setDraft(next);
+              setConflict(null);
+              setStatus("dirty");
+            }}
+          >
+            Keep mine
+          </Button>
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={() => {
+              const fields = fieldsOf(conflict);
+              draftRef.current = { ...conflict };
+              setDraft(conflict);
+              setPlainText(fields.bodyText);
+              setConflict(null);
+              setStatus("saved");
+              setEditorKey((current) => current + 1);
+            }}
+          >
+            Reload theirs
+          </Button>
+        </div>
+      ) : null}
+
+      {recovery ? (
+        <div
+          role="status"
+          className="flex flex-wrap items-center gap-2 border-b border-warning/30 bg-warning-soft px-4 py-2 text-xs text-warning"
+        >
+          <span className="min-w-0 flex-1">Unsaved changes from your last session were found.</span>
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={() => {
+              applyFields(recovery.fields);
+              setPlainText(recovery.fields.bodyText);
+              setRecovery(null);
+              setEditorKey((current) => current + 1);
+            }}
+          >
+            Restore
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => {
+              clearRecovery(draft.id);
+              setRecovery(null);
+            }}
+          >
+            Discard
+          </Button>
+        </div>
+      ) : null}
+
+      {!account ? (
+        <p
+          role="alert"
+          className="border-b border-danger/30 bg-danger-soft px-4 py-2 text-xs text-danger"
+        >
+          This draft&apos;s account is no longer connected. You can copy the text or discard it.
+        </p>
+      ) : null}
+
+      <div className="scrollbar-thin min-h-0 flex-1 overflow-y-auto">
+        <div className="border-b border-border px-3 py-1.5">
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="w-10 shrink-0 text-xs font-medium text-muted-foreground">From</span>
+            {account && account.aliases.length > 0 ? (
+              <Select
+                value={draft.fromAliasId ?? "primary"}
+                onValueChange={(value) => {
+                  mutate({ fromAliasId: value === "primary" ? null : value });
+                }}
+                options={fromOptions}
+                label="From"
+                className="min-w-0 flex-1"
+              />
+            ) : (
+              <span className="min-w-0 truncate rounded-md px-1 py-1.5 text-sm text-foreground">
+                {account ? `${account.displayName} <${account.address}>` : "Unavailable"}
+              </span>
+            )}
+          </div>
+        </div>
+
+        <div className="space-y-1 border-b border-border px-3 py-2">
+          <RecipientField
+            label="To"
+            value={draft.to}
+            focusOnMount
+            taken={[...draft.cc, ...draft.bcc].map((recipient) => recipient.address)}
+            onChange={(to) => {
+              mutate({ to });
+            }}
+          />
+          {ccVisible ? (
+            <RecipientField
+              label="Cc"
+              value={draft.cc}
+              taken={[...draft.to, ...draft.bcc].map((recipient) => recipient.address)}
+              onChange={(cc) => {
+                mutate({ cc });
+              }}
+            />
+          ) : null}
+          {bccVisible ? (
+            <RecipientField
+              label="Bcc"
+              value={draft.bcc}
+              taken={[...draft.to, ...draft.cc].map((recipient) => recipient.address)}
+              onChange={(bcc) => {
+                mutate({ bcc });
+              }}
+            />
+          ) : null}
+          <div className="ms-12 flex items-center gap-1 pt-0.5">
+            {!ccVisible ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setCcVisible(true);
+                }}
+                className="rounded-sm px-1.5 py-1 text-2xs font-medium text-muted-foreground hover:bg-surface-2 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)]"
+              >
+                Cc
+              </button>
+            ) : null}
+            {!bccVisible ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setBccVisible(true);
+                }}
+                className="rounded-sm px-1.5 py-1 text-2xs font-medium text-muted-foreground hover:bg-surface-2 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)]"
+              >
+                Bcc
+              </button>
+            ) : null}
+          </div>
+        </div>
+
+        <div className="border-b border-border px-5 py-2">
+          <label htmlFor={subjectId} className="sr-only">
+            Subject
+          </label>
+          <input
+            id={subjectId}
+            value={draft.subject}
+            onChange={(event) => {
+              mutate({ subject: event.target.value });
+            }}
+            placeholder="Subject"
+            autoComplete="off"
+            aria-describedby={draft.subject.length > 800 ? `${subjectId}-count` : undefined}
+            className="h-9 w-full bg-transparent text-base font-medium text-foreground outline-none placeholder:font-normal placeholder:text-muted-foreground"
+          />
+          {draft.subject.length > 800 ? (
+            <p id={`${subjectId}-count`} className="text-2xs text-warning">
+              {draft.subject.length > 900
+                ? `${String(draft.subject.length - 900)} characters too many`
+                : `${String(900 - draft.subject.length)} characters left`}
+            </p>
+          ) : null}
+        </div>
+
+        <ComposeEditor
+          key={editorKey}
+          ref={editorRef}
+          initialHtml={draft.bodyHtml}
+          signatureHtml={signature?.bodyHtml}
+          plainMode={plainMode}
+          plainText={plainText}
+          onPlainTextChange={(text) => {
+            setPlainText(text);
+            mutate({ bodyText: text, bodyHtml: plainTextToHtml(text) });
+          }}
+          onChange={(html, text) => {
+            mutate({ bodyHtml: html, bodyText: text });
+          }}
+        />
+      </div>
+
+      {saveError ? (
+        <p
+          role="alert"
+          className="border-t border-danger/30 bg-danger-soft px-4 py-2 text-xs text-danger"
+        >
+          {saveError}{" "}
+          <button
+            type="button"
+            onClick={() => {
+              void saveNow();
+            }}
+            className="font-semibold underline underline-offset-2"
+          >
+            Retry
+          </button>
+        </p>
+      ) : null}
+
+      {sendError ? (
+        <p
+          role="alert"
+          className="border-t border-danger/30 bg-danger-soft px-4 py-2 text-xs text-danger"
+        >
+          {sendError}
+        </p>
+      ) : null}
+
+      <footer className="flex flex-wrap items-center gap-2 border-t border-border bg-surface-2 px-3 py-2">
+        <div className="me-auto flex flex-wrap items-center gap-1">
+          <Popover
+            trigger={
+              <span className="inline-flex items-center gap-1 text-xs font-medium text-muted-foreground">
+                <Icon name="copy" size={14} />
+                Template
+              </span>
+            }
+            triggerLabel="Insert template"
+            triggerClassName="inline-flex h-8 items-center gap-1 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-surface-3 hover:text-foreground"
+            align="end"
+            side="top"
+          >
+            {(close) =>
+              bootstrap.templates.length > 0 ? (
+                <div className="grid w-64 gap-0.5">
+                  {bootstrap.templates.map((template) => (
+                    <button
+                      key={template.id}
+                      type="button"
+                      onClick={() => {
+                        insertTemplate(template);
+                        close();
+                      }}
+                      className="rounded-sm px-2 py-1.5 text-left text-sm hover:bg-surface-2 focus-visible:bg-surface-2 focus-visible:outline-none"
+                    >
+                      <span className="block truncate font-medium text-foreground">
+                        {template.name}
+                      </span>
+                      {template.subject ? (
+                        <span className="block truncate text-2xs text-muted-foreground">
+                          {template.subject}
+                        </span>
+                      ) : null}
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <p className="w-56 px-2 py-1.5 text-xs text-muted-foreground">
+                  No templates yet. Create one in Settings → Templates.
+                </p>
+              )
+            }
+          </Popover>
+
+          <button
+            type="button"
+            aria-pressed={plainMode}
+            onClick={togglePlainMode}
+            className={cn(
+              "inline-flex h-8 items-center rounded-md px-2 text-xs font-medium transition-colors",
+              "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)]",
+              plainMode
+                ? "bg-accent-soft text-accent"
+                : "text-muted-foreground hover:bg-surface-3 hover:text-foreground",
+            )}
+          >
+            Plain text
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setConfirmDiscard(true);
+            }}
+            className="inline-flex h-8 items-center rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-danger-soft hover:text-danger focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)]"
+          >
+            Discard
+          </button>
+        </div>
+
+        <Button
+          variant="primary"
+          size="sm"
+          loading={sending}
+          onClick={() => {
+            void handleSend();
+          }}
+          leadingIcon={<Icon name="send" size={14} />}
+        >
+          Send
+        </Button>
+      </footer>
+
+      <Dialog
+        open={confirmNoSubject}
+        onOpenChange={setConfirmNoSubject}
+        title="Send without a subject?"
+        description="The recipient will see a message with no subject line."
+        footer={
+          <>
+            <Button
+              variant="secondary"
+              onClick={() => {
+                setConfirmNoSubject(false);
+              }}
+            >
+              Keep editing
+            </Button>
+            <Button
+              variant="primary"
+              onClick={() => {
+                void handleSend(true);
+              }}
+            >
+              Send anyway
+            </Button>
+          </>
+        }
+      >
+        <p className="text-sm text-muted-foreground">
+          {draft.to.length > 0
+            ? `This will send to ${draft.to.map((recipient) => recipient.address).join(", ")}.`
+            : "Add a subject or send anyway."}
+        </p>
+      </Dialog>
+
+      <Dialog
+        open={confirmDiscard}
+        onOpenChange={setConfirmDiscard}
+        title="Discard this draft?"
+        description="This removes the saved draft from this device. It cannot be undone."
+        footer={
+          <>
+            <Button
+              variant="secondary"
+              onClick={() => {
+                setConfirmDiscard(false);
+              }}
+            >
+              Keep draft
+            </Button>
+            <Button
+              variant="danger"
+              loading={discarding}
+              onClick={() => {
+                void handleDiscard();
+              }}
+            >
+              Discard
+            </Button>
+          </>
+        }
+      >
+        <p className="text-sm text-muted-foreground">
+          {draft.subject.trim() || "Untitled message"}
+        </p>
+      </Dialog>
+    </div>
+  );
+}

@@ -29,6 +29,7 @@ export async function getComposeBootstrap(db?: DbExecutor): Promise<ComposeBoots
         iconColor: account.iconColor,
         providerType: account.providerType,
         signatureId: account.signatureId,
+        isDefaultSender: account.isDefaultSender,
         aliases: aliases
           .filter((alias) => alias.accountId === account.id)
           .map((alias) => ({

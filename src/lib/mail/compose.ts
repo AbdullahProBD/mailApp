@@ -106,6 +106,7 @@ export interface ComposeAccount {
   iconColor: string | null;
   providerType: "gmail" | "microsoft" | "imap";
   signatureId: string | null;
+  isDefaultSender: boolean;
   aliases: ComposeAlias[];
 }
 
@@ -240,4 +241,22 @@ export function normaliseDraftBody(
     bodyHtml: html.slice(0, MAX_DRAFT_BODY_CHARS),
     bodyText: text.slice(0, MAX_DRAFT_BODY_CHARS),
   };
+}
+
+export function escapeHtml(value: string): string {
+  return value
+    .replace(/&/gu, "&amp;")
+    .replace(/</gu, "&lt;")
+    .replace(/>/gu, "&gt;")
+    .replace(/"/gu, "&quot;")
+    .replace(/'/gu, "&#39;");
+}
+
+/** Converts plain text into safe paragraph HTML for the rich editor. */
+export function plainTextToHtml(text: string): string {
+  if (!text.trim()) return "";
+  return text
+    .split(/\n{2,}/u)
+    .map((block) => `<p>${escapeHtml(block).replace(/\n/gu, "<br>")}</p>`)
+    .join("");
 }
