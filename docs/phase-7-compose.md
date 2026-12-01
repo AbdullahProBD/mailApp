@@ -1,10 +1,10 @@
 # Phase 7 — Compose: workspace, drafts and the send pipeline
 
 Status: the composer workspace, TipTap body, recipient tokens, autosaved local
-drafts, templates, signatures, reply draft creation, sanitized multipart MIME
-and provider delivery for Gmail, Microsoft Graph and IMAP+SMTP are implemented.
-Attachments, the Outbox/idempotency key, the reply buttons in the reader,
-forward, contacts autocomplete, bulk send and scheduled send remain deferred.
+drafts, templates, signatures, reader reply/reply-all buttons, sanitized
+multipart MIME and provider delivery for Gmail, Microsoft Graph and IMAP+SMTP
+are implemented. Attachments, the Outbox/idempotency key, forward, contacts
+autocomplete, bulk send and scheduled send remain deferred.
 
 ## Composer workspace
 
@@ -64,7 +64,7 @@ forward, contacts autocomplete, bulk send and scheduled send remain deferred.
 
 ## Reply draft creation
 
-`POST /api/mail/messages/[messageId]/reply`
+`POST /api/mail/messages/[id]/reply`
 
 ```json
 { "mode": "reply" }
@@ -246,7 +246,10 @@ than inventing an id.
 - `In-Reply-To: <parent-message-id>`
 - `References: <root> ... <parent-message-id>` with no duplicate parent id.
 
-No reply/forward UI is included in this slice.
+The conversation page mounts the same composer provider and shows **Reply** and
+**Reply all** in its header. Both call the reply endpoint and open the returned
+draft in the composer. The actions stay disabled until an account is connected;
+errors use the same stable codes and never expose quoted text.
 
 ## Provider support
 
@@ -348,8 +351,8 @@ safe status mapping without address, body or provider leakage.
   populates that column.
 - **Outbox and idempotency.** No retry queue, no idempotency key, no
   exactly-once claim; see above.
-- **Reply buttons and forward.** Reply/reply-all draft creation is backend
-  only; the reader UI track owns the buttons and forward is not implemented.
+- **Forward and edit-as-new.** Reply/reply-all is implemented; forwarding and
+  editing a sent message as a new draft are not.
 - **Provider Drafts-folder sync.** Drafts are local; `provider_draft_id` is
   unused.
 - **Contacts and recipient autocomplete.** Paste and manual tokens work; an
