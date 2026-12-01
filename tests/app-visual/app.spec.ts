@@ -325,8 +325,9 @@ test("owner setup and authenticated screens", async ({ page }) => {
   await page.goto(`/mail/${threadId}`);
   await expect(page.getByRole("heading", { name: "Reply target" })).toBeVisible();
   await page.getByRole("button", { name: "Reply", exact: true }).click();
-  await expect(page.getByRole("dialog", { name: /Re: Reply target/ })).toBeVisible();
-  await expect(page.getByText("ada@example.com")).toBeVisible();
+  const replyComposer = page.getByRole("dialog", { name: /Re: Reply target/ });
+  await expect(replyComposer).toBeVisible();
+  await expect(replyComposer.getByRole("button", { name: "Remove ada@example.com" })).toBeVisible();
   await expect(page.getByRole("textbox", { name: "Message body" })).toContainText("wrote:");
 
   await page.goto("/");

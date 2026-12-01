@@ -46,10 +46,7 @@ async function readJson(request: Request): Promise<unknown> {
  * The response exposes only the new draft id. Recipient addresses, quoted
  * body text and provider errors are never returned by this route.
  */
-export async function POST(
-  request: Request,
-  { params }: { params: Promise<{ messageId: string }> },
-) {
+export async function POST(request: Request, { params }: { params: Promise<{ id: string }> }) {
   if (!sameOrigin(request)) {
     return NextResponse.json({ ok: false, error: "invalid" }, { status: 403, headers: HEADERS });
   }
@@ -62,8 +59,8 @@ export async function POST(
     );
   }
 
-  const { messageId } = await params;
-  if (!z.uuid().safeParse(messageId).success) {
+  const { id } = await params;
+  if (!z.uuid().safeParse(id).success) {
     return NextResponse.json({ ok: false, error: "not-found" }, { status: 404, headers: HEADERS });
   }
 
@@ -72,7 +69,7 @@ export async function POST(
     return NextResponse.json({ ok: false, error: "invalid" }, { status: 400, headers: HEADERS });
   }
 
-  const result = await createReplyDraft(messageId, parsed.data);
+  const result = await createReplyDraft(id, parsed.data);
   if (!result.ok) {
     return NextResponse.json(
       { ok: false, error: result.error },

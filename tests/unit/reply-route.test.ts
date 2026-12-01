@@ -25,7 +25,7 @@ vi.mock("@/server/services/mail-reply.service", () => ({
   },
 }));
 
-import { POST } from "@/app/api/mail/messages/[messageId]/reply/route";
+import { POST } from "@/app/api/mail/messages/[id]/reply/route";
 
 const APP_ORIGIN = new URL(process.env.APP_URL ?? "https://mail.example.com").origin;
 const MESSAGE_ID = "8f0a9d9d-7f8f-4e3f-9f7f-4a6a2f6f9c10";
@@ -46,8 +46,8 @@ function request(
   });
 }
 
-function params(messageId = MESSAGE_ID): { params: Promise<{ messageId: string }> } {
-  return { params: Promise.resolve({ messageId }) };
+function params(id = MESSAGE_ID): { params: Promise<{ id: string }> } {
+  return { params: Promise.resolve({ id }) };
 }
 
 beforeEach(() => {
