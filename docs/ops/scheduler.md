@@ -1,6 +1,6 @@
 # Mail sync scheduler
 
-One endpoint runs due mailbox syncs:
+One endpoint runs due mailbox syncs and push-subscription maintenance:
 
 ```
 GET  /api/cron/sync
@@ -24,6 +24,9 @@ schedulers usually send `POST`.
 5. Processes at most **5 accounts** per tick and stops opening new syncs after
    **45 seconds**, leaving room inside the route's 60-second limit. Remaining due
    accounts are picked up by the next tick.
+6. Creates or renews Microsoft Graph push subscriptions for up to **3 accounts**
+   and **8 seconds**. See `docs/phase-6-push.md`. A maintenance failure is
+   reported as `push: null` and never fails the mail sync response.
 
 The response is intentionally small:
 
@@ -36,7 +39,14 @@ The response is intentionally small:
   "failed": 1,
   "skipped": 0,
   "expiredBodies": 0,
-  "expiredUndos": 0
+  "expiredUndos": 0,
+  "push": {
+    "considered": 1,
+    "created": 1,
+    "renewed": 0,
+    "failed": 0,
+    "skipped": 0
+  }
 }
 ```
 
@@ -89,9 +99,9 @@ the secret in the scheduler's secret store, not in SQL or source control.
 - `skipped > 0` means the 45-second budget or the five-account limit was reached.
   Increase the trigger frequency rather than raising the tick limits without
   checking the deployment's function timeout.
-- Apply migrations `0019` through `0022` before enabling the scheduler.
+- Apply migrations `0019` through `0023` before enabling the scheduler.
 
 ## Deferred
 
-Gmail Pub/Sub push and Microsoft Graph subscription renewal are not implemented
-yet. When they arrive they will share this endpoint and the same secret policy.
+Gmail Pub/Sub push is not implemented yet. Microsoft Graph subscription renewal
+shares this endpoint and the same secret policy (`docs/phase-6-push.md`).

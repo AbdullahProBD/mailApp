@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 
 import { isCronRequestAuthorized } from "@/server/services/cron-auth.service";
 import { runScheduledMailSync } from "@/server/services/mail-sync/cron.service";
+import { runPushMaintenance } from "@/server/services/mail-push/push.service";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -19,6 +20,7 @@ async function run(request: Request): Promise<NextResponse> {
   }
 
   const summary = await runScheduledMailSync();
+  const push = await runPushMaintenance({ limit: 3, maxDurationMs: 8_000 }).catch(() => null);
   return NextResponse.json(
     {
       ok: true,
@@ -29,6 +31,15 @@ async function run(request: Request): Promise<NextResponse> {
       skipped: summary.skipped,
       expiredBodies: summary.expiredBodies,
       expiredUndos: summary.expiredUndos,
+      push: push
+        ? {
+            considered: push.considered,
+            created: push.created,
+            renewed: push.renewed,
+            failed: push.failed,
+            skipped: push.skipped,
+          }
+        : null,
     },
     { headers: HEADERS },
   );

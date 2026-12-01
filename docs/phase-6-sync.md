@@ -4,8 +4,8 @@ Status: IMAP, Gmail and Microsoft Graph header sync, per-account health, manual
 resync, scheduled sync and the thread list with folder navigation are
 implemented (`docs/phase-6-oauth-sync.md`, `docs/ops/scheduler.md`,
 `docs/phase-6-reading.md`). Provider change reconciliation for Gmail and Graph
-is in `docs/phase-6-reconciliation.md`. Bodies, attachments and the reader
-follow.
+is in `docs/phase-6-reconciliation.md`; Microsoft Graph push subscriptions are
+in `docs/phase-6-push.md`. Bodies, attachments and the reader follow.
 
 ## What was built
 
@@ -66,9 +66,9 @@ follow.
   `docs/phase-6-reading.md`; attachment viewing and compose actions continue
   Phase 6. Conversation actions are implemented in
   `docs/phase-6-actions.md`.
-- **Provider push webhooks.** Gmail Pub/Sub and Microsoft Graph subscription
-  renewal will call the same sync service; signature verification and replay
-  protection come with those providers.
+- **Gmail Pub/Sub.** Microsoft Graph subscriptions, webhook validation and
+  renewal are implemented in `docs/phase-6-push.md`. Gmail Pub/Sub and OIDC
+  verification remain.
 - **Quota and storage usage.** IMAP does not expose a portable quota; Gmail and
   Graph expose message counts, which folder counters use, but not a per-account
   storage quota.
@@ -89,3 +89,5 @@ follow.
   expired links.
 - IMAP QRESYNC flags/expunges, UIDVALIDITY reset and pending queues with a
   scripted client.
+- Graph push subscription creation, renewal, failure backoff, webhook
+  clientState checks, expiry, replay suppression and malformed notifications.
