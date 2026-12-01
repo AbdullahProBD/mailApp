@@ -103,11 +103,9 @@ export async function resolveMicrosoftNotifications(
       continue;
     }
 
-    const clientState = notification.clientState;
-    if (typeof clientState !== "string" || clientState.length === 0) {
-      rejected += 1;
-      continue;
-    }
+    // A missing state still goes through the HMAC comparison, so the check is
+    // never skipped based on the payload shape.
+    const clientState = notification.clientState ?? "";
     if (!verifyHmac(clientState, subscription.secretHash, pepper)) {
       rejected += 1;
       continue;
