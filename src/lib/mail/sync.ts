@@ -57,6 +57,12 @@ export interface SyncBatch {
    * observe that message; ids that are also re-fetched in `messages` are kept.
    */
   removedMessageIds?: string[];
+  /**
+   * Folders whose provider identity changed (for example a new IMAP
+   * UIDVALIDITY). Every local message in these folders is deleted before the
+   * batch is applied, because old ids can no longer be trusted.
+   */
+  resetFolderProviderIds?: string[];
   cursor: Record<string, unknown>;
 }
 

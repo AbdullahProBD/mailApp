@@ -1374,4 +1374,103 @@ describe("mail sync repository", () => {
     expect(threadRows[0]?.isStarred).toBe(false);
     expect(threadRows[0]?.lastMessageAt.toISOString()).toBe("2026-02-01T10:00:00.000Z");
   });
+
+  it("clears a folder whose provider identity changed before upserting", async () => {
+    const account = await createMailAccount(
+      {
+        providerType: "imap",
+        address: "sync-reset@example.com",
+        displayName: "Sync reset",
+        credentials: { username: "sync-reset@example.com", password: "super-secret" },
+      },
+      database.db,
+    );
+    const folders = await upsertSyncFolders(
+      account.id,
+      [
+        {
+          providerId: "INBOX",
+          name: "Inbox",
+          kind: "inbox",
+          parentProviderId: null,
+          unreadCount: 1,
+          totalCount: 1,
+        },
+        {
+          providerId: "Projects",
+          name: "Projects",
+          kind: "custom",
+          parentProviderId: "INBOX",
+          unreadCount: 1,
+          totalCount: 1,
+        },
+      ],
+      database.db,
+    );
+
+    const base: Omit<SyncMessage, "providerMessageId" | "messageIdHeader" | "folderProviderId"> = {
+      inReplyTo: null,
+      references: [],
+      from: { address: "sender@example.com", name: "Sender" },
+      to: [{ address: "owner@example.com", name: null }],
+      cc: [],
+      subject: "Reset",
+      snippet: "Reset",
+      receivedAt: new Date("2026-02-01T09:00:00Z"),
+      sizeBytes: 1000,
+      isRead: true,
+      isStarred: false,
+      isFlagged: false,
+      isDraft: false,
+      hasAttachments: false,
+    };
+
+    await persistSyncBatch(
+      account.id,
+      {
+        messages: [
+          {
+            ...base,
+            providerMessageId: "i1",
+            messageIdHeader: "<i1@example.com>",
+            folderProviderId: "INBOX",
+          },
+          {
+            ...base,
+            providerMessageId: "p1",
+            messageIdHeader: "<p1@example.com>",
+            folderProviderId: "Projects",
+          },
+        ],
+        removedMessageIds: [],
+      },
+      folders,
+      database.db,
+    );
+
+    const result = await persistSyncBatch(
+      account.id,
+      {
+        messages: [
+          {
+            ...base,
+            providerMessageId: "i2",
+            messageIdHeader: "<i2@example.com>",
+            folderProviderId: "INBOX",
+          },
+        ],
+        removedMessageIds: [],
+        resetFolderProviderIds: ["INBOX"],
+      },
+      folders,
+      database.db,
+    );
+
+    expect(result).toEqual({ written: 1, removed: 1 });
+    const rows = await database.db
+      .select()
+      .from(messages)
+      .where(eq(messages.accountId, account.id));
+    expect(rows.map((row) => row.providerMessageId).sort()).toEqual(["i2", "p1"]);
+  });
 });
