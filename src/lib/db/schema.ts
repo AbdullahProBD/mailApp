@@ -434,6 +434,10 @@ export const drafts = pgTable(
       onDelete: "set null",
     }),
     providerDraftId: text("provider_draft_id"),
+    fromAliasId: uuid("from_alias_id").references(() => mailAccountAliases.id, {
+      onDelete: "set null",
+    }),
+    kind: text("kind").notNull().default("new"),
     toAddresses: jsonb("to_addresses").notNull().default([]),
     ccAddresses: jsonb("cc_addresses").notNull().default([]),
     bccAddresses: jsonb("bcc_addresses").notNull().default([]),
