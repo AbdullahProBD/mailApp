@@ -1,6 +1,6 @@
 import "server-only";
 
-import { formatMailboxTimestamp } from "@/lib/datetime/format";
+import { formatDateTime, formatMailboxTimestamp } from "@/lib/datetime/format";
 import type { MailboxPageView, MailboxThreadView } from "@/lib/mail/mailbox";
 import type { OwnerProfile } from "@/server/repositories/owner-profile.repository";
 import type { MailboxPage, MailboxThreadSummary } from "@/server/repositories/mailbox.repository";
@@ -13,6 +13,16 @@ function timestampLabel(value: Date, owner: OwnerProfile, now: Date): string {
   };
   if (owner.locale) options.locale = owner.locale;
   return formatMailboxTimestamp(value, options);
+}
+
+function fullTimestampLabel(value: Date, owner: OwnerProfile): string {
+  const options: Parameters<typeof formatDateTime>[1] = {
+    timeZone: owner.timezone,
+    hourCycle: owner.hourCycle,
+    dateStyle: "medium",
+  };
+  if (owner.locale) options.locale = owner.locale;
+  return formatDateTime(value, options);
 }
 
 /** Converts a repository row into the serialisable shape the browser renders. */
@@ -33,6 +43,7 @@ export function toMailboxThreadView(
     subject: subject && subject.length > 0 ? subject : "(no subject)",
     snippet: snippet && snippet.length > 0 ? snippet : null,
     receivedLabel: timestampLabel(thread.lastMessageAt, owner, now),
+    receivedFullLabel: fullTimestampLabel(thread.lastMessageAt, owner),
     receivedIso: thread.lastMessageAt.toISOString(),
     messageCount: thread.messageCount,
     isRead: thread.isRead,

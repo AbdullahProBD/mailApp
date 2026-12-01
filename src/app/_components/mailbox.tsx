@@ -48,7 +48,7 @@ const VIEW_ICONS: Readonly<Record<MailboxView, IconName>> = {
   trash: "trash",
 };
 
-const FALLBACK_ACCOUNT_COLOR = "#4f46e5";
+const FALLBACK_ACCOUNT_COLOR = "var(--accent)";
 
 interface PageResponse {
   ok: boolean;
@@ -103,11 +103,15 @@ export function Mailbox({ accounts, navigation, initialPage }: MailboxProps) {
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [moreError, setMoreError] = useState<string | null>(null);
-  const listHeadingId = useId();
+  const [announcement, setAnnouncement] = useState("");
+  const filterHeadingId = useId();
+  const listTitleId = useId();
 
   const abortRef = useRef<AbortController | null>(null);
   const activeQueryRef = useRef("");
   const sentinelRef = useRef<HTMLDivElement | null>(null);
+  const endRef = useRef<HTMLSpanElement | null>(null);
+  const showAccountNames = accounts.length > 1;
 
   const selectedFolder = selection.folderId
     ? (nav.folders.find((folder) => folder.id === selection.folderId) ?? null)
@@ -136,40 +140,55 @@ export function Mailbox({ accounts, navigation, initialPage }: MailboxProps) {
         if (activeQueryRef.current !== key) return;
         setPage(result.page);
         if (result.navigation) setNav(result.navigation);
+        const folderName = nextSelection.folderId
+          ? result.navigation?.folders.find((folder) => folder.id === nextSelection.folderId)?.name
+          : undefined;
+        const label = folderName ?? MAILBOX_VIEW_LABELS[nextSelection.view];
+        setAnnouncement(
+          `${label}: ${String(result.page.items.length)}${result.page.nextCursor ? "+" : ""} conversations shown.`,
+        );
       } catch {
         if (controller.signal.aborted || activeQueryRef.current !== key) return;
         setPage({ items: [], nextCursor: null });
         setError("Could not load this mailbox. Check your connection and try again.");
+        setAnnouncement("Could not load this mailbox.");
       } finally {
         if (activeQueryRef.current === key) setLoading(false);
       }
     })();
   }
 
-  const loadMore = useCallback(() => {
-    if (loading || loadingMore || !page.nextCursor) return;
-    const key = activeQueryRef.current;
-    const signal = abortRef.current?.signal ?? new AbortController().signal;
-    const cursor = page.nextCursor;
-    setLoadingMore(true);
-    setMoreError(null);
+  const loadMore = useCallback(
+    (fromButton = false) => {
+      if (loading || loadingMore || !page.nextCursor) return;
+      const key = activeQueryRef.current;
+      const signal = abortRef.current?.signal ?? new AbortController().signal;
+      const cursor = page.nextCursor;
+      setLoadingMore(true);
+      setMoreError(null);
 
-    void (async () => {
-      try {
-        const result = await requestPage(accountId, selection, cursor, signal);
-        if (activeQueryRef.current !== key) return;
-        setPage((current) => ({
-          items: mergeUnique(current.items, result.page.items),
-          nextCursor: result.page.nextCursor,
-        }));
-      } catch {
-        if (signal.aborted || activeQueryRef.current !== key) return;
-        setMoreError("Could not load more messages.");
-      } finally {
-        if (activeQueryRef.current === key) setLoadingMore(false);
-      }
-    })();
-  }, [accountId, loading, loadingMore, page.nextCursor, selection]);
+      void (async () => {
+        try {
+          const result = await requestPage(accountId, selection, cursor, signal);
+          if (activeQueryRef.current !== key) return;
+          setPage((current) => ({
+            items: mergeUnique(current.items, result.page.items),
+            nextCursor: result.page.nextCursor,
+          }));
+          if (fromButton && result.page.nextCursor === null) {
+            // The button that had focus is replaced by the end-of-list status.
+            requestAnimationFrame(() => endRef.current?.focus());
+          }
+        } catch {
+          if (signal.aborted || activeQueryRef.current !== key) return;
+          setMoreError("Could not load more messages.");
+        } finally {
+          if (activeQueryRef.current === key) setLoadingMore(false);
+        }
+      })();
+    },
+    [accountId, loading, loadingMore, page.nextCursor, selection],
+  );
 
   useEffect(() => {
     const node = sentinelRef.current;
@@ -219,6 +238,9 @@ export function Mailbox({ accounts, navigation, initialPage }: MailboxProps) {
 
   return (
     <div className="mt-6 grid gap-6 lg:grid-cols-[15rem_minmax(0,1fr)]">
+      <p className="sr-only" role="status">
+        {announcement}
+      </p>
       <aside className="lg:sticky lg:top-6 lg:self-start">
         <nav aria-label="Mail folders" className="space-y-5">
           <ul className="space-y-0.5">
@@ -237,7 +259,10 @@ export function Mailbox({ accounts, navigation, initialPage }: MailboxProps) {
                     <Icon name={VIEW_ICONS[item.view]} size={16} className="shrink-0" />
                     <span className="truncate">{MAILBOX_VIEW_LABELS[item.view]}</span>
                     {item.unreadCount > 0 ? (
-                      <span className={unreadBadgeClass(active)}>
+                      <span
+                        className={unreadBadgeClass(active)}
+                        aria-label={`${String(item.unreadCount)} unread`}
+                      >
                         {formatCount(item.unreadCount)}
                       </span>
                     ) : null}
@@ -263,7 +288,7 @@ export function Mailbox({ accounts, navigation, initialPage }: MailboxProps) {
                       }}
                       title={`${folder.name} — ${folder.accountName}`}
                       className={navItemClass(selection.folderId === folder.id)}
-                      style={{ paddingLeft: `${String(8 + folder.depth * 14)}px` }}
+                      style={{ paddingInlineStart: `${String(8 + folder.depth * 14)}px` }}
                     >
                       <span
                         aria-hidden="true"
@@ -273,9 +298,14 @@ export function Mailbox({ accounts, navigation, initialPage }: MailboxProps) {
                             folder.color ?? folder.accountColor ?? FALLBACK_ACCOUNT_COLOR,
                         }}
                       />
-                      <span className="truncate">{folder.name}</span>
+                      <span className="truncate" dir="auto">
+                        {folder.name}
+                      </span>
                       {folder.unreadCount > 0 ? (
-                        <span className={unreadBadgeClass(selection.folderId === folder.id)}>
+                        <span
+                          className={unreadBadgeClass(selection.folderId === folder.id)}
+                          aria-label={`${String(folder.unreadCount)} unread`}
+                        >
                           {formatCount(folder.unreadCount)}
                         </span>
                       ) : null}
@@ -288,9 +318,19 @@ export function Mailbox({ accounts, navigation, initialPage }: MailboxProps) {
         </nav>
       </aside>
 
-      <section aria-labelledby={listHeadingId} className="min-w-0">
-        <div className="flex flex-wrap items-center gap-2">
-          <h2 id={listHeadingId} className="sr-only">
+      <section
+        id="mailbox-list"
+        tabIndex={-1}
+        aria-labelledby={listTitleId}
+        aria-busy={loading || loadingMore || undefined}
+        className="min-w-0 scroll-mt-6 focus:outline-2 focus:outline-offset-4 focus:outline-[var(--ring)]"
+      >
+        <div
+          role="group"
+          aria-labelledby={filterHeadingId}
+          className="flex flex-wrap items-center gap-2"
+        >
+          <h2 id={filterHeadingId} className="sr-only">
             Filter by account
           </h2>
           <button
@@ -320,14 +360,18 @@ export function Mailbox({ accounts, navigation, initialPage }: MailboxProps) {
                 className="size-2 rounded-full"
                 style={{ backgroundColor: account.iconColor ?? FALLBACK_ACCOUNT_COLOR }}
               />
-              <span className="max-w-40 truncate">{account.displayName}</span>
+              <span className="max-w-40 truncate" dir="auto">
+                {account.displayName}
+              </span>
             </button>
           ))}
         </div>
 
         <div className="mt-3 overflow-hidden rounded-xl border border-border bg-surface">
           <div className="flex items-baseline justify-between gap-3 border-b border-border px-4 py-3">
-            <h2 className="text-sm font-semibold text-foreground">{title}</h2>
+            <h2 id={listTitleId} className="text-sm font-semibold text-foreground">
+              {title}
+            </h2>
             {typeof activeCount === "number" ? (
               <p className="text-2xs text-muted-foreground">
                 {activeCount === 1 ? "1 conversation" : `${String(activeCount)} conversations`}
@@ -355,7 +399,7 @@ export function Mailbox({ accounts, navigation, initialPage }: MailboxProps) {
           ) : loading ? (
             <SkeletonGroup className="divide-y divide-border" label="Loading messages">
               {Array.from({ length: 5 }, (_, index) => (
-                <div key={index} className="flex gap-3 px-4 py-3">
+                <div key={index} className="flex gap-3 px-4 py-3" aria-hidden="true">
                   <Skeleton className="size-8 shrink-0 rounded-full" />
                   <div className="min-w-0 flex-1 space-y-2">
                     <Skeleton className="h-3 w-1/3" />
@@ -403,7 +447,7 @@ export function Mailbox({ accounts, navigation, initialPage }: MailboxProps) {
           ) : (
             <ul aria-label={`${title} messages`} className="divide-y divide-border">
               {page.items.map((thread) => (
-                <MailboxRow key={thread.id} thread={thread} />
+                <MailboxRow key={thread.id} thread={thread} showAccountName={showAccountNames} />
               ))}
             </ul>
           )}
@@ -418,18 +462,35 @@ export function Mailbox({ accounts, navigation, initialPage }: MailboxProps) {
                   Loading more…
                 </span>
               ) : moreError ? (
-                <span className="flex items-center gap-2">
+                <span className="flex items-center gap-2" role="alert">
                   <span className="text-2xs text-danger">{moreError}</span>
-                  <Button size="sm" variant="ghost" onClick={loadMore}>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => {
+                      loadMore(true);
+                    }}
+                  >
                     Retry
                   </Button>
                 </span>
               ) : page.nextCursor ? (
-                <Button size="sm" variant="ghost" onClick={loadMore}>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => {
+                    loadMore(true);
+                  }}
+                >
                   Load more
                 </Button>
               ) : (
-                <span className="text-2xs text-muted-foreground">
+                <span
+                  ref={endRef}
+                  tabIndex={-1}
+                  role="status"
+                  className="text-2xs text-muted-foreground focus:outline-2 focus:outline-offset-4 focus:outline-[var(--ring)]"
+                >
                   That’s everything in this view.
                 </span>
               )}
@@ -441,17 +502,20 @@ export function Mailbox({ accounts, navigation, initialPage }: MailboxProps) {
   );
 }
 
-function MailboxRow({ thread }: { thread: MailboxThreadView }) {
+function MailboxRow({
+  thread,
+  showAccountName,
+}: {
+  thread: MailboxThreadView;
+  showAccountName: boolean;
+}) {
   const sender = thread.senderName ?? thread.senderAddress;
   return (
-    <li
-      className={cn(
-        "px-4 py-3 transition-colors hover:bg-surface-2",
-        !thread.isRead && "bg-accent-soft/20",
-      )}
-    >
+    <li className={cn("px-4 py-3", !thread.isRead && "bg-accent-soft/20")}>
       <div className="flex items-start gap-3">
-        <Avatar name={sender} size="sm" className="mt-0.5" />
+        <span aria-hidden="true" className="mt-0.5 shrink-0">
+          <Avatar name={sender} size="sm" />
+        </span>
         <div className="min-w-0 flex-1">
           <div className="flex items-baseline gap-2">
             <p
@@ -459,18 +523,23 @@ function MailboxRow({ thread }: { thread: MailboxThreadView }) {
                 "min-w-0 truncate text-sm",
                 thread.isRead ? "font-medium" : "font-semibold",
               )}
+              title={sender}
+              dir="auto"
             >
               {sender}
             </p>
             {thread.messageCount > 1 ? (
-              <span className="shrink-0 rounded-full bg-surface-3 px-1.5 text-2xs text-muted-foreground">
+              <span
+                className="shrink-0 rounded-full bg-surface-3 px-1.5 text-2xs text-muted-foreground"
+                aria-label={`${String(thread.messageCount)} messages`}
+              >
                 {formatCount(thread.messageCount)}
               </span>
             ) : null}
             <time
               dateTime={thread.receivedIso}
-              title={thread.receivedIso}
-              className="ml-auto shrink-0 text-2xs text-muted-foreground"
+              title={thread.receivedFullLabel}
+              className="ms-auto shrink-0 text-2xs text-muted-foreground"
             >
               {thread.receivedLabel}
             </time>
@@ -487,25 +556,49 @@ function MailboxRow({ thread }: { thread: MailboxThreadView }) {
                 "min-w-0 truncate text-sm",
                 thread.isRead ? "text-foreground" : "font-semibold text-foreground",
               )}
+              title={thread.subject}
+              dir="auto"
             >
               {thread.subject}
             </p>
             {thread.hasAttachments ? (
-              <Icon name="paperclip" size={14} className="shrink-0 text-muted-foreground" />
+              <>
+                <Icon name="paperclip" size={14} className="shrink-0 text-muted-foreground" />
+                <span className="sr-only">Has attachments.</span>
+              </>
             ) : null}
             {thread.isStarred ? (
-              <Icon name="star" size={14} className="shrink-0 text-warning" />
+              <>
+                <Icon name="star" size={14} className="shrink-0 text-warning" />
+                <span className="sr-only">Starred.</span>
+              </>
             ) : null}
-            <span
-              aria-hidden="true"
-              className="ml-auto size-2 shrink-0 rounded-full"
-              style={{ backgroundColor: thread.accountColor ?? FALLBACK_ACCOUNT_COLOR }}
-              title={thread.accountName}
-            />
-            <span className="sr-only">{thread.accountName}</span>
+            <span className="ms-auto flex shrink-0 items-center gap-1.5">
+              {showAccountName ? (
+                <span
+                  aria-hidden="true"
+                  className="hidden max-w-24 truncate text-2xs text-muted-foreground sm:inline"
+                  dir="auto"
+                >
+                  {thread.accountName}
+                </span>
+              ) : null}
+              <span
+                aria-hidden="true"
+                className="size-2 shrink-0 rounded-full"
+                style={{ backgroundColor: thread.accountColor ?? FALLBACK_ACCOUNT_COLOR }}
+              />
+              <span className="sr-only">{thread.accountName}</span>
+            </span>
           </div>
           {thread.snippet ? (
-            <p className="mt-0.5 line-clamp-1 text-xs text-muted-foreground">{thread.snippet}</p>
+            <p
+              className="mt-0.5 line-clamp-1 text-xs text-muted-foreground"
+              title={thread.snippet}
+              dir="auto"
+            >
+              {thread.snippet}
+            </p>
           ) : null}
         </div>
       </div>
@@ -527,7 +620,7 @@ function formatCount(value: number): string {
 
 function navItemClass(active: boolean): string {
   return cn(
-    "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs font-medium transition-colors",
+    "flex w-full items-center gap-2 rounded-md px-2 py-2 text-start text-xs font-medium transition-colors",
     "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)]",
     active
       ? "bg-accent-soft text-accent-soft-foreground"
@@ -537,14 +630,14 @@ function navItemClass(active: boolean): string {
 
 function unreadBadgeClass(active: boolean): string {
   return cn(
-    "ml-auto min-w-5 rounded-full px-1 text-center text-2xs tabular-nums",
+    "ms-auto min-w-5 rounded-full px-1 text-center text-2xs tabular-nums",
     active ? "bg-accent text-accent-foreground" : "bg-surface-3 text-muted-foreground",
   );
 }
 
 function chipClass(isActive: boolean): string {
   return cn(
-    "inline-flex items-center gap-2 rounded-full border px-3 py-1.5 text-xs font-medium transition-colors",
+    "inline-flex items-center gap-2 rounded-full border px-3 py-2 text-xs font-medium transition-colors",
     "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)]",
     isActive
       ? "border-accent bg-accent-soft text-accent-soft-foreground"

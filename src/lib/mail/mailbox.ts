@@ -43,6 +43,8 @@ export interface MailboxThreadView {
   snippet: string | null;
   /** Human label in the owner's zone, e.g. "14:05" or "18 Nov 2026". */
   receivedLabel: string;
+  /** Full date and time without seconds, for tooltips and assistive text. */
+  receivedFullLabel: string;
   /** Machine-readable instant; the exact server time is never rounded. */
   receivedIso: string;
   messageCount: number;
