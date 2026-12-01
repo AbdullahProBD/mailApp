@@ -358,6 +358,12 @@ export const messageBodies = pgTable(
   (table) => [uniqueIndex("message_bodies_message_unique").on(table.messageId)],
 );
 
+export const senderImageAllowlist = pgTable("sender_image_allowlist", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  address: text("address").notNull().unique(),
+  ...timestamps,
+});
+
 export const attachments = pgTable(
   "attachments",
   {

@@ -41,7 +41,8 @@ implemented (`docs/phase-6-oauth-sync.md`, `docs/ops/scheduler.md`,
 
 ## Security decisions
 
-- Only header metadata is fetched; message bodies are not stored by this phase.
+- Sync fetches header metadata only. The reader fetches bodies lazily through a
+  separate encrypted cache; see `docs/phase-6-reading.md`.
 - Server responses map to stable categories (`auth`, `tls`, `network`, `timeout`)
   and never include raw IMAP text, addresses in error strings, or credentials.
 - The sync state table has deny-all RLS like every other table.
@@ -52,9 +53,9 @@ implemented (`docs/phase-6-oauth-sync.md`, `docs/ops/scheduler.md`,
   re-fetched when read/starred changes on the provider; Gmail multi-label
   semantics and Graph folder moves are simplified (see
   `docs/phase-6-oauth-sync.md`).
-- **Message bodies, attachments and the reader.** The thread list is implemented
-  in `docs/phase-6-reading.md`; the sanitizer, conversation view and lazy body
-  cache continue Phase 6.
+- **Attachments and conversation actions.** The reader and lazy body cache are
+  implemented in `docs/phase-6-reading.md`; attachment viewing, reply and bulk
+  actions continue Phase 6.
 - **Provider push webhooks.** Gmail Pub/Sub and Microsoft Graph subscription
   renewal will call the same sync service; signature verification and replay
   protection come with those providers.

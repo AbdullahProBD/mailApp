@@ -49,6 +49,7 @@
     "@zxcvbn-ts/language-en": "4.1.2",
     "drizzle-orm": "0.45.4",
     "imapflow": "2.12.2",
+    "mailparser": "3.15.0",
     "next": "16.4.6",
     "nodemailer": "10.6.1",
     "otpauth": "9.6.0",
@@ -57,6 +58,7 @@
     "qrcode": "1.5.4",
     "react": "19.3.1",
     "react-dom": "19.3.1",
+    "sanitize-html": "2.18.2",
     "server-only": "0.0.1",
     "sharp": "0.35.5",
     "zod": "4.6.7"
@@ -79,6 +81,7 @@
     "@types/qrcode": "^1.5.6",
     "@types/react": "19.3.3",
     "@types/react-dom": "19.3.0",
+    "@types/sanitize-html": "2.16.2",
     "@vitest/coverage-v8": "5.1.2",
     "chrome-launcher": "1.2.3",
     "eslint": "10.15.0",

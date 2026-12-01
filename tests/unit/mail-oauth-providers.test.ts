@@ -166,6 +166,10 @@ function gmailMessage(
         { name: "Subject", value: "Hello" },
         { name: "Message-ID", value: `<${id}@example.com>` },
         { name: "References", value: "<root@example.com> <parent@example.com>" },
+        {
+          name: "Authentication-Results",
+          value: "mx.google.com; spf=pass; dkim=pass; dmarc=pass",
+        },
       ],
       parts: [
         { filename: "report.pdf", mimeType: "application/pdf", body: { attachmentId: "a1" } },
@@ -267,6 +271,7 @@ describe("Gmail sync provider", () => {
     expect(first?.from).toEqual({ address: "alice@example.com", name: "Alice Example" });
     expect(first?.to).toHaveLength(2);
     expect(first?.references).toEqual(["<root@example.com>", "<parent@example.com>"]);
+    expect(first?.authenticationResults).toContain("spf=pass");
     expect(first?.receivedAt.toISOString()).toBe("2026-03-01T10:00:00.000Z");
 
     const second = batch.messages[1];
@@ -318,6 +323,33 @@ describe("Gmail sync provider", () => {
 
     expect(batch.messages.map((message) => message.providerMessageId)).toEqual(["m1", "m2"]);
     expect(batch.cursor).toEqual({ historyId: "100", backfillPageToken: "page-2" });
+  });
+
+  it("fetches a full HTML body without exposing attachment data", async () => {
+    const html = Buffer.from("<p>Hello <strong>reader</strong></p>").toString("base64url");
+    const text = Buffer.from("Hello reader").toString("base64url");
+    const { fetchImpl, calls } = scriptedFetch([
+      json({
+        id: "m1",
+        payload: {
+          mimeType: "multipart/alternative",
+          parts: [
+            { mimeType: "text/plain", body: { data: text } },
+            { mimeType: "text/html", body: { data: html } },
+          ],
+        },
+      }),
+    ]);
+    const provider = createGmailProvider(
+      { address: "me@example.com", accessToken: "access" },
+      { fetchImpl },
+    );
+
+    await expect(
+      provider.fetchBody?.({ providerMessageId: "m1", folderProviderId: "INBOX" }),
+    ).resolves.toEqual({ html: "<p>Hello <strong>reader</strong></p>", text: "Hello reader" });
+    expect(calls[0]).toContain("/messages/m1");
+    expect(calls[0]).toContain("format=full");
   });
 
   it("drains a pending queue one page at a time", async () => {
@@ -374,6 +406,10 @@ function graphMessage(id: string, receivedAt: string): Record<string, unknown> {
     flag: { flagStatus: "flagged" },
     hasAttachments: true,
     internetMessageHeaders: [
+      {
+        name: "Authentication-Results",
+        value: "spf=pass smtp.mailfrom=example.com; dkim=pass; dmarc=pass",
+      },
       { name: "References", value: "<root@example.com>" },
       { name: "In-Reply-To", value: "<root@example.com>" },
     ],
@@ -432,6 +468,7 @@ describe("Microsoft Graph sync provider", () => {
       sizeBytes: 1234,
     });
     expect(initial.messages[0]?.references).toEqual(["<root@example.com>"]);
+    expect(initial.messages[0]?.authenticationResults).toContain("dmarc=pass");
     expect(initial.cursor).toMatchObject({
       phase: "backfill",
       nextLink: "https://graph.microsoft.com/v1.0/me/messages?$skiptoken=next",
@@ -471,6 +508,22 @@ describe("Microsoft Graph sync provider", () => {
     );
   });
 
+  it("fetches a Graph HTML body", async () => {
+    const { fetchImpl, calls } = scriptedFetch([
+      json({ body: { contentType: "html", content: "<p>Graph body</p>" } }),
+    ]);
+    const provider = createGraphProvider(
+      { address: "me@example.com", accessToken: "access" },
+      { fetchImpl },
+    );
+
+    await expect(
+      provider.fetchBody?.({ providerMessageId: "g1", folderProviderId: "f-inbox" }),
+    ).resolves.toEqual({ html: "<p>Graph body</p>", text: null });
+    expect(calls[0]).toContain("/me/messages/g1");
+    expect(calls[0]).toContain("$select=body");
+  });
+
   it("runs through the sync service for a Gmail account", async () => {
     const account = await oauthAccount("gmail-service@example.com", {
       accessToken: "valid-access",
@@ -493,6 +546,8 @@ describe("Microsoft Graph sync provider", () => {
       .where(eq(messages.accountId, account.id));
     expect(rows.map((row) => row.providerMessageId).sort()).toEqual(["m1", "m2"]);
     expect(rows.find((row) => row.providerMessageId === "m1")?.subject).toBe("Hello");
+    expect(rows.find((row) => row.providerMessageId === "m1")?.spfResult).toBe("pass");
+    expect(rows.find((row) => row.providerMessageId === "m1")?.dmarcResult).toBe("pass");
   });
 
   it("runs through the sync service for a Microsoft account", async () => {
@@ -524,6 +579,8 @@ describe("Microsoft Graph sync provider", () => {
       .where(eq(messages.accountId, account.id));
     expect(rows).toHaveLength(1);
     expect(rows[0]?.providerMessageId).toBe("g-service");
+    expect(rows[0]?.spfResult).toBe("pass");
+    expect(rows[0]?.dkimResult).toBe("pass");
   });
 
   it("rejects a continuation link outside the Graph host", async () => {

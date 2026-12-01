@@ -511,97 +511,105 @@ function MailboxRow({
 }) {
   const sender = thread.senderName ?? thread.senderAddress;
   return (
-    <li className={cn("px-4 py-3", !thread.isRead && "bg-accent-soft/20")}>
-      <div className="flex items-start gap-3">
-        <span aria-hidden="true" className="mt-0.5 shrink-0">
-          <Avatar name={sender} size="sm" />
-        </span>
-        <div className="min-w-0 flex-1">
-          <div className="flex items-baseline gap-2">
-            <p
-              className={cn(
-                "min-w-0 truncate text-sm",
-                thread.isRead ? "font-medium" : "font-semibold",
-              )}
-              title={sender}
-              dir="auto"
-            >
-              {sender}
-            </p>
-            {thread.messageCount > 1 ? (
-              <span
-                className="shrink-0 rounded-full bg-surface-3 px-1.5 text-2xs text-muted-foreground"
-                aria-label={`${String(thread.messageCount)} messages`}
+    <li>
+      <Link
+        href={`/mail/${thread.id}`}
+        className={cn(
+          "block px-4 py-3 transition-colors hover:bg-surface-2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--ring)]",
+          !thread.isRead && "bg-accent-soft/20",
+        )}
+      >
+        <div className="flex items-start gap-3">
+          <span aria-hidden="true" className="mt-0.5 shrink-0">
+            <Avatar name={sender} size="sm" />
+          </span>
+          <div className="min-w-0 flex-1">
+            <div className="flex items-baseline gap-2">
+              <p
+                className={cn(
+                  "min-w-0 truncate text-sm",
+                  thread.isRead ? "font-medium" : "font-semibold",
+                )}
+                title={sender}
+                dir="auto"
               >
-                {formatCount(thread.messageCount)}
-              </span>
-            ) : null}
-            <time
-              dateTime={thread.receivedIso}
-              title={thread.receivedFullLabel}
-              className="ms-auto shrink-0 text-2xs text-muted-foreground"
-            >
-              {thread.receivedLabel}
-            </time>
-          </div>
-          <div className="mt-0.5 flex items-center gap-1.5">
-            {!thread.isRead ? (
-              <>
-                <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-accent" />
-                <span className="sr-only">Unread.</span>
-              </>
-            ) : null}
-            <p
-              className={cn(
-                "min-w-0 truncate text-sm",
-                thread.isRead ? "text-foreground" : "font-semibold text-foreground",
-              )}
-              title={thread.subject}
-              dir="auto"
-            >
-              {thread.subject}
-            </p>
-            {thread.hasAttachments ? (
-              <>
-                <Icon name="paperclip" size={14} className="shrink-0 text-muted-foreground" />
-                <span className="sr-only">Has attachments.</span>
-              </>
-            ) : null}
-            {thread.isStarred ? (
-              <>
-                <Icon name="star" size={14} className="shrink-0 text-warning" />
-                <span className="sr-only">Starred.</span>
-              </>
-            ) : null}
-            <span className="ms-auto flex shrink-0 items-center gap-1.5">
-              {showAccountName ? (
+                {sender}
+              </p>
+              {thread.messageCount > 1 ? (
                 <span
-                  aria-hidden="true"
-                  className="hidden max-w-24 truncate text-2xs text-muted-foreground sm:inline"
-                  dir="auto"
+                  className="shrink-0 rounded-full bg-surface-3 px-1.5 text-2xs text-muted-foreground"
+                  aria-label={`${String(thread.messageCount)} messages`}
                 >
-                  {thread.accountName}
+                  {formatCount(thread.messageCount)}
                 </span>
               ) : null}
-              <span
-                aria-hidden="true"
-                className="size-2 shrink-0 rounded-full"
-                style={{ backgroundColor: thread.accountColor ?? FALLBACK_ACCOUNT_COLOR }}
-              />
-              <span className="sr-only">{thread.accountName}</span>
-            </span>
+              <time
+                dateTime={thread.receivedIso}
+                title={thread.receivedFullLabel}
+                className="ms-auto shrink-0 text-2xs text-muted-foreground"
+              >
+                {thread.receivedLabel}
+              </time>
+            </div>
+            <div className="mt-0.5 flex items-center gap-1.5">
+              {!thread.isRead ? (
+                <>
+                  <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-accent" />
+                  <span className="sr-only">Unread.</span>
+                </>
+              ) : null}
+              <p
+                className={cn(
+                  "min-w-0 truncate text-sm",
+                  thread.isRead ? "text-foreground" : "font-semibold text-foreground",
+                )}
+                title={thread.subject}
+                dir="auto"
+              >
+                {thread.subject}
+              </p>
+              {thread.hasAttachments ? (
+                <>
+                  <Icon name="paperclip" size={14} className="shrink-0 text-muted-foreground" />
+                  <span className="sr-only">Has attachments.</span>
+                </>
+              ) : null}
+              {thread.isStarred ? (
+                <>
+                  <Icon name="star" size={14} className="shrink-0 text-warning" />
+                  <span className="sr-only">Starred.</span>
+                </>
+              ) : null}
+              <span className="ms-auto flex shrink-0 items-center gap-1.5">
+                {showAccountName ? (
+                  <span
+                    aria-hidden="true"
+                    className="hidden max-w-24 truncate text-2xs text-muted-foreground sm:inline"
+                    dir="auto"
+                  >
+                    {thread.accountName}
+                  </span>
+                ) : null}
+                <span
+                  aria-hidden="true"
+                  className="size-2 shrink-0 rounded-full"
+                  style={{ backgroundColor: thread.accountColor ?? FALLBACK_ACCOUNT_COLOR }}
+                />
+                <span className="sr-only">{thread.accountName}</span>
+              </span>
+            </div>
+            {thread.snippet ? (
+              <p
+                className="mt-0.5 line-clamp-1 text-xs text-muted-foreground"
+                title={thread.snippet}
+                dir="auto"
+              >
+                {thread.snippet}
+              </p>
+            ) : null}
           </div>
-          {thread.snippet ? (
-            <p
-              className="mt-0.5 line-clamp-1 text-xs text-muted-foreground"
-              title={thread.snippet}
-              dir="auto"
-            >
-              {thread.snippet}
-            </p>
-          ) : null}
         </div>
-      </div>
+      </Link>
     </li>
   );
 }

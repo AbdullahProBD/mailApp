@@ -5,6 +5,7 @@ import {
   getProviderPreset,
   guessProviderForAddress,
 } from "@/lib/mail/providers";
+import { __test as imapTest } from "@/server/services/mail-sync/imap.provider";
 
 describe("mail provider presets", () => {
   it("offers the documented provider set plus custom IMAP", () => {
@@ -38,5 +39,16 @@ describe("mail provider presets", () => {
     expect(getProviderPreset("yahoo")?.auth).toBe("imap");
     expect(getProviderPreset("gmail")?.auth).toBe("oauth");
     expect(getProviderPreset("missing")).toBeUndefined();
+  });
+
+  it("unfolds the Authentication-Results header from IMAP", () => {
+    const header = Buffer.from(
+      "Authentication-Results: mx.example;\r\n\tspf=pass smtp.mailfrom=example.com;\r\n\tdkim=pass\r\n",
+      "utf8",
+    );
+    expect(imapTest.headerValue(header, "Authentication-Results")).toBe(
+      "mx.example; spf=pass smtp.mailfrom=example.com; dkim=pass",
+    );
+    expect(imapTest.headerValue(header, "Received")).toBeNull();
   });
 });

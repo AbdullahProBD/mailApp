@@ -5,6 +5,7 @@ import { z } from "zod";
 
 import {
   INITIAL_SYNC_DAYS,
+  MAX_BODY_CHARS,
   SyncProviderError,
   type MailFolderKind,
   type MailSyncProvider,
@@ -26,6 +27,7 @@ const METADATA_HEADERS = [
   "In-Reply-To",
   "References",
   "Date",
+  "Authentication-Results",
 ] as const;
 
 const profileSchema = z.object({
@@ -66,7 +68,10 @@ const historySchema = z.object({
 interface GmailPart {
   filename?: string | null | undefined;
   mimeType?: string | null | undefined;
-  body?: { attachmentId?: string | null | undefined } | null | undefined;
+  body?:
+    | { attachmentId?: string | null | undefined; data?: string | null | undefined }
+    | null
+    | undefined;
   parts?: GmailPart[] | undefined;
 }
 
@@ -74,7 +79,7 @@ const partSchema: z.ZodType<GmailPart> = z.lazy(() =>
   z.object({
     filename: z.string().nullish(),
     mimeType: z.string().nullish(),
-    body: z.object({ attachmentId: z.string().nullish() }).nullish(),
+    body: z.object({ attachmentId: z.string().nullish(), data: z.string().nullish() }).nullish(),
     parts: z.array(partSchema).optional(),
   }),
 );
@@ -88,7 +93,7 @@ const messageSchema = z.object({
   payload: z
     .object({
       filename: z.string().nullish(),
-      body: z.object({ attachmentId: z.string().nullish() }).nullish(),
+      body: z.object({ attachmentId: z.string().nullish(), data: z.string().nullish() }).nullish(),
       headers: z.array(z.object({ name: z.string(), value: z.string() })).optional(),
       parts: z.array(partSchema).optional(),
     })
@@ -168,7 +173,10 @@ function foldersFromLabels(labels: readonly GmailLabel[]): SyncFolder[] {
 function headerMap(message: GmailMessage): Map<string, string> {
   const map = new Map<string, string>();
   for (const header of message.payload?.headers ?? []) {
-    map.set(header.name.toLowerCase(), header.value);
+    const name = header.name.toLowerCase();
+    // Providers add their own headers at the top; keep the first value so a
+    // forged duplicate inside the message cannot replace it.
+    if (!map.has(name)) map.set(name, header.value);
   }
   return map;
 }
@@ -240,6 +248,7 @@ function mapMessage(
     providerMessageId: message.id,
     folderProviderId,
     messageIdHeader: headers.get("message-id") ?? null,
+    authenticationResults: headers.get("authentication-results") ?? null,
     inReplyTo: headers.get("in-reply-to") ?? null,
     references: splitReferences(headers.get("references") ?? null),
     from,
@@ -255,6 +264,40 @@ function mapMessage(
     isDraft: labelIds.includes("DRAFT"),
     hasAttachments: hasAttachments(message),
   };
+}
+
+function decodeGmailBody(data: string | null | undefined): string | null {
+  if (!data) return null;
+  if (data.length > MAX_BODY_CHARS * 2) return null;
+  try {
+    const decoded = Buffer.from(data, "base64url").toString("utf8");
+    return decoded.length <= MAX_BODY_CHARS ? decoded : null;
+  } catch {
+    return null;
+  }
+}
+
+function collectGmailBody(
+  part: GmailPart | null | undefined,
+  result: { html: string | null; text: string | null },
+): void {
+  if (!part || part.filename) return;
+  const mimeType = part.mimeType?.toLowerCase();
+  if (!part.body?.attachmentId) {
+    if (mimeType === "text/html") result.html ??= decodeGmailBody(part.body?.data);
+    if (mimeType === "text/plain") result.text ??= decodeGmailBody(part.body?.data);
+  }
+  for (const child of part.parts ?? []) collectGmailBody(child, result);
+}
+
+/** Exported for tests: prefers the HTML alternative, falls back to text. */
+export function gmailBodyFromMessage(message: GmailMessage): {
+  html: string | null;
+  text: string | null;
+} {
+  const result: { html: string | null; text: string | null } = { html: null, text: null };
+  collectGmailBody(message.payload ?? undefined, result);
+  return result;
 }
 
 async function gmailRequest<T>(
@@ -531,8 +574,24 @@ export function createGmailProvider(
 
       return { folders, messages, cursor: { ...nextCursor } };
     },
+    async fetchBody(target) {
+      const message = await gmailRequest(
+        `messages/${encodeURIComponent(target.providerMessageId)}`,
+        { format: "full" },
+        messageSchema,
+        account.accessToken,
+        fetchImpl,
+      );
+      return gmailBodyFromMessage(message);
+    },
   };
 }
 
 /** Exported for tests without network access. */
-export const __test = { mapMessage, parseAddressList, splitReferences, foldersFromLabels };
+export const __test = {
+  mapMessage,
+  parseAddressList,
+  splitReferences,
+  foldersFromLabels,
+  gmailBodyFromMessage,
+};

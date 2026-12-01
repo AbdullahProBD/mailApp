@@ -13,20 +13,29 @@ schedulers usually send `POST`.
 
 ## What a tick does
 
-1. Selects accounts whose configured interval has elapsed, oldest sync first.
-2. Skips `needs_reauth` and `disconnected` accounts, accounts with a live sync
+1. Deletes expired encrypted reader-body cache rows in bounded index-backed work.
+2. Selects accounts whose configured interval has elapsed, oldest sync first.
+3. Skips `needs_reauth` and `disconnected` accounts, accounts with a live sync
    lease, and accounts inside failure backoff.
-3. Runs each sync through the normal `syncMailAccount` service, so the database
+4. Runs each sync through the normal `syncMailAccount` service, so the database
    lease, friendly errors and 5 → 60 minute backoff apply exactly as they do for
    the **Sync now** button.
-4. Processes at most **5 accounts** per tick and stops opening new syncs after
+5. Processes at most **5 accounts** per tick and stops opening new syncs after
    **45 seconds**, leaving room inside the route's 60-second limit. Remaining due
    accounts are picked up by the next tick.
 
 The response is intentionally small:
 
 ```json
-{ "ok": true, "considered": 3, "attempted": 3, "succeeded": 2, "failed": 1, "skipped": 0 }
+{
+  "ok": true,
+  "considered": 3,
+  "attempted": 3,
+  "succeeded": 2,
+  "failed": 1,
+  "skipped": 0,
+  "expiredBodies": 0
+}
 ```
 
 It never includes addresses, provider text or credentials. A failed sync has
@@ -78,7 +87,7 @@ the secret in the scheduler's secret store, not in SQL or source control.
 - `skipped > 0` means the 45-second budget or the five-account limit was reached.
   Increase the trigger frequency rather than raising the tick limits without
   checking the deployment's function timeout.
-- Apply migrations `0019` and `0020` before enabling the scheduler.
+- Apply migrations `0019`, `0020` and `0021` before enabling the scheduler.
 
 ## Deferred
 
