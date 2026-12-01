@@ -101,8 +101,8 @@ opened after its cache expires.
 
 ## Not yet implemented
 
-- IMAP-side flag changes, moves and expunges; Gmail and Graph are reconciled as
-  described above.
+- IMAP servers without QRESYNC/CONDSTORE do not report flag changes, moves or
+  expunges; Gmail and Graph are reconciled as described above.
 - Gmail multi-label folders, label colours and a synthetic All Mail folder.
 - Gmail send/thread ids and Graph conversation ids as explicit thread keys.
 - Gmail Pub/Sub and Graph subscription webhooks.

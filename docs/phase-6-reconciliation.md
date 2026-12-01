@@ -1,8 +1,9 @@
 # Phase 6 — Provider change reconciliation
 
-Status: Gmail history and Microsoft Graph delta tracking now reflect read and
-star changes, folder moves and permanent deletions made outside MailApp. IMAP
-still reconciles only new UIDs, and provider storage quotas are not collected.
+Status: Gmail history and Microsoft Graph delta tracking reflect read and star
+changes, folder moves and permanent deletions made outside MailApp. IMAP uses
+QRESYNC for flag changes and expunges when the server supports it. Provider
+storage quotas are not collected.
 
 ## Why it exists
 
@@ -18,6 +19,7 @@ tombstone list, and both OAuth providers use their native change feeds.
 
 ```ts
 removedMessageIds?: string[];
+resetFolderProviderIds?: string[];
 ```
 
 - A provider only lists an id when it can no longer observe the message.
@@ -25,12 +27,16 @@ removedMessageIds?: string[];
   provider re-fetches the id and returns it in `messages` with its new folder.
 - If an id appears in both lists, the upsert wins; the latest known state is
   kept.
-- `SyncResultSummary.removed` reports how many local rows were actually deleted.
+- A reset folder means the provider identity changed (IMAP UIDVALIDITY). Every
+  local message in that folder is deleted before the batch is applied, because
+  old ids can no longer be trusted.
+- `SyncResultSummary.removed` reports how many local rows were actually deleted,
+  including reset-folder rows.
 
 `persistSyncBatch` applies one batch under the per-account sync lease:
 
-1. Deletes tombstoned messages in chunks of 500; cached bodies and labels
-   cascade with each message.
+1. Deletes messages in reset folders, then tombstoned messages in chunks of
+   500; cached bodies and labels cascade with each message.
 2. Upserts messages and threads.
 3. Deletes threads with no remaining messages, including any pending undo rows
    that pointed at the empty thread.
@@ -88,11 +94,25 @@ Incremental sync now uses message delta queries per folder:
 
 ## IMAP
 
-IMAP still reconciles only new UIDs in INBOX. Flag changes, moves and expunges
-made by another client are not reflected until the message is fetched or the
-folder is resynced. The provider does not have a reliable, bounded way to
-enumerate expunges on servers without QRESYNC/CONDSTORE, so this remains a
-documented gap rather than a heuristic that could delete valid mail.
+The IMAP provider now persists `UIDVALIDITY` and the mailbox `HIGHESTMODSEQ`,
+and reopens INBOX with QRESYNC when both are available:
+
+- Flag changes reported during `SELECT` are queued as UIDs, re-fetched with
+  headers/flags, and upserted. This reflects read, starred, flagged and draft
+  changes made by another client.
+- `VANISHED` responses become tombstones. Only reports with a UID are trusted;
+  a plain sequence-number expunge is ignored rather than guessed.
+- UIDVALIDITY changes clear the queued changes and return
+  `resetFolderProviderIds: ["INBOX"]`, so persistence clears the stale folder
+  before the 30-day window is re-synced.
+- Changed UIDs and expunges use bounded cursor queues when one run's fetch
+  budget is exhausted.
+- Servers without QRESYNC/CONDSTORE keep the previous new-UID-only behaviour;
+  no speculative deletion is attempted.
+
+Moves out of INBOX appear as VANISHED because the provider currently syncs only
+INBOX. That is correct for the synced set: the message leaves the locally
+mirrored folder. Moves into INBOX arrive as new UIDs.
 
 ## Limitations
 
@@ -106,6 +126,8 @@ documented gap rather than a heuristic that could delete valid mail.
   other than the ones the 30-day backfill covers.
 - Gmail multi-label semantics are still one folder per message, so a message in
   two user labels appears under the first label only.
+- IMAP without QRESYNC/CONDSTORE still reflects only new UIDs; flag changes and
+  expunges made elsewhere wait for a later fetch or resync.
 - Undo records for a thread removed by a provider-side deletion cascade with
   the thread.
 
@@ -115,6 +137,8 @@ documented gap rather than a heuristic that could delete valid mail.
   tombstones, and removal-queue draining.
 - Graph delta setup, updates, `@removed` tombstones, still-existing moves,
   410 link recovery and pending-removal draining.
-- Repository tombstones, upsert-over-removal precedence, empty-thread cleanup
-  and aggregate recomputation.
+- IMAP first-sync cursor, QRESYNC flag/expunge handling, UIDVALIDITY reset,
+  pending flag queues and no-modseq fallback with a scripted client.
+- Repository tombstones, reset folders, upsert-over-removal precedence,
+  empty-thread cleanup and aggregate recomputation.
 - Sync-service removal counts and stored rows.

@@ -155,6 +155,53 @@ describe("mail sync service", () => {
     expect(rows.map((row) => row.providerMessageId)).toEqual(["r2"]);
   });
 
+  it("clears a reset folder through the sync service", async () => {
+    const account = await createMailAccount(
+      {
+        providerType: "imap",
+        address: "service-reset@example.com",
+        displayName: "Service reset",
+        credentials: { user: "service-reset@example.com", password: "super-secret" },
+      },
+      database.db,
+    );
+
+    let run = 0;
+    const provider: MailSyncProvider = {
+      providerId: "test",
+      sync() {
+        run += 1;
+        return Promise.resolve(
+          run === 1
+            ? {
+                folders,
+                messages: [message("old")],
+                cursor: { uidValidity: 1, highestUid: 1 },
+              }
+            : {
+                folders,
+                messages: [message("new")],
+                resetFolderProviderIds: ["INBOX"],
+                cursor: { uidValidity: 2, highestUid: 1 },
+              },
+        );
+      },
+    };
+    const now = new Date("2026-03-03T09:00:00Z");
+
+    await syncMailAccount(account.id, { provider, now, db: database.db });
+    const second = await syncMailAccount(account.id, { provider, now, db: database.db });
+    expect(second.ok).toBe(true);
+    if (!second.ok) return;
+    expect(second.summary.removed).toBe(1);
+
+    const rows = await database.db
+      .select()
+      .from(messages)
+      .where(eq(messages.accountId, account.id));
+    expect(rows.map((row) => row.providerMessageId)).toEqual(["new"]);
+  });
+
   it("marks an OAuth account without stored tokens as needing reconnection", async () => {
     const account = await createMailAccount(
       {

@@ -223,6 +223,8 @@ export interface SyncBatchPersistence {
   messages: readonly SyncMessage[];
   /** Provider ids that must be deleted locally unless they are also in `messages`. */
   removedMessageIds: readonly string[];
+  /** Provider folder ids whose local messages must be discarded first. */
+  resetFolderProviderIds?: readonly string[];
 }
 
 export interface SyncPersistenceResult {
@@ -251,11 +253,26 @@ export async function persistSyncBatch(
         .filter((id) => id.length > 0 && id.length <= 900 && !upsertedIds.has(id)),
     ),
   ];
-  if (batch.messages.length === 0 && removals.length === 0) {
+  const resetFolderIds = [
+    ...new Set(
+      (batch.resetFolderProviderIds ?? [])
+        .map((providerId) => folderIds.get(providerId))
+        .filter((id): id is string => Boolean(id)),
+    ),
+  ];
+  if (batch.messages.length === 0 && removals.length === 0 && resetFolderIds.length === 0) {
     return { written: 0, removed: 0 };
   }
 
   let removed = 0;
+  if (resetFolderIds.length > 0) {
+    const rows = await db
+      .delete(messages)
+      .where(and(eq(messages.accountId, accountId), inArray(messages.folderId, resetFolderIds)))
+      .returning({ id: messages.id });
+    removed += rows.length;
+  }
+
   for (let start = 0; start < removals.length; start += REMOVAL_CHUNK) {
     const chunk = removals.slice(start, start + REMOVAL_CHUNK);
     const rows = await db

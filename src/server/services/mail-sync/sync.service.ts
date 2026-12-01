@@ -165,7 +165,11 @@ export async function syncMailAccount(
     const folderIds = await upsertSyncFolders(accountId, batch.folders, db);
     const persisted = await persistSyncBatch(
       accountId,
-      { messages: batch.messages, removedMessageIds: batch.removedMessageIds ?? [] },
+      {
+        messages: batch.messages,
+        removedMessageIds: batch.removedMessageIds ?? [],
+        resetFolderProviderIds: batch.resetFolderProviderIds ?? [],
+      },
       folderIds,
       db,
     );

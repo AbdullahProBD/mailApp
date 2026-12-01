@@ -2,6 +2,7 @@ import "server-only";
 
 import { ImapFlow, type ListResponse } from "imapflow";
 import { simpleParser } from "mailparser";
+import { z } from "zod";
 
 import { getProviderPreset } from "@/lib/mail/providers";
 import {
@@ -173,18 +174,43 @@ export function folderKind(path: string, specialUse?: string | null): MailFolder
 }
 
 interface ImapCursor {
-  highestUid?: number;
-  oldestPendingUid?: number;
+  highestUid?: number | undefined;
+  oldestPendingUid?: number | undefined;
+  /** UIDVALIDITY of the INBOX the cursor belongs to. */
+  uidValidity?: number | undefined;
+  /** HIGHESTMODSEQ at the end of the previous run, for QRESYNC. */
+  highestModseq?: string | undefined;
+  /** Flag changes reported by QRESYNC that did not fit in one run. */
+  pendingFlagUids?: number[] | undefined;
+  /** QRESYNC expunges that did not fit in one run. */
+  pendingRemovedUids?: number[] | undefined;
 }
 
+const cursorSchema = z.object({
+  highestUid: z.int().min(0).max(4_294_967_295).optional(),
+  oldestPendingUid: z.int().min(1).max(4_294_967_295).optional(),
+  uidValidity: z.int().min(0).max(4_294_967_295).optional(),
+  highestModseq: z.string().regex(/^\d+$/u).max(30).optional(),
+  pendingFlagUids: z.array(z.int().min(1).max(4_294_967_295)).max(2000).optional(),
+  pendingRemovedUids: z.array(z.int().min(1).max(4_294_967_295)).max(2000).optional(),
+});
+
 function readCursor(value: Record<string, unknown>): ImapCursor {
-  const highestUid = typeof value.highestUid === "number" ? value.highestUid : undefined;
-  const oldestPendingUid =
-    typeof value.oldestPendingUid === "number" ? value.oldestPendingUid : undefined;
-  const cursor: ImapCursor = {};
-  if (highestUid !== undefined) cursor.highestUid = highestUid;
-  if (oldestPendingUid !== undefined) cursor.oldestPendingUid = oldestPendingUid;
-  return cursor;
+  const parsed = cursorSchema.safeParse(value);
+  return parsed.success ? parsed.data : {};
+}
+
+const MAX_PENDING_UIDS = 2000;
+
+export type ImapClientFactory = (
+  server: { host: string; port: number; secure: boolean },
+  user: string,
+  password: string,
+) => ImapFlow;
+
+export interface ImapProviderOptions {
+  /** Test seam; production always creates a real ImapFlow client. */
+  clientFactory?: ImapClientFactory;
 }
 
 function mapMessage(message: FetchedMessage, folderId: string): SyncMessage | null {
@@ -243,7 +269,12 @@ function syncFoldersFromMailboxes(mailboxes: Iterable<ListResponse>): SyncFolder
  * Generic IMAP provider. It syncs INBOX headers newest-first, then backfills
  * older UIDs in bounded chunks, so a single invocation always stays small.
  */
-export function createImapProvider(account: ImapProviderAccount): MailSyncProvider {
+export function createImapProvider(
+  account: ImapProviderAccount,
+  options: ImapProviderOptions = {},
+): MailSyncProvider {
+  const createClient = options.clientFactory ?? createImapClient;
+
   return {
     providerId: "imap",
     async sync(input: SyncInput): Promise<SyncBatch> {
@@ -261,7 +292,18 @@ export function createImapProvider(account: ImapProviderAccount): MailSyncProvid
       }
       const server = resolveServer(account, credentials);
 
-      const client = createImapClient(server, user, password);
+      const client = createClient(server, user, password);
+      const changedByQresync = new Set<number>();
+      const expungedByQresync = new Set<number>();
+
+      // QRESYNC reports changes during SELECT, so the listeners must exist
+      // before mailboxOpen resolves.
+      client.on("flags", (event) => {
+        if (event.uid) changedByQresync.add(event.uid);
+      });
+      client.on("expunge", (event) => {
+        if (event.vanished && event.uid) expungedByQresync.add(event.uid);
+      });
 
       try {
         await client.connect();
@@ -270,11 +312,31 @@ export function createImapProvider(account: ImapProviderAccount): MailSyncProvid
         const inbox = syncFolders.find((folder) => folder.kind === "inbox");
         if (!inbox) throw new Error("The server did not expose an INBOX.");
 
-        await client.mailboxOpen(inbox.providerId);
-        const mailbox = client.mailbox;
-        const uidNext = typeof mailbox === "object" ? mailbox.uidNext : null;
         const cursor = readCursor(input.cursor);
-        const initial = cursor.highestUid === undefined;
+        const mailbox = await client.mailboxOpen(
+          inbox.providerId,
+          cursor.uidValidity !== undefined && cursor.highestModseq
+            ? { changedSince: cursor.highestModseq, uidValidity: cursor.uidValidity }
+            : undefined,
+        );
+        const uidValidity = Number(mailbox.uidValidity);
+        const sameValidity = cursor.uidValidity !== undefined && cursor.uidValidity === uidValidity;
+        const resetFolder = cursor.uidValidity !== undefined && !sameValidity;
+        const initial = !sameValidity || cursor.highestUid === undefined;
+        const uidNext = mailbox.uidNext;
+
+        // A UIDVALIDITY change invalidates every stored UID: discard queued
+        // changes and ask persistence to clear the folder before resyncing.
+        const removedQueue = sameValidity
+          ? [...new Set([...(cursor.pendingRemovedUids ?? []), ...expungedByQresync])]
+          : [];
+        const selectedRemovals = removedQueue.slice(0, MAX_PENDING_UIDS);
+        const remainingRemovals = removedQueue.slice(MAX_PENDING_UIDS);
+        const selectedRemovalSet = new Set(selectedRemovals);
+
+        const flagQueue = (
+          sameValidity ? [...new Set([...(cursor.pendingFlagUids ?? []), ...changedByQresync])] : []
+        ).filter((uid) => !selectedRemovalSet.has(uid));
 
         const newUidsRaw = initial
           ? await client.search(
@@ -286,26 +348,36 @@ export function createImapProvider(account: ImapProviderAccount): MailSyncProvid
               { uid: true },
             );
         const newUids = (newUidsRaw || []).slice().sort((left, right) => left - right);
+        const newUidSet = new Set(newUids);
 
-        let selected = newUids.slice(-input.limit);
-        let oldestPending = cursor.oldestPendingUid;
-        if (initial && newUids.length > selected.length) {
-          const remaining = newUids.slice(0, newUids.length - selected.length);
+        const selectedNew = newUids.slice(-input.limit);
+        let oldestPending = initial ? undefined : cursor.oldestPendingUid;
+        if (initial && newUids.length > selectedNew.length) {
+          const remaining = newUids.slice(0, newUids.length - selectedNew.length);
           oldestPending = Math.min(...remaining);
         }
 
-        const capacity = input.limit - selected.length;
+        let capacity = input.limit - selectedNew.length;
+        const selectedFlagUids = flagQueue.filter((uid) => !newUidSet.has(uid)).slice(0, capacity);
+        const selectedFlagSet = new Set(selectedFlagUids);
+        const remainingFlags = flagQueue.filter(
+          (uid) => !newUidSet.has(uid) && !selectedFlagSet.has(uid),
+        );
+        capacity -= selectedFlagUids.length;
+
+        let selectedBackfill: number[] = [];
         if (capacity > 0 && oldestPending !== undefined && oldestPending > 1) {
           const olderRaw = await client.search(
             { uid: `1:${String(oldestPending)}` },
             { uid: true },
           );
           const older = (olderRaw || []).slice().sort((left, right) => left - right);
-          const take = older.slice(-capacity);
-          selected = [...take, ...selected];
-          oldestPending = older.length > take.length ? Math.min(...take) - 1 : undefined;
+          selectedBackfill = older.slice(-capacity);
+          oldestPending =
+            older.length > selectedBackfill.length ? Math.min(...selectedBackfill) - 1 : undefined;
         }
 
+        const selected = [...selectedBackfill, ...selectedFlagUids, ...selectedNew];
         const syncMessages: SyncMessage[] = [];
         const chunkSize = 100;
         for (let start = 0; start < selected.length; start += chunkSize) {
@@ -328,15 +400,38 @@ export function createImapProvider(account: ImapProviderAccount): MailSyncProvid
           }
         }
 
-        const highestUid = Math.max(cursor.highestUid ?? 0, ...newUids, ...selected);
+        const highestUid = Math.max(
+          initial ? 0 : (cursor.highestUid ?? 0),
+          ...newUids,
+          ...selectedFlagUids,
+          ...selectedBackfill,
+        );
         const nextCursor: Record<string, unknown> = {
           highestUid,
+          uidValidity,
           lastSyncedAt: input.now.toISOString(),
-          uidNext: uidNext ?? highestUid + 1,
+          uidNext,
         };
+        if (mailbox.highestModseq !== undefined && !mailbox.noModseq) {
+          nextCursor.highestModseq = mailbox.highestModseq.toString();
+        }
         if (oldestPending !== undefined) nextCursor.oldestPendingUid = oldestPending;
+        if (remainingFlags.length > 0) {
+          nextCursor.pendingFlagUids = remainingFlags.slice(0, MAX_PENDING_UIDS);
+        }
+        if (remainingRemovals.length > 0) {
+          nextCursor.pendingRemovedUids = remainingRemovals.slice(0, MAX_PENDING_UIDS);
+        }
 
-        return { folders: syncFolders, messages: syncMessages, cursor: nextCursor };
+        return {
+          folders: syncFolders,
+          messages: syncMessages,
+          ...(selectedRemovals.length > 0
+            ? { removedMessageIds: selectedRemovals.map(String) }
+            : {}),
+          ...(resetFolder ? { resetFolderProviderIds: [inbox.providerId] } : {}),
+          cursor: nextCursor,
+        };
       } finally {
         await client.logout().catch(() => undefined);
       }
@@ -363,7 +458,7 @@ export function createImapProvider(account: ImapProviderAccount): MailSyncProvid
       }
 
       const server = resolveServer(account, credentials);
-      const client = createImapClient(server, user, password);
+      const client = createClient(server, user, password);
       try {
         await client.connect();
         await client.mailboxOpen(target.folderProviderId);
@@ -417,7 +512,7 @@ export function createImapProvider(account: ImapProviderAccount): MailSyncProvid
       }
 
       const server = resolveServer(account, credentials);
-      const client = createImapClient(server, user, password);
+      const client = createClient(server, user, password);
       try {
         await client.connect();
         await client.mailboxOpen(target.folderProviderId);

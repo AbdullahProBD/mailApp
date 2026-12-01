@@ -18,6 +18,9 @@ follow.
     sent, drafts, archive, spam, trash and custom, plus nested parent links.
   - INBOX header sync: the newest 30 days first, capped per run, then older UIDs
     backfilled in bounded chunks. New mail arrives by UID cursor.
+  - QRESYNC tracking of `UIDVALIDITY` and `HIGHESTMODSEQ`: flag changes are
+    re-fetched, `VANISHED` UIDs become tombstones, and a UIDVALIDITY change
+    clears and resyncs INBOX. Servers without QRESYNC keep new-UID sync.
   - Envelope, flags, size and attachment detection; credentials never appear in
     errors or responses.
 - **Sync state** (`mail_sync_state`, migration `0019_mail_sync_state.sql`):
@@ -56,10 +59,9 @@ follow.
 
 ## Not yet implemented
 
-- **IMAP provider-side changes.** INBOX still reconciles only new UIDs. Flag
-  changes, moves and expunges made by another client are not reflected until the
-  message is fetched again. Gmail and Graph are covered by
-  `docs/phase-6-reconciliation.md`.
+- **IMAP servers without QRESYNC.** INBOX reflects only new UIDs there; flag
+  changes, moves and expunges wait for a later fetch or resync. Gmail, Graph and
+  QRESYNC-capable IMAP are covered by `docs/phase-6-reconciliation.md`.
 - **Attachments.** The reader and lazy body cache are implemented in
   `docs/phase-6-reading.md`; attachment viewing and compose actions continue
   Phase 6. Conversation actions are implemented in
@@ -85,3 +87,5 @@ follow.
   provider selection.
 - Gmail history label/delete handling and Graph delta moves, tombstones and
   expired links.
+- IMAP QRESYNC flags/expunges, UIDVALIDITY reset and pending queues with a
+  scripted client.
