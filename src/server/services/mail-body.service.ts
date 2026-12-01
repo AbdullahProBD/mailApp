@@ -86,10 +86,15 @@ function summaryFor(message: ReaderMessage): AuthenticationSummary {
   };
 }
 
-async function loadBody(
+/**
+ * Loads the raw (unsanitised) body for a synced message, using the encrypted
+ * cache first and the account's provider on a miss. The reader and the reply
+ * composer share this path so a body fetched by either is cached once.
+ */
+export async function loadRawMessageBody(
   message: ReaderMessage,
   options: ReaderBodyOptions,
-  db: DbExecutor,
+  db: DbExecutor = getDb(),
 ): Promise<{ html: string | null; text: string | null }> {
   const now = options.now ?? new Date();
   const cached = await getMessageBody(message.id, now, db);
@@ -154,7 +159,7 @@ export async function getReaderBody(
   const [profile, senderAllowed, body] = await Promise.all([
     getOwnerProfile(db),
     isSenderImageAllowed(message.fromAddress, db),
-    loadBody(message, options, db),
+    loadRawMessageBody(message, options, db),
   ]);
 
   const authentication = summaryFor(message);
