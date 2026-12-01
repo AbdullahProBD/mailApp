@@ -206,6 +206,15 @@ export async function isSenderImageAllowed(
   return rows.length > 0;
 }
 
+/** Every sender whose remote images load automatically, sorted for display. */
+export async function listSenderImageAllowlist(db: DbExecutor = getDb()): Promise<string[]> {
+  const rows = await db
+    .select({ address: senderImageAllowlist.address })
+    .from(senderImageAllowlist)
+    .orderBy(asc(senderImageAllowlist.address));
+  return rows.map((row) => row.address);
+}
+
 export async function allowSenderImages(address: string, db: DbExecutor = getDb()): Promise<void> {
   await db
     .insert(senderImageAllowlist)

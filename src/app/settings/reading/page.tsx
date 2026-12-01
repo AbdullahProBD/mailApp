@@ -5,6 +5,8 @@ import { redirect } from "next/navigation";
 import { getOwner } from "@/server/services/auth.service";
 import { SettingsNav } from "../settings-nav";
 import { ReadingSettingsForm } from "./reading-settings";
+import { SenderImagePermissions } from "./sender-image-permissions";
+import { listSenderImageAllowlist } from "@/server/repositories/reader.repository";
 
 export const dynamic = "force-dynamic";
 export const metadata: Metadata = { title: "Reading settings" };
@@ -14,6 +16,7 @@ export default async function ReadingSettingsPage() {
   if (!authenticated) redirect("/login");
 
   const { owner } = authenticated;
+  const allowedSenders = await listSenderImageAllowlist();
 
   return (
     <main className="min-h-full bg-surface-2 px-6 py-12 text-foreground">
@@ -38,6 +41,9 @@ export default async function ReadingSettingsPage() {
               readingPanePosition: owner.readingPanePosition,
             }}
           />
+        </div>
+        <div className="mt-6">
+          <SenderImagePermissions initial={allowedSenders} />
         </div>
       </div>
     </main>
