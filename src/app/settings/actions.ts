@@ -22,6 +22,7 @@ import {
 } from "@/lib/settings/shortcuts";
 import { appendAuditEntry } from "@/server/repositories/audit-log.repository";
 import { updateOwnerProfile } from "@/server/repositories/owner-profile.repository";
+import { disallowSenderImages } from "@/server/repositories/reader.repository";
 import { SENDER_PROVIDER_KINDS } from "@/server/repositories/mail-sender-providers.repository";
 import {
   beginOwnerStepUp,
@@ -251,6 +252,26 @@ export async function updateReadingSettingsAction(input: unknown) {
     actor: "owner",
     targetType: "owner_profile",
     targetId: authenticated.owner.id,
+  });
+  revalidatePath("/settings/reading");
+  return { ok: true as const };
+}
+
+/** Removes one sender from the remote-image allowlist. */
+export async function revokeSenderImagesAction(input: unknown) {
+  if (!(await validateMutation())) return { ok: false as const, error: "invalid" as const };
+  const parsed = z.object({ address: z.email().max(320) }).safeParse(input);
+  if (!parsed.success) return { ok: false as const, error: "invalid" as const };
+
+  const authenticated = await getOwner();
+  if (!authenticated) return { ok: false as const, error: "unauthorized" as const };
+
+  await disallowSenderImages(parsed.data.address);
+  await appendAuditEntry({
+    action: "settings.images.revoked",
+    actor: "owner",
+    targetType: "sender_image_allowlist",
+    metadata: { address: parsed.data.address.toLowerCase() },
   });
   revalidatePath("/settings/reading");
   return { ok: true as const };

@@ -65,10 +65,10 @@ saved searches and provider push events still follow. Action details are in
 - **Remote images** are blocked by default. Every image is rewritten to a signed
   same-origin proxy path; the reader offers **Load images** for this view and
   **Always from this sender**. The allowlist is stored in
-  `sender_image_allowlist` (migration `0021`). The proxy only accepts raster
-  content types (not SVG), re-resolves every redirect hop, rejects private,
-  loopback, link-local and credential-bearing URLs, and streams with an 8 MB
-  cap.
+  `sender_image_allowlist` (migration `0021`); Settings → Reading lists allowed
+  senders and can revoke each one. The proxy only accepts raster content types
+  (not SVG), re-resolves every redirect hop, rejects private, loopback,
+  link-local and credential-bearing URLs, and streams with an 8 MB cap.
 - **Links** are rewritten to `/mail/link` with a signed, 24-hour token that binds
   the destination to the message and expiry. The confirmation page shows the
   true URL, warns about plain HTTP, numeric hosts, punycode/mixed-script domains,

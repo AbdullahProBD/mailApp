@@ -6,7 +6,11 @@ import type { MailSyncProvider } from "@/lib/mail/sync";
 import { SyncProviderError } from "@/lib/mail/sync";
 import { createMailAccount } from "@/server/repositories/mail-accounts.repository";
 import { getMessageBody, upsertMessageBody } from "@/server/repositories/message-bodies.repository";
-import { allowSenderImages, disallowSenderImages } from "@/server/repositories/reader.repository";
+import {
+  allowSenderImages,
+  disallowSenderImages,
+  listSenderImageAllowlist,
+} from "@/server/repositories/reader.repository";
 import {
   cleanupExpiredMessageBodies,
   getReaderBody,
@@ -197,6 +201,22 @@ describe("reader body service", () => {
     });
     expect(blockedAgain.senderAllowed).toBe(false);
     expect(blockedAgain.allowImages).toBe(false);
+  });
+
+  it("lists allowed senders in normalized address order", async () => {
+    await allowSenderImages("ZZ-Images@Example.COM", database.db);
+    await allowSenderImages("aa-images@example.com", database.db);
+
+    const senders = await listSenderImageAllowlist(database.db);
+    const aa = senders.indexOf("aa-images@example.com");
+    const zz = senders.indexOf("zz-images@example.com");
+    expect(aa).toBeGreaterThanOrEqual(0);
+    expect(zz).toBeGreaterThan(aa);
+    expect(senders).toEqual([...senders].sort());
+    expect(senders).not.toContain("ZZ-Images@Example.COM");
+
+    await disallowSenderImages("zz-images@example.com", database.db);
+    await disallowSenderImages("aa-images@example.com", database.db);
   });
 
   it("maps a provider authentication failure to a safe error", async () => {
