@@ -1,10 +1,10 @@
 # Phase 7 — Compose: workspace, drafts and the send pipeline
 
 Status: the composer workspace, TipTap body, recipient tokens, autosaved local
-drafts, templates, signatures, reply headers, sanitized multipart MIME and
-provider delivery for Gmail, Microsoft Graph and IMAP+SMTP are implemented.
-Attachments, the Outbox/idempotency key, the reply UI, contacts autocomplete,
-bulk send and scheduled send remain deferred.
+drafts, templates, signatures, reply draft creation, sanitized multipart MIME
+and provider delivery for Gmail, Microsoft Graph and IMAP+SMTP are implemented.
+Attachments, the Outbox/idempotency key, the reply buttons in the reader,
+forward, contacts autocomplete, bulk send and scheduled send remain deferred.
 
 ## Composer workspace
 
@@ -61,6 +61,92 @@ bulk send and scheduled send remain deferred.
   `src/lib/mail/compose.ts` before they reach the database. Recovery snapshots
   in local storage use the `mailapp.compose-recovery.v1:` prefix and are not
   sent to the server by this slice.
+
+## Reply draft creation
+
+`POST /api/mail/messages/[messageId]/reply`
+
+```json
+{ "mode": "reply" }
+```
+
+`mode` is strictly `reply` or `reply-all`; no other field is accepted. The
+route enforces same-origin, owner authentication, UUID validation and a 512-byte
+JSON limit, and returns `cache-control: no-store`, `nosniff`, `DENY` framing, a
+deny-all CSP and `referrer-policy: no-referrer`.
+
+Success creates a populated draft and exposes only its id:
+
+```json
+{ "ok": true, "draftId": "<uuid>" }
+```
+
+Failure uses a stable code; recipient addresses, quoted text, provider messages
+and tokens are never returned:
+
+```json
+{ "ok": false, "error": "not-found" }
+```
+
+| Code                  | HTTP | Meaning                                                       |
+| --------------------- | ---- | ------------------------------------------------------------- |
+| `not-found`           | 404  | Message missing, malformed id, or no longer loadable          |
+| `invalid`             | 422  | No derivable recipient, invalid body or strict body mismatch  |
+| `account-unavailable` | 409  | Account missing, disconnected, or its aliases are unavailable |
+| `unsupported`         | 422  | Reserved for a provider that cannot load bodies               |
+| `body-unavailable`    | 502  | Reserved for a body load that cannot produce a quote          |
+
+`unsupported` and `body-unavailable` remain part of the stable route contract,
+but body loading failures degrade to a header-only quote instead of failing the
+reply. Only a message or account that disappears before the body is loaded
+(`not-found`) aborts draft creation. This keeps a reply possible when the
+provider is temporarily unavailable or cannot return the original body.
+
+### Recipient derivation
+
+`src/lib/mail/reply.ts` owns the deterministic rules:
+
+- A normal reply targets the original sender.
+- If the original sender is the owner, the reply targets the first non-owner
+  original To recipient instead.
+- Reply-all starts with the original sender (unless the owner), then adds the
+  original To recipients to To and the original Cc recipients to Cc.
+- Every owner address is excluded: the account address, all of that account's
+  aliases and the owner profile email.
+- Addresses are matched and deduplicated case-insensitively. A Cc address that
+  already appears in To is dropped from Cc. Bcc is never copied.
+- If no recipient remains, draft creation fails with `invalid`.
+
+The draft uses the account's default identity (`fromAliasId` is `null`), stores
+`kind` as `reply`/`reply-all`, and sets `inReplyToMessageId` to the source
+message so the existing send pipeline adds `In-Reply-To`/`References`.
+
+### Subject and quoted body
+
+- The trimmed original subject gets `Re:` once; an existing `Re:` prefix is
+  kept case-insensitively. The stored value is capped at
+  `MAX_DRAFT_SUBJECT_CHARS`.
+- The body begins with an empty `<p>` for the reply cursor, followed by a
+  `<blockquote>`.
+- The quote header is `On <date> at <time>, <sender name> <address> wrote:`,
+  rendered in the owner's configured time zone with a medium date and a short,
+  seconds-free time. Names and addresses are escaped.
+- Original HTML is passed through `sanitizeOutboundHtml` before it is placed in
+  the blockquote, so scripts, event handlers, forms, frames, unsafe URLs and
+  data URLs are removed. Text-only bodies are escaped and line breaks become
+  `<br>`.
+- The plain-text alternative mirrors the header and prefixes each original line
+  with `> `. When the original subject is useful context it is included as a
+  `Subject:` line.
+- When neither HTML nor text is available, the draft is still created with a
+  header-only quote.
+- HTML and text bodies are capped at `MAX_DRAFT_BODY_CHARS`. Oversized HTML is
+  cut and re-sanitised so a truncated quote never contains broken markup.
+
+The original body is read from the encrypted body cache. On a cache miss the
+same provider path as the reader fetches it, the existing one-hour TTL cache
+stores it, and the reply uses it. The created draft has `version: 1`; reply
+creation is a single insert, not an empty draft followed by an autosave.
 
 ## Send endpoint
 
@@ -233,6 +319,28 @@ fetches/transporters:
 - missing SMTP config, missing SMTP credentials, stale version, empty
   recipients and a `needs_reauth` account.
 
+`tests/unit/reply-compose.test.ts` runs the reply service against PGlite and a
+scripted provider body:
+
+- normal reply targets the original sender; owner-sent mail targets the first
+  non-owner original To recipient;
+- reply-all excludes the account address, aliases and owner email, deduplicates
+  case-insensitively and keeps the To/Cc split;
+- `Re:` idempotence for lowercase, spaced and repeated prefixes, plus the
+  subject cap;
+- sanitised HTML quote, escaped text-only quote and the header-only fallback;
+- owner-time-zone quote headers and `MAX_DRAFT_BODY_CHARS` truncation without
+  broken markup;
+- cache hits without a provider call and a cache miss fetched exactly once;
+- unknown ids, disconnected accounts, missing recipients, unsupported providers
+  and provider body failures degrade or fail with safe stable codes;
+- the created draft carries kind, `inReplyToMessageId`, recipients, subject,
+  body and `version: 1`.
+
+`tests/unit/reply-route.test.ts` covers same-origin and owner enforcement, UUID
+and strict-body validation, hardening headers, the id-only success payload and
+safe status mapping without address, body or provider leakage.
+
 ## Deferred
 
 - **Attachments.** The draft row has an `attachments` JSON column, but this
@@ -240,7 +348,8 @@ fetches/transporters:
   populates that column.
 - **Outbox and idempotency.** No retry queue, no idempotency key, no
   exactly-once claim; see above.
-- **Reply/forward UI.** Backend threading headers only.
+- **Reply buttons and forward.** Reply/reply-all draft creation is backend
+  only; the reader UI track owns the buttons and forward is not implemented.
 - **Provider Drafts-folder sync.** Drafts are local; `provider_draft_id` is
   unused.
 - **Contacts and recipient autocomplete.** Paste and manual tokens work; an
