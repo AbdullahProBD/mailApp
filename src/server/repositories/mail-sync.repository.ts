@@ -210,115 +210,181 @@ export async function upsertSyncMessages(
   folderIds: ReadonlyMap<string, string>,
   db: DbExecutor = getDb(),
 ): Promise<number> {
-  if (syncMessages.length === 0) return 0;
+  const result = await persistSyncBatch(
+    accountId,
+    { messages: syncMessages, removedMessageIds: [] },
+    folderIds,
+    db,
+  );
+  return result.written;
+}
 
-  const threadDefinitions = new Map<
-    string,
-    { subject: string | null; snippet: string | null; lastMessageAt: Date }
-  >();
-  for (const message of syncMessages) {
-    const key = threadKey(message);
-    const existing = threadDefinitions.get(key);
-    if (!existing) {
-      threadDefinitions.set(key, {
-        subject: message.subject,
-        snippet: message.snippet,
-        lastMessageAt: message.receivedAt,
-      });
-    } else if (message.receivedAt > existing.lastMessageAt) {
-      existing.subject = message.subject;
-      existing.snippet = message.snippet;
-      existing.lastMessageAt = message.receivedAt;
-    }
+export interface SyncBatchPersistence {
+  messages: readonly SyncMessage[];
+  /** Provider ids that must be deleted locally unless they are also in `messages`. */
+  removedMessageIds: readonly string[];
+}
+
+export interface SyncPersistenceResult {
+  written: number;
+  removed: number;
+}
+
+const REMOVAL_CHUNK = 500;
+
+/**
+ * Applies one provider batch: tombstones first, then upserts, then thread
+ * cleanup and aggregate refresh. A message that appears in both lists is kept,
+ * because the provider's latest state is authoritative.
+ */
+export async function persistSyncBatch(
+  accountId: string,
+  batch: SyncBatchPersistence,
+  folderIds: ReadonlyMap<string, string>,
+  db: DbExecutor = getDb(),
+): Promise<SyncPersistenceResult> {
+  const upsertedIds = new Set(batch.messages.map((message) => message.providerMessageId));
+  const removals = [
+    ...new Set(
+      batch.removedMessageIds
+        .map((id) => id.trim())
+        .filter((id) => id.length > 0 && id.length <= 900 && !upsertedIds.has(id)),
+    ),
+  ];
+  if (batch.messages.length === 0 && removals.length === 0) {
+    return { written: 0, removed: 0 };
   }
 
-  const keys = [...threadDefinitions.keys()];
-  await db
-    .insert(threads)
-    .values(
-      keys.map((key) => {
-        const definition = threadDefinitions.get(key);
-        return {
-          accountId,
-          providerThreadId: key,
-          subject: definition?.subject ?? null,
-          snippet: definition?.snippet ?? null,
-          lastMessageAt: definition?.lastMessageAt ?? new Date(),
-        };
-      }),
-    )
-    .onConflictDoNothing({ target: [threads.accountId, threads.providerThreadId] });
+  let removed = 0;
+  for (let start = 0; start < removals.length; start += REMOVAL_CHUNK) {
+    const chunk = removals.slice(start, start + REMOVAL_CHUNK);
+    const rows = await db
+      .delete(messages)
+      .where(and(eq(messages.accountId, accountId), inArray(messages.providerMessageId, chunk)))
+      .returning({ id: messages.id });
+    removed += rows.length;
+  }
 
-  const threadRows = await db
-    .select({ id: threads.id, providerThreadId: threads.providerThreadId })
-    .from(threads)
-    .where(and(eq(threads.accountId, accountId), inArray(threads.providerThreadId, keys)));
-  const threadIds = new Map(threadRows.map((row) => [row.providerThreadId ?? "", row.id] as const));
-
-  await db
-    .insert(messages)
-    .values(
-      syncMessages.map((message) => {
-        const authentication = parseAuthenticationResults(message.authenticationResults);
-        return {
-          accountId,
-          threadId: threadIds.get(threadKey(message)) ?? null,
-          folderId: folderIds.get(message.folderProviderId) ?? null,
-          providerMessageId: message.providerMessageId,
-          messageIdHeader: message.messageIdHeader,
-          inReplyTo: message.inReplyTo,
-          referencesHeader: message.references,
-          fromAddress: message.from.address,
-          fromName: message.from.name,
-          toAddresses: message.to,
-          ccAddresses: message.cc,
-          bccAddresses: [],
+  if (batch.messages.length > 0) {
+    const threadDefinitions = new Map<
+      string,
+      { subject: string | null; snippet: string | null; lastMessageAt: Date }
+    >();
+    for (const message of batch.messages) {
+      const key = threadKey(message);
+      const existing = threadDefinitions.get(key);
+      if (!existing) {
+        threadDefinitions.set(key, {
           subject: message.subject,
           snippet: message.snippet,
-          receivedAt: message.receivedAt,
-          sizeBytes: message.sizeBytes,
-          isRead: message.isRead,
-          isStarred: message.isStarred,
-          isFlagged: message.isFlagged,
-          hasAttachments: message.hasAttachments,
-          isDraft: message.isDraft,
-          spfResult: authentication.spf,
-          dkimResult: authentication.dkim,
-          dmarcResult: authentication.dmarc,
-          updatedAt: new Date(),
-        };
-      }),
-    )
-    .onConflictDoUpdate({
-      target: [messages.accountId, messages.providerMessageId],
-      set: {
-        threadId: sql`excluded.thread_id`,
-        folderId: sql`excluded.folder_id`,
-        messageIdHeader: sql`excluded.message_id_header`,
-        inReplyTo: sql`excluded.in_reply_to`,
-        referencesHeader: sql`excluded.references_header`,
-        fromAddress: sql`excluded.from_address`,
-        fromName: sql`excluded.from_name`,
-        toAddresses: sql`excluded.to_addresses`,
-        ccAddresses: sql`excluded.cc_addresses`,
-        subject: sql`excluded.subject`,
-        snippet: sql`excluded.snippet`,
-        receivedAt: sql`excluded.received_at`,
-        sizeBytes: sql`excluded.size_bytes`,
-        isRead: sql`excluded.is_read`,
-        isStarred: sql`excluded.is_starred`,
-        isFlagged: sql`excluded.is_flagged`,
-        hasAttachments: sql`excluded.has_attachments`,
-        isDraft: sql`excluded.is_draft`,
-        spfResult: sql`excluded.spf_result`,
-        dkimResult: sql`excluded.dkim_result`,
-        dmarcResult: sql`excluded.dmarc_result`,
-        updatedAt: new Date(),
-      },
-    });
+          lastMessageAt: message.receivedAt,
+        });
+      } else if (message.receivedAt > existing.lastMessageAt) {
+        existing.subject = message.subject;
+        existing.snippet = message.snippet;
+        existing.lastMessageAt = message.receivedAt;
+      }
+    }
 
-  // Recompute aggregates for every thread in the account so repeat syncs are
-  // idempotent and read/star counts reflect the latest provider flags.
+    const keys = [...threadDefinitions.keys()];
+    await db
+      .insert(threads)
+      .values(
+        keys.map((key) => {
+          const definition = threadDefinitions.get(key);
+          return {
+            accountId,
+            providerThreadId: key,
+            subject: definition?.subject ?? null,
+            snippet: definition?.snippet ?? null,
+            lastMessageAt: definition?.lastMessageAt ?? new Date(),
+          };
+        }),
+      )
+      .onConflictDoNothing({ target: [threads.accountId, threads.providerThreadId] });
+
+    const threadRows = await db
+      .select({ id: threads.id, providerThreadId: threads.providerThreadId })
+      .from(threads)
+      .where(and(eq(threads.accountId, accountId), inArray(threads.providerThreadId, keys)));
+    const threadIds = new Map(
+      threadRows.map((row) => [row.providerThreadId ?? "", row.id] as const),
+    );
+
+    await db
+      .insert(messages)
+      .values(
+        batch.messages.map((message) => {
+          const authentication = parseAuthenticationResults(message.authenticationResults);
+          return {
+            accountId,
+            threadId: threadIds.get(threadKey(message)) ?? null,
+            folderId: folderIds.get(message.folderProviderId) ?? null,
+            providerMessageId: message.providerMessageId,
+            messageIdHeader: message.messageIdHeader,
+            inReplyTo: message.inReplyTo,
+            referencesHeader: message.references,
+            fromAddress: message.from.address,
+            fromName: message.from.name,
+            toAddresses: message.to,
+            ccAddresses: message.cc,
+            bccAddresses: [],
+            subject: message.subject,
+            snippet: message.snippet,
+            receivedAt: message.receivedAt,
+            sizeBytes: message.sizeBytes,
+            isRead: message.isRead,
+            isStarred: message.isStarred,
+            isFlagged: message.isFlagged,
+            hasAttachments: message.hasAttachments,
+            isDraft: message.isDraft,
+            spfResult: authentication.spf,
+            dkimResult: authentication.dkim,
+            dmarcResult: authentication.dmarc,
+            updatedAt: new Date(),
+          };
+        }),
+      )
+      .onConflictDoUpdate({
+        target: [messages.accountId, messages.providerMessageId],
+        set: {
+          threadId: sql`excluded.thread_id`,
+          folderId: sql`excluded.folder_id`,
+          messageIdHeader: sql`excluded.message_id_header`,
+          inReplyTo: sql`excluded.in_reply_to`,
+          referencesHeader: sql`excluded.references_header`,
+          fromAddress: sql`excluded.from_address`,
+          fromName: sql`excluded.from_name`,
+          toAddresses: sql`excluded.to_addresses`,
+          ccAddresses: sql`excluded.cc_addresses`,
+          subject: sql`excluded.subject`,
+          snippet: sql`excluded.snippet`,
+          receivedAt: sql`excluded.received_at`,
+          sizeBytes: sql`excluded.size_bytes`,
+          isRead: sql`excluded.is_read`,
+          isStarred: sql`excluded.is_starred`,
+          isFlagged: sql`excluded.is_flagged`,
+          hasAttachments: sql`excluded.has_attachments`,
+          isDraft: sql`excluded.is_draft`,
+          spfResult: sql`excluded.spf_result`,
+          dkimResult: sql`excluded.dkim_result`,
+          dmarcResult: sql`excluded.dmarc_result`,
+          updatedAt: new Date(),
+        },
+      });
+  }
+
+  // A thread whose last message was deleted must disappear from the mailbox.
+  await db.execute(sql`
+    DELETE FROM threads
+    WHERE account_id = ${accountId}
+      AND NOT EXISTS (
+        SELECT 1 FROM messages WHERE messages.thread_id = threads.id
+      )
+  `);
+
+  // Recompute aggregates for every remaining thread in the account so repeat
+  // syncs are idempotent and read/star counts reflect the latest provider flags.
   await db.execute(sql`
     UPDATE threads
     SET
@@ -344,5 +410,5 @@ export async function upsertSyncMessages(
     WHERE threads.id = counts.thread_id AND threads.account_id = ${accountId}
   `);
 
-  return syncMessages.length;
+  return { written: batch.messages.length, removed };
 }

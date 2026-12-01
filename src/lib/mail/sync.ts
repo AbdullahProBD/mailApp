@@ -51,6 +51,12 @@ export interface SyncMessage {
 export interface SyncBatch {
   folders: SyncFolder[];
   messages: SyncMessage[];
+  /**
+   * Provider ids whose messages were permanently deleted or moved outside the
+   * synced mailbox. A provider must only list an id here when it can no longer
+   * observe that message; ids that are also re-fetched in `messages` are kept.
+   */
+  removedMessageIds?: string[];
   cursor: Record<string, unknown>;
 }
 
@@ -134,6 +140,8 @@ export interface MailSyncProvider {
 export interface SyncResultSummary {
   folders: number;
   messages: number;
+  /** Messages removed locally because the provider no longer has them. */
+  removed: number;
   durationMs: number;
 }
 

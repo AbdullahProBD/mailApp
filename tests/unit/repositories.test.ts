@@ -106,6 +106,7 @@ import {
   completeSyncSuccess,
   getSyncStatus,
   listSyncStatuses,
+  persistSyncBatch,
   recordSyncFailure,
   upsertSyncFolders,
   upsertSyncMessages,
@@ -1274,6 +1275,103 @@ describe("mail sync repository", () => {
     expect(threadRows[0]?.messageCount).toBe(2);
     expect(threadRows[0]?.isRead).toBe(false);
     expect(threadRows[0]?.isStarred).toBe(true);
+    expect(threadRows[0]?.lastMessageAt.toISOString()).toBe("2026-02-01T10:00:00.000Z");
+  });
+
+  it("tombstones provider removals and drops threads that become empty", async () => {
+    const account = await createMailAccount(
+      {
+        providerType: "imap",
+        address: "sync-removals@example.com",
+        displayName: "Sync removals",
+        credentials: { username: "sync-removals@example.com", password: "super-secret" },
+      },
+      database.db,
+    );
+    const folders = await upsertSyncFolders(
+      account.id,
+      [
+        {
+          providerId: "INBOX",
+          name: "Inbox",
+          kind: "inbox",
+          parentProviderId: null,
+          unreadCount: 3,
+          totalCount: 3,
+        },
+      ],
+      database.db,
+    );
+
+    const base: Omit<SyncMessage, "providerMessageId" | "messageIdHeader"> = {
+      folderProviderId: "INBOX",
+      inReplyTo: null,
+      references: [],
+      from: { address: "sender@example.com", name: "Sender" },
+      to: [{ address: "owner@example.com", name: null }],
+      cc: [],
+      subject: "Removal",
+      snippet: "Removal",
+      receivedAt: new Date("2026-02-01T09:00:00Z"),
+      sizeBytes: 1000,
+      isRead: true,
+      isStarred: false,
+      isFlagged: false,
+      isDraft: false,
+      hasAttachments: false,
+    };
+    const parent: SyncMessage = {
+      ...base,
+      providerMessageId: "d1",
+      messageIdHeader: "<parent@example.com>",
+      isRead: false,
+    };
+    const reply: SyncMessage = {
+      ...base,
+      providerMessageId: "d2",
+      messageIdHeader: "<reply@example.com>",
+      inReplyTo: "<parent@example.com>",
+      receivedAt: new Date("2026-02-01T10:00:00Z"),
+    };
+    const other: SyncMessage = {
+      ...base,
+      providerMessageId: "d3",
+      messageIdHeader: "<other@example.com>",
+    };
+
+    const first = await persistSyncBatch(
+      account.id,
+      { messages: [parent, reply, other], removedMessageIds: [] },
+      folders,
+      database.db,
+    );
+    expect(first).toEqual({ written: 3, removed: 0 });
+
+    // d1 leaves the thread with one message; d3 was the only message in its
+    // thread. d2 appears in both lists, so the upsert wins and it stays.
+    const second = await persistSyncBatch(
+      account.id,
+      { messages: [reply], removedMessageIds: ["d1", "d2", "d3"] },
+      folders,
+      database.db,
+    );
+    expect(second).toEqual({ written: 1, removed: 2 });
+
+    const rows = await database.db
+      .select()
+      .from(messages)
+      .where(eq(messages.accountId, account.id));
+    expect(rows.map((row) => row.providerMessageId)).toEqual(["d2"]);
+
+    const threadRows = await database.db
+      .select()
+      .from(threads)
+      .where(eq(threads.accountId, account.id));
+    expect(threadRows).toHaveLength(1);
+    expect(threadRows[0]?.providerThreadId).toBe("<parent@example.com>");
+    expect(threadRows[0]?.messageCount).toBe(1);
+    expect(threadRows[0]?.isRead).toBe(true);
+    expect(threadRows[0]?.isStarred).toBe(false);
     expect(threadRows[0]?.lastMessageAt.toISOString()).toBe("2026-02-01T10:00:00.000Z");
   });
 });

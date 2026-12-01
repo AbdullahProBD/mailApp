@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { eq } from "drizzle-orm";
 
 import { messages } from "@/lib/db/schema";
 import { SyncProviderError, type MailSyncProvider, type SyncMessage } from "@/lib/mail/sync";
@@ -81,6 +82,7 @@ describe("mail sync service", () => {
     if (!first.ok) return;
     expect(first.summary.messages).toBe(1);
     expect(first.summary.folders).toBe(1);
+    expect(first.summary.removed).toBe(0);
 
     let rows = await database.db.select().from(messages);
     expect(rows).toHaveLength(1);
@@ -100,6 +102,57 @@ describe("mail sync service", () => {
     rows = await database.db.select().from(messages);
     expect(rows).toHaveLength(1);
     expect(calls).toBe(2);
+  });
+
+  it("records provider removals in the summary and the mailbox", async () => {
+    const account = await createMailAccount(
+      {
+        providerType: "imap",
+        address: "service-removals@example.com",
+        displayName: "Service removals",
+        credentials: { user: "service-removals@example.com", password: "super-secret" },
+      },
+      database.db,
+    );
+
+    let run = 0;
+    const provider: MailSyncProvider = {
+      providerId: "test",
+      sync() {
+        run += 1;
+        return Promise.resolve(
+          run === 1
+            ? {
+                folders,
+                messages: [message("r1"), message("r2")],
+                cursor: { highestUid: 2 },
+              }
+            : {
+                folders,
+                messages: [],
+                removedMessageIds: ["r1"],
+                cursor: { highestUid: 2 },
+              },
+        );
+      },
+    };
+    const now = new Date("2026-03-02T09:00:00Z");
+
+    const first = await syncMailAccount(account.id, { provider, now, db: database.db });
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+    expect(first.summary.messages).toBe(2);
+
+    const second = await syncMailAccount(account.id, { provider, now, db: database.db });
+    expect(second.ok).toBe(true);
+    if (!second.ok) return;
+    expect(second.summary.removed).toBe(1);
+
+    const rows = await database.db
+      .select()
+      .from(messages)
+      .where(eq(messages.accountId, account.id));
+    expect(rows.map((row) => row.providerMessageId)).toEqual(["r2"]);
   });
 
   it("marks an OAuth account without stored tokens as needing reconnection", async () => {

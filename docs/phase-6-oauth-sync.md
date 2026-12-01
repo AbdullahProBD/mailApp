@@ -1,8 +1,11 @@
 # Phase 6 — OAuth sync providers
 
 Status: Gmail and Microsoft Graph header sync are implemented, including
-refresh-token rotation. Live provider verification still needs real OAuth client
-credentials; unit tests use recorded response shapes and a scripted fetch.
+refresh-token rotation, native change tracking for read/star changes, moves and
+deletions, and tombstone persistence. Live provider verification still needs
+real OAuth client credentials; unit tests use recorded response shapes and a
+scripted fetch. Reconciliation details are in
+`docs/phase-6-reconciliation.md`.
 
 ## Token refresh
 
@@ -32,10 +35,12 @@ credentials; unit tests use recorded response shapes and a scripted fetch.
   not folders.
 - Initial sync requests `newer_than:30d` in pages. The page token is stored in
   the cursor and older pages continue on later ticks.
-- Incremental sync uses Gmail's history API from the stored `historyId`. Added
-  message ids are queued in the cursor if one tick cannot fetch them all, and
-  history pages are followed before advancing the checkpoint. An expired history
-  id (404) or page token (400) resets to a fresh 30-day listing.
+- Incremental sync uses Gmail's history API from the stored `historyId`. The
+  page records additions, label changes and permanent deletes; changed ids are
+  re-fetched so read/star state and folder moves follow, and deleted ids become
+  tombstones. Added and removed ids have separate cursor queues, and history
+  pages are followed before advancing the checkpoint. An expired history id
+  (404) or page token (400) resets to a fresh 30-day listing.
 - Sync fetches with `format=metadata`; body reads are a separate on-demand
   request made only when the reader opens a message.
   Headers, labels, snippet, internal date, size and attachment parts are mapped;
@@ -56,8 +61,12 @@ credentials; unit tests use recorded response shapes and a scripted fetch.
   `@odata.nextLink`.
 - A one-shot catch-up query after backfill closes the gap left by mail that
   arrived while older pages were being fetched.
-- Incremental sync polls `receivedDateTime` from the newest stored instant with a
-  15-minute overlap. Overlap and idempotent upserts make duplicate pages safe.
+- After backfill and catch-up, one final `receivedDateTime` poll closes the gap,
+  then incremental sync uses per-folder message delta queries. Up to eight
+  folders are tracked (inbox first) with three delta page requests per run.
+  Updates carry read/star and parent-folder changes; `@removed` ids are
+  re-fetched so a move is not mistaken for a deletion, and only a `404` becomes
+  a tombstone. Expired delta links restart from the stored delta start.
 - Message metadata is selected explicitly: sender/recipients, subject, preview,
   received time, read/draft/flag state, attachment flag, internet headers and
   size. Bodies are requested only by the reader's on-demand body endpoint.
@@ -92,12 +101,12 @@ opened after its cache expires.
 
 ## Not yet implemented
 
-- Provider-side flag changes on old messages (read/starred changes made in Gmail
-  or Outlook are only reflected when the message is fetched again).
-- Moves, deletions and tombstones.
+- IMAP-side flag changes, moves and expunges; Gmail and Graph are reconciled as
+  described above.
 - Gmail multi-label folders, label colours and a synthetic All Mail folder.
 - Gmail send/thread ids and Graph conversation ids as explicit thread keys.
 - Gmail Pub/Sub and Graph subscription webhooks.
+- Per-account storage quotas.
 - Live OAuth end-to-end tests with real Google/Microsoft client credentials.
 
 ## Tests
@@ -105,10 +114,12 @@ opened after its cache expires.
 - Valid-token short circuit, expiry rotation, rotated refresh-token persistence,
   `invalid_grant` and missing-refresh-token failures.
 - Gmail folder mapping, header/address/reference parsing, attachment and flag
-  mapping, initial backfill cursor, history incremental sync and pending-queue
-  draining.
+  mapping, initial backfill cursor, history incremental sync, label/delete
+  reconciliation, 404 tombstones and pending-queue draining.
 - Graph folder recursion and nesting, message mapping, backfill → catch-up →
-  incremental transitions, continuation links and unsafe-host rejection.
-- Sync-service provider selection for both Gmail and Microsoft accounts.
+  incremental transitions, delta setup, updates, moves, tombstones, expired
+  links, continuation links and unsafe-host rejection.
+- Sync-service provider selection, removal counts and tombstone persistence for
+  both Gmail and Microsoft accounts.
 - Gmail full-body MIME extraction, Graph body selection, IMAP header unfolding
   and authentication-result persistence.

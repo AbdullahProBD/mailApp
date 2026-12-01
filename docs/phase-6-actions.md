@@ -107,7 +107,8 @@ Both endpoints are owner-only, reject cross-origin mutations with
 - Label/folder picker for arbitrary moves and row-level spam/not-spam controls
   (bulk spam/not-spam is available).
 - Mute thread, report phishing, keyboard shortcuts for actions and a move menu.
-- Provider-side changes made outside MailApp (read/star/move/delete) are still
-  not reflected until a provider event or a later sync.
+- IMAP provider changes made outside MailApp (read/star/move/delete) are not
+  reflected until a later full resync. Gmail and Graph now reconcile through
+  their native change feeds (`docs/phase-6-reconciliation.md`).
 - IMAP moves require a destination mailbox with a recognised special-use flag;
   servers without an Archive/Junk/Trash folder report a friendly error.

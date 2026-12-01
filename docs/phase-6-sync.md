@@ -3,7 +3,9 @@
 Status: IMAP, Gmail and Microsoft Graph header sync, per-account health, manual
 resync, scheduled sync and the thread list with folder navigation are
 implemented (`docs/phase-6-oauth-sync.md`, `docs/ops/scheduler.md`,
-`docs/phase-6-reading.md`). Bodies, attachments and the reader follow.
+`docs/phase-6-reading.md`). Provider change reconciliation for Gmail and Graph
+is in `docs/phase-6-reconciliation.md`. Bodies, attachments and the reader
+follow.
 
 ## What was built
 
@@ -27,8 +29,13 @@ implemented (`docs/phase-6-oauth-sync.md`, `docs/ops/scheduler.md`,
   - Folders upsert on `(account_id, provider_folder_id)`.
   - Threads group by first reference / In-Reply-To / Message-ID fallback.
   - Messages upsert on `(account_id, provider_message_id)`.
-  - Thread aggregates (count, unread, starred, last message) are recomputed after
-    every run, so repeat syncs cannot inflate counts.
+  - Provider tombstones delete messages in chunks, remove threads that become
+    empty and recompute aggregates, so repeat syncs cannot inflate counts and
+    deleted mail does not linger.
+- **Provider change reconciliation** (`docs/phase-6-reconciliation.md`): Gmail
+  history handles additions, label changes and permanent deletes; Graph
+  incremental sync uses per-folder delta links and resolves moved messages
+  instead of deleting them.
 - **Manual resync** (`POST /api/accounts/[accountId]/sync`): owner-only,
   same-origin, rate-limited (10 per 15 minutes), with `no-store` responses.
 - **Scheduled sync** (`GET|POST /api/cron/sync`): constant-time bearer secret,
@@ -49,11 +56,10 @@ implemented (`docs/phase-6-oauth-sync.md`, `docs/ops/scheduler.md`,
 
 ## Not yet implemented
 
-- **Provider-side flag, move and deletion changes.** Existing messages are not
-  re-fetched when read/starred changes outside MailApp; Gmail multi-label
-  semantics and Graph folder moves are simplified (see
-  `docs/phase-6-oauth-sync.md`). Actions taken inside MailApp are synced and
-  documented in `docs/phase-6-actions.md`.
+- **IMAP provider-side changes.** INBOX still reconciles only new UIDs. Flag
+  changes, moves and expunges made by another client are not reflected until the
+  message is fetched again. Gmail and Graph are covered by
+  `docs/phase-6-reconciliation.md`.
 - **Attachments.** The reader and lazy body cache are implemented in
   `docs/phase-6-reading.md`; attachment viewing and compose actions continue
   Phase 6. Conversation actions are implemented in
@@ -61,19 +67,21 @@ implemented (`docs/phase-6-oauth-sync.md`, `docs/ops/scheduler.md`,
 - **Provider push webhooks.** Gmail Pub/Sub and Microsoft Graph subscription
   renewal will call the same sync service; signature verification and replay
   protection come with those providers.
-- **Provider-side deletions and moves.** Header sync upserts but does not yet
-  tombstone messages removed on the server.
-- **Quota and storage usage.** IMAP does not expose it; Graph and Gmail quota
-  fields will arrive with those providers.
+- **Quota and storage usage.** IMAP does not expose a portable quota; Gmail and
+  Graph expose message counts, which folder counters use, but not a per-account
+  storage quota.
 
 ## Tests
 
 - Lease claim contention, success, backoff and status listing.
 - Folder/message upsert idempotency, thread aggregates and latest-subject refresh.
-- Sync service success, idempotent repeat, timeout failure, missing account and
-  OAuth-only `needs_reauth`.
+- Provider tombstones, empty-thread cleanup and aggregate refresh.
+- Sync service success, idempotent repeat, removal counts, timeout failure,
+  missing account and OAuth-only `needs_reauth`.
 - Due-account selection (interval, status, backoff, lease), cron bearer
   authorization, browser-origin rejection and scheduled-tick budget/failure
   counting.
 - OAuth token rotation and Gmail/Graph provider mapping, cursors and sync-service
   provider selection.
+- Gmail history label/delete handling and Graph delta moves, tombstones and
+  expired links.
