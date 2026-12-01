@@ -100,7 +100,7 @@ the secret in the scheduler's secret store, not in SQL or source control.
 - `skipped > 0` means the 45-second budget or the five-account limit was reached.
   Increase the trigger frequency rather than raising the tick limits without
   checking the deployment's function timeout.
-- Apply migrations `0019` through `0023` before enabling the scheduler.
+- Apply migrations `0019` through `0024` before enabling the scheduler.
 
 ## Deferred
 
