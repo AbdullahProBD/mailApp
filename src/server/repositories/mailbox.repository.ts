@@ -5,7 +5,7 @@ import { sql } from "drizzle-orm";
 import { z } from "zod";
 
 import { getDb, type DbExecutor } from "@/lib/db/client";
-import { folders, mailAccounts, messages, threads } from "@/lib/db/schema";
+import { folders, labels, mailAccounts, messageLabels, messages, threads } from "@/lib/db/schema";
 import {
   MAILBOX_PAGE_SIZE,
   MAILBOX_VIEWS,
@@ -13,6 +13,7 @@ import {
   type MailboxView,
   type MailboxViewCount,
 } from "@/lib/mail/mailbox";
+import type { MailSearch } from "@/lib/mail/search";
 import type { MailFolderKind } from "@/lib/mail/sync";
 import { decodeMailboxCursor, encodeMailboxCursor } from "@/server/services/mailbox-cursor";
 
@@ -65,10 +66,75 @@ const mailboxQuerySchema = z.object({
   limit: z.int().min(1).max(MAX_MAILBOX_PAGE_SIZE).default(MAILBOX_PAGE_SIZE),
 });
 
-export type MailboxQuery = z.input<typeof mailboxQuerySchema>;
+export type MailboxQuery = z.input<typeof mailboxQuerySchema> & {
+  /** Internal parsed search; the HTTP routes parse it separately. */
+  search?: MailSearch;
+};
 
 function accountCondition(column: typeof threads.accountId, accountId: string | undefined): SQL[] {
   return accountId ? [eq(column, accountId)] : [];
+}
+
+function searchCondition(search: MailSearch): SQL {
+  const clauses: SQL[] = [];
+  if (search.terms.length > 0) {
+    clauses.push(
+      sql`${messages.searchVector} @@ plainto_tsquery('simple', ${search.terms.join(" ")})`,
+    );
+  }
+  for (const value of search.from) {
+    clauses.push(
+      sql`(strpos(lower(${messages.fromAddress}), lower(${value})) > 0 OR strpos(lower(coalesce(${messages.fromName}, '')), lower(${value})) > 0)`,
+    );
+  }
+  for (const value of search.subject) {
+    clauses.push(sql`strpos(lower(coalesce(${messages.subject}, '')), lower(${value})) > 0`);
+  }
+  for (const value of search.to) {
+    clauses.push(
+      sql`EXISTS (
+        SELECT 1 FROM jsonb_array_elements(${messages.toAddresses}) AS recipient
+        WHERE strpos(lower(coalesce(recipient->>'address', '')), lower(${value})) > 0
+          OR strpos(lower(coalesce(recipient->>'name', '')), lower(${value})) > 0
+      )`,
+    );
+  }
+  if (search.hasAttachment) clauses.push(sql`${messages.hasAttachments} = true`);
+  if (search.isRead !== undefined) clauses.push(eq(messages.isRead, search.isRead));
+  if (search.isStarred !== undefined) clauses.push(eq(messages.isStarred, search.isStarred));
+  if (search.after) {
+    clauses.push(sql`${messages.receivedAt} >= ${search.after.toISOString()}::timestamptz`);
+  }
+  if (search.before) {
+    clauses.push(sql`${messages.receivedAt} < ${search.before.toISOString()}::timestamptz`);
+  }
+  for (const value of search.labels) {
+    clauses.push(
+      sql`EXISTS (
+        SELECT 1 FROM ${messageLabels}
+        INNER JOIN ${labels} ON ${labels.id} = ${messageLabels.labelId}
+        WHERE ${messageLabels.messageId} = ${messages.id}
+          AND strpos(lower(${labels.name}), lower(${value})) > 0
+      )`,
+    );
+  }
+  for (const value of search.accounts) {
+    clauses.push(
+      sql`EXISTS (
+        SELECT 1 FROM ${mailAccounts}
+        WHERE ${mailAccounts.id} = ${messages.accountId}
+          AND (strpos(lower(${mailAccounts.address}), lower(${value})) > 0
+            OR strpos(lower(${mailAccounts.displayName}), lower(${value})) > 0)
+      )`,
+    );
+  }
+
+  if (clauses.length === 0) return sql`true`;
+  return sql`EXISTS (
+    SELECT 1 FROM ${messages}
+    WHERE ${messages.threadId} = ${threads.id}
+      AND ${sql.join(clauses, sql` AND `)}
+  )`;
 }
 
 /**
@@ -89,6 +155,7 @@ export async function listMailboxThreads(
   ];
 
   conditions.push(...accountCondition(threads.accountId, query.accountId));
+  if (input.search) conditions.push(searchCondition(input.search));
 
   if (query.folderId) {
     conditions.push(

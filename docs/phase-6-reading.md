@@ -1,8 +1,9 @@
 # Phase 6 — Reading surface
 
-Status: the thread list, folder navigation, reader, lazy body loading and
-conversation actions are implemented. Virtualisation, search and provider push
-events still follow. Action details are in `docs/phase-6-actions.md`.
+Status: the thread list, folder navigation, reader, lazy body loading,
+conversation actions and synced-mail search are implemented. Virtualisation,
+saved searches and provider push events still follow. Action details are in
+`docs/phase-6-actions.md`; search is in `docs/phase-6-search.md`.
 
 ## What was built
 
@@ -154,7 +155,9 @@ inbox visual baseline was regenerated for the larger targets.
 - **Contact-aware spoof detection.** The banner uses provider authentication
   results; comparing a display name against known contacts is not implemented
   yet.
-- **Search.** Full-text search and provider-side fallback are not started.
+- **Search.** Synced-header search, operators and browser history are
+  implemented in `docs/phase-6-search.md`. The query builder, saved searches,
+  body search and provider-side fallback are not started.
 - **Provider push webhooks.** Scheduled sync is implemented through
   `/api/cron/sync` (`docs/ops/scheduler.md`); Gmail/Graph push subscriptions
   remain deferred.
