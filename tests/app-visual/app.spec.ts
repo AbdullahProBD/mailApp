@@ -278,6 +278,58 @@ test("owner setup and authenticated screens", async ({ page }) => {
   await page.getByRole("button", { name: "Send", exact: true }).click();
   await expect(page.getByText("Add SMTP settings for this account before sending.")).toBeVisible();
 
+  // Seed a received message so the reader reply path has a real parent. The
+  // sender has no credentials, so this also proves the header-only quote
+  // fallback when the original body cannot be fetched.
+  const readerSql = postgres(
+    process.env.DATABASE_URL ?? "postgresql://e2e:e2e@127.0.0.1:5434/mailapp",
+    { prepare: false, max: 1 },
+  );
+  const [replyAccount] = await readerSql`
+    SELECT id FROM mail_accounts WHERE address = 'composer@example.com'
+  `;
+  if (!replyAccount) throw new Error("Reply account seed failed");
+  const replyAccountId = String(replyAccount.id);
+  const [inbox] = await readerSql`
+    INSERT INTO folders (account_id, provider_folder_id, name, kind)
+    VALUES (${replyAccountId}, 'INBOX', 'Inbox', 'inbox')
+    ON CONFLICT (account_id, provider_folder_id) DO UPDATE SET name = excluded.name
+    RETURNING id
+  `;
+  if (!inbox) throw new Error("Reply folder seed failed");
+  const inboxId = String(inbox.id);
+  const [thread] = await readerSql`
+    INSERT INTO threads
+      (account_id, provider_thread_id, subject, snippet, last_message_at, message_count, is_read)
+    VALUES
+      (${replyAccountId}, 'reply-target-thread', 'Reply target', 'Please reply', now(), 1, true)
+    ON CONFLICT (account_id, provider_thread_id)
+    DO UPDATE SET subject = excluded.subject, last_message_at = now()
+    RETURNING id
+  `;
+  if (!thread) throw new Error("Reply thread seed failed");
+  const threadId = String(thread.id);
+  await readerSql`
+    INSERT INTO messages
+      (account_id, thread_id, folder_id, provider_message_id, message_id_header,
+       from_address, from_name, to_addresses, subject, snippet, received_at, is_read)
+    VALUES
+      (${replyAccountId}, ${threadId}, ${inboxId}, 'reply-target-message',
+       '<reply-target@example.com>', 'ada@example.com', 'Ada Lovelace',
+       ${readerSql.json([{ address: "composer@example.com", name: "Composer Test" }])},
+       'Reply target', 'Please reply', now(), true)
+    ON CONFLICT (account_id, provider_message_id) DO NOTHING
+  `;
+  await readerSql.end({ timeout: 5 });
+
+  await page.goto(`/mail/${threadId}`);
+  await expect(page.getByRole("heading", { name: "Reply target" })).toBeVisible();
+  await page.getByRole("button", { name: "Reply", exact: true }).click();
+  const replyComposer = page.getByRole("dialog", { name: /Re: Reply target/ });
+  await expect(replyComposer).toBeVisible();
+  await expect(replyComposer.getByRole("button", { name: "Remove ada@example.com" })).toBeVisible();
+  await expect(page.getByRole("textbox", { name: "Message body" })).toContainText("wrote:");
+
   await page.goto("/");
   await expect(page.getByRole("heading", { name: "Your inbox" })).toBeVisible();
   await page.getByRole("button", { name: "Sign out", exact: true }).click();

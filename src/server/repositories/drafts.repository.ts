@@ -1,11 +1,13 @@
 import "server-only";
 
 import { and, desc, eq } from "drizzle-orm";
+import type { z } from "zod";
 
 import { getDb, type DbExecutor } from "@/lib/db/client";
 import { drafts, mailAccountAliases, mailAccounts } from "@/lib/db/schema";
 import {
   createDraftSchema,
+  draftFieldsSchema,
   updateDraftSchema,
   recipientListSchema,
   type CreateDraftInput,
@@ -94,44 +96,119 @@ export async function getDraft(
 export type CreateDraftResult =
   { ok: true; draft: DraftRecord } | { ok: false; error: "account-not-found" | "invalid-alias" };
 
-export async function createDraft(
-  input: CreateDraftInput,
-  db: DbExecutor = getDb(),
-): Promise<CreateDraftResult> {
-  const parsed = createDraftSchema.parse(input);
-  const account = await db
-    .select({ id: mailAccounts.id })
-    .from(mailAccounts)
-    .where(eq(mailAccounts.id, parsed.accountId))
-    .limit(1);
-  if (!account[0]) return { ok: false, error: "account-not-found" };
+const createPopulatedDraftSchema = createDraftSchema.extend(draftFieldsSchema.shape);
+export type CreatePopulatedDraftInput = z.input<typeof createPopulatedDraftSchema>;
 
-  if (
-    parsed.fromAliasId &&
-    !(await aliasBelongsToAccount(parsed.fromAliasId, parsed.accountId, db))
-  ) {
-    return { ok: false, error: "invalid-alias" };
-  }
-
+async function insertDraft(
+  values: {
+    accountId: string;
+    kind: DraftKind;
+    inReplyToMessageId: string | null;
+    fromAliasId: string | null;
+    fields: DraftFields;
+  },
+  db: DbExecutor,
+): Promise<DraftRecord> {
   const rows = await db
     .insert(drafts)
     .values({
-      accountId: parsed.accountId,
-      kind: parsed.kind,
-      inReplyToMessageId: parsed.inReplyToMessageId ?? null,
-      fromAliasId: parsed.fromAliasId ?? null,
-      toAddresses: [],
-      ccAddresses: [],
-      bccAddresses: [],
-      subject: "",
-      bodyHtml: "",
-      bodyText: "",
+      accountId: values.accountId,
+      kind: values.kind,
+      inReplyToMessageId: values.inReplyToMessageId,
+      fromAliasId: values.fromAliasId,
+      toAddresses: values.fields.to,
+      ccAddresses: values.fields.cc,
+      bccAddresses: values.fields.bcc,
+      subject: values.fields.subject,
+      bodyHtml: values.fields.bodyHtml,
+      bodyText: values.fields.bodyText,
       attachments: [],
     })
     .returning();
   const row = rows[0];
   if (!row) throw new Error("Draft insert did not return a row");
-  return { ok: true, draft: toDraftRecord(row) };
+  return toDraftRecord(row);
+}
+
+async function assertAccountAndAlias(
+  accountId: string,
+  fromAliasId: string | null,
+  db: DbExecutor,
+): Promise<"ok" | "account-not-found" | "invalid-alias"> {
+  const account = await db
+    .select({ id: mailAccounts.id })
+    .from(mailAccounts)
+    .where(eq(mailAccounts.id, accountId))
+    .limit(1);
+  if (!account[0]) return "account-not-found";
+
+  if (fromAliasId && !(await aliasBelongsToAccount(fromAliasId, accountId, db))) {
+    return "invalid-alias";
+  }
+  return "ok";
+}
+
+export async function createDraft(
+  input: CreateDraftInput,
+  db: DbExecutor = getDb(),
+): Promise<CreateDraftResult> {
+  const parsed = createDraftSchema.parse(input);
+  const check = await assertAccountAndAlias(parsed.accountId, parsed.fromAliasId ?? null, db);
+  if (check !== "ok") return { ok: false, error: check };
+
+  const draft = await insertDraft(
+    {
+      accountId: parsed.accountId,
+      kind: parsed.kind,
+      inReplyToMessageId: parsed.inReplyToMessageId ?? null,
+      fromAliasId: parsed.fromAliasId ?? null,
+      fields: {
+        to: [],
+        cc: [],
+        bcc: [],
+        subject: "",
+        bodyHtml: "",
+        bodyText: "",
+        fromAliasId: parsed.fromAliasId ?? null,
+      },
+    },
+    db,
+  );
+  return { ok: true, draft };
+}
+
+/**
+ * Inserts an already populated draft in one write. Reply creation must expose
+ * the composer's first version (1), not create an empty row and bump it.
+ */
+export async function createDraftWithFields(
+  input: CreatePopulatedDraftInput,
+  db: DbExecutor = getDb(),
+): Promise<CreateDraftResult> {
+  const parsed = createPopulatedDraftSchema.parse(input);
+  const fromAliasId = parsed.fromAliasId ?? null;
+  const check = await assertAccountAndAlias(parsed.accountId, fromAliasId, db);
+  if (check !== "ok") return { ok: false, error: check };
+
+  const draft = await insertDraft(
+    {
+      accountId: parsed.accountId,
+      kind: parsed.kind,
+      inReplyToMessageId: parsed.inReplyToMessageId ?? null,
+      fromAliasId,
+      fields: {
+        to: parsed.to,
+        cc: parsed.cc,
+        bcc: parsed.bcc,
+        subject: parsed.subject,
+        bodyHtml: parsed.bodyHtml,
+        bodyText: parsed.bodyText,
+        fromAliasId,
+      },
+    },
+    db,
+  );
+  return { ok: true, draft };
 }
 
 export type UpdateDraftResult =
