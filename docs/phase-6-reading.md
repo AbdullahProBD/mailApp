@@ -47,6 +47,38 @@ The reader, conversation actions and virtualisation still follow.
 - The list reads header metadata only. Message bodies remain encrypted-at-rest
   and are not touched by this surface.
 
+## Interface quality pass
+
+- The mailbox region is labelled by its visible folder title instead of the
+  account-filter heading; the account chips are a labelled group.
+- Unread and message-count badges expose “N unread” / “N messages” as their
+  accessible name, and starred/attachment icons carry hidden text so the row
+  state is not icon- or colour-only. The sender avatar is decorative because the
+  sender name sits beside it.
+- A stable polite live region announces the folder and number of conversations
+  shown after a filter change, without announcing every loaded page.
+- Account colour dots keep a visible account name beside them on wider screens;
+  the dot remains a secondary cue, not the only one.
+- Timestamps use a full date-time tooltip without seconds; the previous ISO title
+  exposed seconds in the UI.
+- The first focus stop is a **Skip to messages** link. It targets the mailbox
+  section, which is focusable and has a visible focus ring.
+- Inner layout uses logical properties (`text-start`, `ms-auto`,
+  `padding-inline-start`), and user-supplied names, subjects and snippets use
+  `dir="auto"`.
+- Nav and filter targets are 32px tall, rows no longer show a hover style while
+  they are not yet clickable, and truncated text keeps a `title` fallback.
+- Loading skeletons are hidden from the accessibility tree so the single
+  skeleton-group status announces once.
+- Activating **Load more** for the final page moves focus to the end-of-list
+  status instead of dropping focus with the removed button; a load-more failure
+  is announced as an alert.
+
+A temporary Playwright audit against a seeded mailbox (one account, long sender
+and subject strings, unread/starred/attachment states) reported no axe
+violations and no horizontal overflow at 320, 768, 1024 and 1440px. The empty
+inbox visual baseline was regenerated for the larger targets.
+
 ## Not yet implemented
 
 - **Virtualisation.** The list renders the loaded pages directly. TanStack

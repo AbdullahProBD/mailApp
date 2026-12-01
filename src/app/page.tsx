@@ -41,6 +41,12 @@ export default async function HomePage() {
 
   return (
     <main className="min-h-full bg-surface-2 px-4 py-8 text-foreground sm:px-6 sm:py-12">
+      <a
+        href="#mailbox-list"
+        className="sr-only focus:not-sr-only focus:absolute focus:start-4 focus:top-4 focus:z-50 focus:rounded-md focus:bg-surface focus:px-3 focus:py-2 focus:text-sm focus:font-medium focus:text-foreground focus:shadow-md"
+      >
+        Skip to messages
+      </a>
       <div className="mx-auto max-w-6xl">
         <header className="flex flex-wrap items-end justify-between gap-4 border-b border-border pb-6">
           <div>
@@ -52,11 +58,11 @@ export default async function HomePage() {
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <Link href="/settings/accounts" className={linkClass}>
-              <Icon name="mail" size={14} className="mr-1.5" />
+              <Icon name="mail" size={14} className="me-1.5" />
               Accounts
             </Link>
             <Link href="/settings" className={linkClass}>
-              <Icon name="shield" size={14} className="mr-1.5" />
+              <Icon name="shield" size={14} className="me-1.5" />
               Security
             </Link>
             <form action={logoutAction}>

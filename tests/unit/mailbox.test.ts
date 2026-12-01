@@ -10,7 +10,9 @@ import {
   listMailboxThreads,
 } from "@/server/repositories/mailbox.repository";
 import { upsertSyncFolders, upsertSyncMessages } from "@/server/repositories/mail-sync.repository";
+import type { OwnerProfile } from "@/server/repositories/owner-profile.repository";
 import { MailboxCursorError } from "@/server/services/mailbox-cursor";
+import { toMailboxThreadView } from "@/server/services/mailbox-view.service";
 import { createTestDatabase, type TestDatabase } from "../helpers/test-database";
 
 let database: TestDatabase;
@@ -258,6 +260,36 @@ describe("mailbox thread pages", () => {
       "Archived project",
     ]);
     expect(all.nextCursor).toBeNull();
+  });
+});
+
+describe("mailbox rows", () => {
+  it("formats a full tooltip timestamp without seconds", () => {
+    const owner = { timezone: "UTC", locale: "en-GB", hourCycle: 24 } as OwnerProfile;
+    const view = toMailboxThreadView(
+      {
+        id: "8e7f0c36-8f7f-4f50-9c0a-6f1a6a0b7c11",
+        accountId: "7a2a4f67-7d1f-4f40-a2c2-6b1f5a9c8d22",
+        accountName: "Work",
+        accountColor: "#3b82f6",
+        subject: "Hello",
+        snippet: null,
+        lastMessageAt: new Date("2026-03-01T14:05:30Z"),
+        messageCount: 1,
+        isRead: false,
+        isStarred: false,
+        latestSenderName: "Sender",
+        latestSenderAddress: "sender@example.com",
+        hasAttachments: false,
+        latestFolderKind: "inbox",
+      },
+      owner,
+      new Date("2026-03-01T20:00:00Z"),
+    );
+
+    expect(view.receivedLabel).toBe("14:05");
+    expect(view.receivedFullLabel).toBe("1 Mar 2026, 14:05");
+    expect(view.receivedFullLabel).not.toMatch(/\d{2}:\d{2}:\d{2}/u);
   });
 });
 
