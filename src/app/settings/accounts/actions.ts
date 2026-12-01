@@ -22,6 +22,7 @@ import {
   CONNECTION_ERROR_MESSAGES,
   testMailConnection,
 } from "@/server/services/mail-connection.service";
+import { stopGmailWatchForAccount } from "@/server/services/mail-push/gmail-watch.service";
 
 const serverSchema = z.object({
   host: z.string().min(1).max(255),
@@ -197,6 +198,10 @@ export async function deleteMailAccountAction(input: unknown) {
   if (parsed.data.confirmation.trim().toLowerCase() !== parsed.data.address.toLowerCase()) {
     return { ok: false as const, error: "Type the account address exactly to confirm." };
   }
+
+  // Best-effort users.stop before the account row (and its encrypted tokens)
+  // disappears. The helper never throws, so cleanup cannot block deletion.
+  await stopGmailWatchForAccount(parsed.data.accountId);
 
   await deleteMailAccount(parsed.data.accountId);
   await appendAuditEntry({

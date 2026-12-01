@@ -34,7 +34,7 @@ const secretHashSchema = z.string().regex(/^[a-f0-9]{64}$/u);
 const upsertSchema = z.object({
   accountId: z.uuid(),
   provider: z.enum(PUSH_PROVIDERS),
-  externalId: z.string().min(1).max(300),
+  externalId: z.string().min(1).max(320),
   resource: z.string().max(1000).nullish(),
   secretHash: secretHashSchema.nullish(),
   expiresAt: z.date(),

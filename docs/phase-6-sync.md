@@ -66,9 +66,9 @@ in `docs/phase-6-push.md`. Bodies, attachments and the reader follow.
   `docs/phase-6-reading.md`; attachment viewing and compose actions continue
   Phase 6. Conversation actions are implemented in
   `docs/phase-6-actions.md`.
-- **Gmail Pub/Sub.** Microsoft Graph subscriptions, webhook validation and
-  renewal are implemented in `docs/phase-6-push.md`. Gmail Pub/Sub and OIDC
-  verification remain.
+- **Push lifecycle events.** Microsoft Graph and Gmail Pub/Sub push are
+  implemented in `docs/phase-6-push.md`. Provider removal/missed events and a
+  visible real-time status are deferred.
 - **Quota and storage usage.** IMAP does not expose a portable quota; Gmail and
   Graph expose message counts, which folder counters use, but not a per-account
   storage quota.

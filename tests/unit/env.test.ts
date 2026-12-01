@@ -118,6 +118,63 @@ describe("server environment validation", () => {
       /SESSION_PEPPER/,
     );
   });
+
+  it("keeps Gmail push optional for installations that only poll", () => {
+    const production = parseServerEnv({
+      ...REQUIRED_ENV,
+      NODE_ENV: "production",
+      TRUSTED_PROXY_HEADERS: "true",
+    });
+    expect(production.GMAIL_PUBSUB_TOPIC).toBeUndefined();
+    expect(production.GMAIL_PUBSUB_SERVICE_ACCOUNT).toBeUndefined();
+
+    // Empty values from a copied .env.example mean "not configured".
+    const blank = parseServerEnv({
+      ...REQUIRED_ENV,
+      GMAIL_PUBSUB_TOPIC: "",
+      GMAIL_PUBSUB_SERVICE_ACCOUNT: "",
+    });
+    expect(blank.GMAIL_PUBSUB_TOPIC).toBeUndefined();
+    expect(blank.GMAIL_PUBSUB_SERVICE_ACCOUNT).toBeUndefined();
+  });
+
+  it("requires Gmail Pub/Sub topic and service account together in production", () => {
+    const production: Record<string, string> = {
+      ...REQUIRED_ENV,
+      NODE_ENV: "production",
+      TRUSTED_PROXY_HEADERS: "true",
+    };
+
+    expect(() =>
+      parseServerEnv({
+        ...production,
+        GMAIL_PUBSUB_TOPIC: "projects/mailapp-tests/topics/gmail-push",
+      }),
+    ).toThrow(/GMAIL_PUBSUB_SERVICE_ACCOUNT/);
+
+    expect(() =>
+      parseServerEnv({
+        ...production,
+        GMAIL_PUBSUB_SERVICE_ACCOUNT: "gmail-push@mailapp-tests.iam.gserviceaccount.com",
+      }),
+    ).toThrow(/GMAIL_PUBSUB_TOPIC/);
+
+    const complete = parseServerEnv({
+      ...production,
+      GMAIL_PUBSUB_TOPIC: "projects/mailapp-tests/topics/gmail-push",
+      GMAIL_PUBSUB_SERVICE_ACCOUNT: "gmail-push@mailapp-tests.iam.gserviceaccount.com",
+    });
+    expect(complete.GMAIL_PUBSUB_TOPIC).toBe("projects/mailapp-tests/topics/gmail-push");
+  });
+
+  it("rejects malformed Gmail Pub/Sub settings", () => {
+    expect(() => parseServerEnv({ ...REQUIRED_ENV, GMAIL_PUBSUB_TOPIC: "gmail-push" })).toThrow(
+      /GMAIL_PUBSUB_TOPIC/,
+    );
+    expect(() =>
+      parseServerEnv({ ...REQUIRED_ENV, GMAIL_PUBSUB_SERVICE_ACCOUNT: "not-an-email" }),
+    ).toThrow(/GMAIL_PUBSUB_SERVICE_ACCOUNT/);
+  });
 });
 
 describe("encryption key parsing", () => {

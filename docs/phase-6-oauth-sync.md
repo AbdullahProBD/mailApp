@@ -105,8 +105,8 @@ opened after its cache expires.
   expunges; Gmail and Graph are reconciled as described above.
 - Gmail multi-label folders, label colours and a synthetic All Mail folder.
 - Gmail send/thread ids and Graph conversation ids as explicit thread keys.
-- Gmail Pub/Sub; Microsoft Graph subscription webhooks are implemented in
-  `docs/phase-6-push.md`.
+- Provider push lifecycle events and a visible real-time status; Microsoft
+  Graph and Gmail Pub/Sub delivery are implemented in `docs/phase-6-push.md`.
 - Per-account storage quotas.
 - Live OAuth end-to-end tests with real Google/Microsoft client credentials.
 
