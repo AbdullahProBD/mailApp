@@ -416,6 +416,45 @@ describe("send draft service", () => {
     expect(firstAddress(decoded.to)?.address).toBe("ada@example.com");
   });
 
+  it("retains a newer draft version edited while the send is in flight", async () => {
+    const account = await seedAccount("gmail", "gmail-race@example.com");
+    const draft = await seedDraft(account.id);
+    let edited = false;
+    const fetchImpl: typeof fetch = async () => {
+      if (!edited) {
+        edited = true;
+        const result = await updateDraft(
+          draft.id,
+          {
+            ...emptyFields,
+            to: draft.to,
+            subject: "Newer edit",
+            bodyHtml: "<p>Newer edit</p>",
+            bodyText: "Newer edit",
+            version: draft.version,
+          },
+          database.db,
+        );
+        if (!result.ok) throw new Error("Could not edit the draft during send");
+      }
+      return new Response(JSON.stringify({ id: "gmail-race-id" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+
+    const result = await sendDraft(
+      draft.id,
+      { version: draft.version },
+      { db: database.db, now, fetchImpl },
+    );
+
+    expect(result).toMatchObject({ ok: true, draftRetained: true });
+    const retained = await getDraft(draft.id, database.db);
+    expect(retained?.subject).toBe("Newer edit");
+    expect(retained?.version).toBe(draft.version + 1);
+  });
+
   it("sends from the selected send-as alias", async () => {
     const account = await seedAccount("gmail", "gmail-alias@example.com");
     const alias = await createAlias(

@@ -1,9 +1,47 @@
-# Phase 7 — Compose: draft storage and the send pipeline
+# Phase 7 — Compose: workspace, drafts and the send pipeline
 
-Status: draft autosave, owner-only draft APIs, reply headers, sanitized
-multipart MIME and provider delivery for Gmail, Microsoft Graph and IMAP+SMTP
-are implemented. Attachments, the Outbox/idempotency key, the reply UI,
-contacts, bulk send and scheduled send remain deferred.
+Status: the composer workspace, TipTap body, recipient tokens, autosaved local
+drafts, templates, signatures, reply headers, sanitized multipart MIME and
+provider delivery for Gmail, Microsoft Graph and IMAP+SMTP are implemented.
+Attachments, the Outbox/idempotency key, the reply UI, contacts autocomplete,
+bulk send and scheduled send remain deferred.
+
+## Composer workspace
+
+- `src/features/compose` owns the client workspace. Up to several drafts can be
+  open at once; only one is expanded, the rest wait in a bottom-left dock.
+- The window floats at the bottom-right on desktop, covers the viewport on
+  mobile, and has a full-screen mode. `Escape` minimises, `Cmd/Ctrl+Enter`
+  sends, and `Cmd/Ctrl+S` saves immediately.
+- A single-account installation starts a draft directly. With multiple
+  accounts, Compose lists the sender accounts first; the From row can still
+  switch to any send-as alias that belongs to the chosen account.
+- Recipients are tokens with a visible remove control. The field accepts
+  pasted comma/semicolon/newline lists, keeps quoted display names intact,
+  rejects malformed addresses, and prevents the same address appearing in
+  another To/Cc/Bcc field.
+- The TipTap editor supports headings, bold/italic/underline/strike, bullet,
+  numbered and task lists, quotes, code blocks, links, text colours, tables,
+  undo/redo and a plain-text mode. Pasted HTML is reduced to the editor schema
+  before insertion.
+- The default signature is inserted once for a new draft; assigned account
+  signatures win over the global default. Templates insert at the cursor and
+  fill an empty subject.
+- The local Drafts view lists server-backed drafts above the provider's synced
+  Drafts folder and opens them back into the composer.
+
+### Autosave and recovery
+
+- Edits become dirty immediately and save after a 1.2-second debounce. The
+  header shows Saving/Saved/Unsaved/Conflict state in a polite live region.
+- A stale `PATCH` returns `409` with the current draft. The composer offers
+  "Keep mine" (retry at the current server version) or "Reload theirs".
+- Every dirty change writes a local recovery snapshot under
+  `mailapp.compose-recovery.v1:<draftId>`. Reopening a draft after a crash
+  offers Restore or Discard when the snapshot is newer and differs from the
+  server copy. A successful save clears it.
+- A dirty composer registers `beforeunload` and saves when the tab becomes
+  hidden. Closing a window saves it; Discard requires confirmation.
 
 ## Draft storage and autosave
 
@@ -38,6 +76,10 @@ Success:
 { "ok": true, "messageId": "<uuid@sender-domain>" }
 ```
 
+If a newer autosave advanced the draft while the provider was sending, the
+response also contains `"draftRetained": true`; the newer edits stay available
+instead of being deleted by the send.
+
 Failure uses a stable code only, never provider text, addresses, tokens or
 credentials:
 
@@ -63,12 +105,14 @@ The route enforces, in order:
 5. loads the parent message for `In-Reply-To`/`References`;
 6. builds and sanitizes the message;
 7. delivers through the account's provider;
-8. deletes the local draft and appends a `mail.message.sent` audit entry.
+8. deletes the local draft only if its version still matches the send snapshot,
+   then appends a `mail.message.sent` audit entry.
 
 The draft is deleted only after the provider accepts the message. Any failure
-keeps it intact. Provider authentication failures mark the account
-`needs_reauth` with the existing account status helper; transient failures do
-not change the account status.
+keeps it intact. A newer edit made while the send was in flight is retained and
+reported with `draftRetained`. Provider authentication failures mark the
+account `needs_reauth` with the existing account status helper; transient
+failures do not change the account status.
 
 ### Idempotency
 
@@ -161,6 +205,14 @@ code is returned.
 
 ## Verified by tests
 
+`tests/app-visual/app.spec.ts` completes setup, seeds one sender, composes a
+draft with recipient tokens, formatting and body text, waits for Saved, opens
+it from the local Drafts view and reopens it after a cold reload.
+
+`tests/unit/compose.test.ts` covers recipient parsing, valid/invalid pasted
+lists, cross-field de-duplication, aliases that belong to another account, the
+optimistic draft lifecycle and the credential-free composer bootstrap.
+
 `tests/unit/compose-send.test.ts` runs against PGlite and scripted
 fetches/transporters:
 
@@ -191,7 +243,8 @@ fetches/transporters:
 - **Reply/forward UI.** Backend threading headers only.
 - **Provider Drafts-folder sync.** Drafts are local; `provider_draft_id` is
   unused.
-- **Contacts, autocomplete, templates and signatures** in the send path.
+- **Contacts and recipient autocomplete.** Paste and manual tokens work; an
+  address book is not built yet.
 - **Bulk personalized send and drip scheduling.**
 - **Send quotas, per-account daily caps, emergency stop and send-level rate
   limiting.** These belong to the Phase 7/8 send-safety work; the route has

@@ -1,5 +1,7 @@
 "use client";
 
+import { useEffect } from "react";
+
 import { Icon } from "@/components/icons/icon";
 import { cn } from "@/lib/utils/cn";
 import { useCompose } from "./compose-provider";
@@ -31,10 +33,21 @@ export function ComposeDraftList({
   accountId: string | null;
   visible: boolean;
 }) {
-  const { drafts, openDraft } = useCompose();
+  const { drafts, openDraft, refreshDrafts } = useCompose();
   const visibleDrafts = accountId
     ? drafts.filter((draft) => draft.accountId === accountId)
     : drafts;
+
+  useEffect(() => {
+    if (!visible) return;
+    const timer = window.setTimeout(() => {
+      void refreshDrafts();
+    }, 0);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [refreshDrafts, visible]);
+
   if (!visible || visibleDrafts.length === 0) return null;
 
   return (
@@ -70,7 +83,7 @@ export function ComposeDraftList({
                   <span className="truncate text-sm font-medium text-foreground" dir="auto">
                     {draft.subject}
                   </span>
-                  <span className="ms-auto shrink-0 text-2xs text-muted-foreground">
+                  <span data-draft-time className="ms-auto shrink-0 text-2xs text-muted-foreground">
                     {updatedLabel(draft.updatedAt)}
                   </span>
                 </span>

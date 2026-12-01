@@ -33,6 +33,16 @@ export function withTransaction<T>(
 let database: Database | null = null;
 let sqlClient: postgres.Sql | null = null;
 
+/**
+ * Route bundles can each evaluate this module. The pool must still be shared
+ * per process, otherwise every route opens its own connection and a pooled
+ * Postgres proxy sees unrelated prepared statements on one session.
+ */
+const globalForDatabase = globalThis as unknown as {
+  __mailappDatabase?: Database | null;
+  __mailappSqlClient?: postgres.Sql | null;
+};
+
 function isLocalHost(databaseUrl: string): boolean {
   try {
     const { hostname } = new URL(databaseUrl);
@@ -50,7 +60,13 @@ function isLocalHost(databaseUrl: string): boolean {
  * single connection keeps serverless invocations cheap.
  */
 export function getDb(): Database {
+  const shared = globalForDatabase.__mailappDatabase;
+  if (shared) {
+    database = shared;
+    return shared;
+  }
   if (database) {
+    globalForDatabase.__mailappDatabase = database;
     return database;
   }
 
@@ -63,18 +79,23 @@ export function getDb(): Database {
     ssl: isLocalHost(env.DATABASE_URL) ? false : "require",
     onnotice: () => undefined,
   });
+  globalForDatabase.__mailappSqlClient = sqlClient;
 
   database = drizzle(sqlClient, { schema });
+  globalForDatabase.__mailappDatabase = database;
   return database;
 }
 
 /** Closes the pooled connection. Safe to call more than once. */
 export async function closeDb(): Promise<void> {
-  if (sqlClient) {
-    await sqlClient.end({ timeout: 5 });
-    sqlClient = null;
+  const client = globalForDatabase.__mailappSqlClient ?? sqlClient;
+  if (client) {
+    await client.end({ timeout: 5 });
   }
+  sqlClient = null;
   database = null;
+  globalForDatabase.__mailappSqlClient = null;
+  globalForDatabase.__mailappDatabase = null;
 }
 
 /**
@@ -85,4 +106,5 @@ export async function closeDb(): Promise<void> {
  */
 export function setDatabaseForTesting(testDatabase: Database | null): void {
   database = testDatabase;
+  globalForDatabase.__mailappDatabase = testDatabase;
 }

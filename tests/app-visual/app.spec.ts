@@ -262,17 +262,23 @@ test("owner setup and authenticated screens", async ({ page }) => {
   await page.getByRole("button", { name: "Drafts", exact: true }).click();
   await expect(page.getByText("Drafts on this device")).toBeVisible();
   await expect(page.getByRole("button", { name: /To ada@example.com/ })).toBeVisible();
-  await expect(page).toHaveScreenshot("drafts-local.png", {
-    fullPage: true,
-    mask: [page.getByText("Just now")],
-  });
+  await page.addStyleTag({ content: "[data-draft-time] { color: transparent; }" });
+  await expect(page).toHaveScreenshot("drafts-local.png", { fullPage: true });
+  // A cold reload must restore the draft from the server, not just memory.
+  await page.reload();
+  await page.getByRole("button", { name: "Drafts", exact: true }).click();
+  await expect(page.getByRole("button", { name: /To ada@example.com/ })).toBeVisible();
   await page.getByRole("button", { name: /To ada@example.com/ }).click();
   await expect(page.getByRole("dialog", { name: /A saved draft/ })).toBeVisible();
   await expect(page.getByRole("textbox", { name: "Message body" })).toContainText(
     "This draft autosaves in the composer.",
   );
+  // The seeded sender has no SMTP credentials, so this exercises the real send
+  // endpoint and the safe error path without network delivery.
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await expect(page.getByText("Add SMTP settings for this account before sending.")).toBeVisible();
 
-  await page.getByRole("link", { name: "Inbox" }).click();
+  await page.goto("/");
   await expect(page.getByRole("heading", { name: "Your inbox" })).toBeVisible();
   await page.getByRole("button", { name: "Sign out", exact: true }).click();
   await expect(page).toHaveURL(/\/login$/);

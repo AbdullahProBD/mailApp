@@ -78,14 +78,10 @@ export function ComposeProvider({
   }, [refreshDrafts]);
 
   useEffect(() => {
-    const timer = window.setTimeout(() => {
-      void refreshDrafts();
-    }, 0);
     return () => {
-      window.clearTimeout(timer);
       if (refreshTimer.current) window.clearTimeout(refreshTimer.current);
     };
-  }, [refreshDrafts]);
+  }, []);
 
   const updateWindowDraft = useCallback(
     (draft: DraftRecord) => {
