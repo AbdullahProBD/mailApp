@@ -238,11 +238,16 @@ export function sanitizeOutboundHtml(html: string): string {
 
 /** Plain-text fallback for a sanitised HTML part. */
 export function htmlToPlainText(html: string): string {
-  return html
+  const withBreaks = html
     .replace(/<\s*br\s*\/?>/giu, "\n")
     .replace(/<\s*li\b[^>]*>/giu, "• ")
-    .replace(/<\s*\/\s*(?:p|div|li|tr|h[1-6]|blockquote|pre|table)\s*>/giu, "\n")
-    .replace(/<[^>]*>/gu, "")
+    .replace(/<\s*\/\s*(?:p|div|li|tr|h[1-6]|blockquote|pre|table)\s*>/giu, "\n");
+  const stripped = sanitizeHtml(withBreaks, {
+    allowedTags: [],
+    allowedAttributes: {},
+    disallowedTagsMode: "discard",
+  });
+  return stripped
     .replace(/&#(\d+);/gu, (_match, code: string) => {
       const value = Number(code);
       return Number.isSafeInteger(value) && value >= 0 && value <= 0x10ffff
@@ -256,6 +261,7 @@ export function htmlToPlainText(html: string): string {
         : "";
     })
     .replace(/&nbsp;/giu, " ")
+    .replace(/\u00a0/gu, " ")
     .replace(/&lt;/giu, "<")
     .replace(/&gt;/giu, ">")
     .replace(/&quot;/giu, '"')
