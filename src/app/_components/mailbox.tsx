@@ -20,6 +20,7 @@ import {
   type MailboxView,
 } from "@/lib/mail/mailbox";
 import type { MailActionKind } from "@/lib/mail/sync";
+import { MAX_SEARCH_HISTORY, SEARCH_OPERATOR_HELP } from "@/lib/mail/search";
 import { cn } from "@/lib/utils/cn";
 
 export interface MailboxAccount {
@@ -52,6 +53,7 @@ const VIEW_ICONS: Readonly<Record<MailboxView, IconName>> = {
 };
 
 const FALLBACK_ACCOUNT_COLOR = "var(--accent)";
+const SEARCH_HISTORY_KEY = "mailapp.search-history.v1";
 
 interface PageResponse {
   ok: boolean;
@@ -59,6 +61,8 @@ interface PageResponse {
   nextCursor?: string | null;
   navigation?: MailboxNavigationView;
   error?: string;
+  message?: string;
+  warnings?: string[];
 }
 
 interface ActionResponse {
@@ -130,6 +134,34 @@ async function requestPage(
   };
 }
 
+async function requestSearch(
+  accountId: string | null,
+  query: string,
+  cursor: string | null,
+  signal: AbortSignal,
+): Promise<{ page: MailboxPageView; warnings: string[] }> {
+  const params = new URLSearchParams({
+    q: query,
+    limit: String(MAILBOX_PAGE_SIZE),
+  });
+  if (accountId) params.set("accountId", accountId);
+  if (cursor) params.set("cursor", cursor);
+
+  const response = await fetch(`/api/mail/search?${params.toString()}`, {
+    cache: "no-store",
+    headers: { accept: "application/json" },
+    signal,
+  });
+  const payload = (await response.json().catch(() => null)) as PageResponse | null;
+  if (!response.ok || !payload?.ok) {
+    throw new Error(payload?.message ?? payload?.error ?? "request-failed");
+  }
+  return {
+    page: { items: payload.items ?? [], nextCursor: payload.nextCursor ?? null },
+    warnings: payload.warnings ?? [],
+  };
+}
+
 /**
  * Unified mailbox: folder rail, account scope and a keyset-paginated list.
  *
@@ -153,8 +185,27 @@ export function Mailbox({ accounts, navigation, initialPage }: MailboxProps) {
   const [undoBusy, setUndoBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [undoNotice, setUndoNotice] = useState<UndoNotice | null>(null);
+  const [searchInput, setSearchInput] = useState("");
+  const [activeSearch, setActiveSearch] = useState<string | null>(null);
+  const [searchHistory, setSearchHistory] = useState<string[]>(() => {
+    if (typeof window === "undefined") return [];
+    try {
+      const stored = window.localStorage.getItem(SEARCH_HISTORY_KEY);
+      if (!stored) return [];
+      const parsed = JSON.parse(stored) as unknown;
+      if (!Array.isArray(parsed)) return [];
+      return parsed
+        .filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+        .slice(0, MAX_SEARCH_HISTORY);
+    } catch {
+      return [];
+    }
+  });
+  const [searchWarnings, setSearchWarnings] = useState<string[]>([]);
+  const [searchFocused, setSearchFocused] = useState(false);
   const filterHeadingId = useId();
   const listTitleId = useId();
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const selectAllRef = useRef<HTMLInputElement | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
@@ -168,7 +219,9 @@ export function Mailbox({ accounts, navigation, initialPage }: MailboxProps) {
   const selectedFolder = selection.folderId
     ? (nav.folders.find((folder) => folder.id === selection.folderId) ?? null)
     : null;
-  const title = selectedFolder?.name ?? MAILBOX_VIEW_LABELS[selection.view];
+  const title = activeSearch
+    ? "Search results"
+    : (selectedFolder?.name ?? MAILBOX_VIEW_LABELS[selection.view]);
   const activeCount =
     selectedFolder?.totalCount ??
     nav.views.find((view) => view.view === selection.view)?.totalCount;
@@ -201,6 +254,9 @@ export function Mailbox({ accounts, navigation, initialPage }: MailboxProps) {
     setUndoNotice(null);
     setSelectedIds(new Set());
     setLastSelectedId(null);
+    setActiveSearch(null);
+    setSearchInput("");
+    setSearchWarnings([]);
     setLoading(true);
     setLoadingMore(false);
     abortRef.current?.abort();
@@ -231,6 +287,76 @@ export function Mailbox({ accounts, navigation, initialPage }: MailboxProps) {
         if (activeQueryRef.current === key) setLoading(false);
       }
     })();
+  }
+
+  function rememberSearch(query: string) {
+    setSearchHistory((current) => {
+      const next = [query, ...current.filter((entry) => entry !== query)].slice(
+        0,
+        MAX_SEARCH_HISTORY,
+      );
+      try {
+        window.localStorage.setItem(SEARCH_HISTORY_KEY, JSON.stringify(next));
+      } catch {
+        // History is optional; a blocked storage area must not break search.
+      }
+      return next;
+    });
+  }
+
+  function performSearch(rawQuery: string, accountOverride: string | null = accountId) {
+    const query = rawQuery.trim().slice(0, 300);
+    if (!query) {
+      clearSearch();
+      return;
+    }
+
+    setSearchInput(query);
+    setActiveSearch(query);
+    setAccountId(accountOverride);
+    setError(null);
+    setMoreError(null);
+    setActionError(null);
+    setUndoNotice(null);
+    setSelectedIds(new Set());
+    setLastSelectedId(null);
+    setLoading(true);
+    setLoadingMore(false);
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const key = `${accountOverride ?? "all"}:search:${query}`;
+    activeQueryRef.current = key;
+
+    void (async () => {
+      try {
+        const result = await requestSearch(accountOverride, query, null, controller.signal);
+        if (activeQueryRef.current !== key) return;
+        setPage(result.page);
+        setSearchWarnings(result.warnings);
+        rememberSearch(query);
+        setAnnouncement(
+          `${String(result.page.items.length)}${result.page.nextCursor ? "+" : ""} results for ${query}.`,
+        );
+      } catch (error) {
+        if (controller.signal.aborted || activeQueryRef.current !== key) return;
+        setPage({ items: [], nextCursor: null });
+        setSearchWarnings([]);
+        setError(
+          error instanceof Error && error.message !== "request-failed"
+            ? error.message
+            : "Could not search mail. Check your connection and try again.",
+        );
+        setAnnouncement("Search failed.");
+      } finally {
+        if (activeQueryRef.current === key) setLoading(false);
+      }
+    })();
+  }
+
+  function clearSearch() {
+    if (!activeSearch && !searchInput) return;
+    changeQuery(accountId, selection);
   }
 
   function toggleSelected(threadId: string, shiftKey: boolean) {
@@ -291,7 +417,7 @@ export function Mailbox({ accounts, navigation, initialPage }: MailboxProps) {
     setActionError(null);
     setSelectedIds(new Set());
     setLastSelectedId(null);
-    setPage(optimisticPage(snapshotPage, new Set(ids), kind, selection));
+    setPage(optimisticPage(snapshotPage, new Set(ids), kind, selection, activeSearch !== null));
 
     try {
       const results = await Promise.all(ids.map((id) => requestAction(id, kind, accountId)));
@@ -314,7 +440,15 @@ export function Mailbox({ accounts, navigation, initialPage }: MailboxProps) {
             : `${String(failures.length)} of ${String(ids.length)} conversations could not be changed. ${firstMessage}`,
         );
         // Successful calls stay applied; failed rows return to the snapshot.
-        setPage(optimisticPage(snapshotPage, new Set(successfulIds), kind, selection));
+        setPage(
+          optimisticPage(
+            snapshotPage,
+            new Set(successfulIds),
+            kind,
+            selection,
+            activeSearch !== null,
+          ),
+        );
       }
 
       if (successfulIds.length > 0 && undoIds.length > 0) {
@@ -389,13 +523,20 @@ export function Mailbox({ accounts, navigation, initialPage }: MailboxProps) {
 
       void (async () => {
         try {
-          const result = await requestPage(accountId, selection, cursor, signal);
+          let nextPage: MailboxPageView;
+          if (activeSearch) {
+            const search = await requestSearch(accountId, activeSearch, cursor, signal);
+            nextPage = search.page;
+            if (activeQueryRef.current === key) setSearchWarnings(search.warnings);
+          } else {
+            nextPage = (await requestPage(accountId, selection, cursor, signal)).page;
+          }
           if (activeQueryRef.current !== key) return;
           setPage((current) => ({
-            items: mergeUnique(current.items, result.page.items),
-            nextCursor: result.page.nextCursor,
+            items: mergeUnique(current.items, nextPage.items),
+            nextCursor: nextPage.nextCursor,
           }));
-          if (fromButton && result.page.nextCursor === null) {
+          if (fromButton && nextPage.nextCursor === null) {
             // The button that had focus is replaced by the end-of-list status.
             requestAnimationFrame(() => endRef.current?.focus());
           }
@@ -407,7 +548,7 @@ export function Mailbox({ accounts, navigation, initialPage }: MailboxProps) {
         }
       })();
     },
-    [accountId, actionBusy, loading, loadingMore, page.nextCursor, selection],
+    [accountId, actionBusy, activeSearch, loading, loadingMore, page.nextCursor, selection],
   );
 
   useEffect(() => {
@@ -435,6 +576,10 @@ export function Mailbox({ accounts, navigation, initialPage }: MailboxProps) {
 
   function selectAccount(nextAccountId: string | null) {
     if (nextAccountId === accountId) return;
+    if (activeSearch) {
+      performSearch(searchInput.trim() || activeSearch, nextAccountId);
+      return;
+    }
     // A custom folder belongs to one account; switching accounts drops the
     // folder scope instead of showing a permanently empty list.
     const folderStillVisible =
@@ -447,12 +592,12 @@ export function Mailbox({ accounts, navigation, initialPage }: MailboxProps) {
   }
 
   function selectView(view: MailboxView) {
-    if (!selection.folderId && selection.view === view) return;
+    if (!activeSearch && !selection.folderId && selection.view === view) return;
     changeQuery(accountId, { view, folderId: null });
   }
 
   function selectFolder(folder: MailboxFolderView) {
-    if (selection.folderId === folder.id) return;
+    if (!activeSearch && selection.folderId === folder.id) return;
     changeQuery(accountId, { view: "all", folderId: folder.id });
   }
 
@@ -465,7 +610,7 @@ export function Mailbox({ accounts, navigation, initialPage }: MailboxProps) {
         <nav aria-label="Mail folders" className="space-y-5">
           <ul className="space-y-0.5">
             {nav.views.map((item) => {
-              const active = !selection.folderId && selection.view === item.view;
+              const active = !activeSearch && !selection.folderId && selection.view === item.view;
               return (
                 <li key={item.view}>
                   <button
@@ -502,12 +647,12 @@ export function Mailbox({ accounts, navigation, initialPage }: MailboxProps) {
                   <li key={folder.id}>
                     <button
                       type="button"
-                      aria-pressed={selection.folderId === folder.id}
+                      aria-pressed={!activeSearch && selection.folderId === folder.id}
                       onClick={() => {
                         selectFolder(folder);
                       }}
                       title={`${folder.name} — ${folder.accountName}`}
-                      className={navItemClass(selection.folderId === folder.id)}
+                      className={navItemClass(!activeSearch && selection.folderId === folder.id)}
                       style={{ paddingInlineStart: `${String(8 + folder.depth * 14)}px` }}
                     >
                       <span
@@ -523,7 +668,9 @@ export function Mailbox({ accounts, navigation, initialPage }: MailboxProps) {
                       </span>
                       {folder.unreadCount > 0 ? (
                         <span
-                          className={unreadBadgeClass(selection.folderId === folder.id)}
+                          className={unreadBadgeClass(
+                            !activeSearch && selection.folderId === folder.id,
+                          )}
                           aria-label={`${String(folder.unreadCount)} unread`}
                         >
                           {formatCount(folder.unreadCount)}
@@ -587,6 +734,137 @@ export function Mailbox({ accounts, navigation, initialPage }: MailboxProps) {
           ))}
         </div>
 
+        <form
+          role="search"
+          className="mt-4"
+          onSubmit={(event) => {
+            event.preventDefault();
+            performSearch(searchInput);
+          }}
+        >
+          <label htmlFor={`${listTitleId}-search`} className="sr-only">
+            Search mail
+          </label>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative min-w-0 flex-1">
+              <Icon
+                name="search"
+                size={16}
+                className="pointer-events-none absolute start-3 top-1/2 -translate-y-1/2 text-muted-foreground"
+              />
+              <input
+                id={`${listTitleId}-search`}
+                ref={searchInputRef}
+                type="search"
+                value={searchInput}
+                onChange={(event) => {
+                  setSearchInput(event.target.value);
+                }}
+                onFocus={() => {
+                  setSearchFocused(true);
+                }}
+                onBlur={() => {
+                  setSearchFocused(false);
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === "Escape") {
+                    event.preventDefault();
+                    clearSearch();
+                  }
+                }}
+                placeholder="Search mail — from:, subject:, has:attachment…"
+                autoComplete="off"
+                className="h-[var(--control-h-md)] w-full rounded-md border border-border bg-surface ps-9 pe-10 text-sm text-foreground shadow-xs outline-none placeholder:text-muted-foreground focus:border-accent focus:ring-2 focus:ring-[var(--accent-ring)] [&::-webkit-search-cancel-button]:hidden"
+              />
+              {searchInput ? (
+                <button
+                  type="button"
+                  aria-label="Clear search"
+                  onMouseDown={(event) => {
+                    event.preventDefault();
+                  }}
+                  onClick={() => {
+                    clearSearch();
+                    searchInputRef.current?.focus();
+                  }}
+                  className="absolute end-1 top-1/2 inline-flex size-8 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-surface-2 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)]"
+                >
+                  <Icon name="x" size={14} />
+                </button>
+              ) : null}
+            </div>
+            <Button type="submit" variant="primary" disabled={searchInput.trim().length === 0}>
+              Search
+            </Button>
+          </div>
+
+          <div className="mt-2 flex flex-wrap items-start gap-x-4 gap-y-2 text-xs text-muted-foreground">
+            <details className="group">
+              <summary className="cursor-pointer rounded-sm font-medium text-foreground underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)]">
+                Search tips
+              </summary>
+              <ul className="mt-2 grid gap-1 sm:grid-cols-2">
+                {SEARCH_OPERATOR_HELP.map((item) => (
+                  <li key={item.operator} className="flex min-w-0 items-baseline gap-1.5">
+                    <code className="shrink-0 rounded bg-surface-3 px-1 py-0.5 font-mono text-2xs text-foreground">
+                      {item.operator}
+                    </code>
+                    <span className="truncate" title={item.example}>
+                      {item.example}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </details>
+
+            {searchHistory.length > 0 && (searchFocused || activeSearch) ? (
+              <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                <span>Recent:</span>
+                {searchHistory.map((query) => (
+                  <button
+                    key={query}
+                    type="button"
+                    onMouseDown={(event) => {
+                      event.preventDefault();
+                    }}
+                    onClick={() => {
+                      performSearch(query);
+                    }}
+                    className="max-w-48 truncate rounded-full border border-border bg-surface px-2 py-0.5 text-2xs text-foreground transition-colors hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)]"
+                    title={query}
+                  >
+                    {query}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  aria-label="Clear search history"
+                  onMouseDown={(event) => {
+                    event.preventDefault();
+                  }}
+                  onClick={() => {
+                    setSearchHistory([]);
+                    try {
+                      window.localStorage.removeItem(SEARCH_HISTORY_KEY);
+                    } catch {
+                      // Storage is optional.
+                    }
+                  }}
+                  className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-surface-2 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)]"
+                >
+                  <Icon name="x" size={12} />
+                </button>
+              </div>
+            ) : null}
+          </div>
+
+          {searchWarnings.length > 0 ? (
+            <p role="status" className="mt-2 text-xs text-warning">
+              {searchWarnings.join(" ")}
+            </p>
+          ) : null}
+        </form>
+
         <div className="mt-3 overflow-hidden rounded-xl border border-border bg-surface">
           <div className="flex items-center gap-3 border-b border-border px-4 py-3">
             {!error && !loading && page.items.length > 0 ? (
@@ -606,7 +884,13 @@ export function Mailbox({ accounts, navigation, initialPage }: MailboxProps) {
             >
               {title}
             </h2>
-            {typeof activeCount === "number" ? (
+            {activeSearch ? (
+              <p className="shrink-0 text-2xs text-muted-foreground">
+                {page.items.length === 1 && !page.nextCursor
+                  ? "1 result"
+                  : `${String(page.items.length)}${page.nextCursor ? "+" : ""} results`}
+              </p>
+            ) : typeof activeCount === "number" ? (
               <p className="shrink-0 text-2xs text-muted-foreground">
                 {activeCount === 1 ? "1 conversation" : `${String(activeCount)} conversations`}
               </p>
@@ -694,13 +978,17 @@ export function Mailbox({ accounts, navigation, initialPage }: MailboxProps) {
           {error ? (
             <div className="p-4">
               <ErrorState
-                title="Mailbox unavailable"
+                title={activeSearch ? "Search unavailable" : "Mailbox unavailable"}
                 description={error}
                 action={
                   <Button
                     size="sm"
                     onClick={() => {
-                      changeQuery(accountId, selection);
+                      if (activeSearch) {
+                        performSearch(activeSearch);
+                      } else {
+                        changeQuery(accountId, selection);
+                      }
                     }}
                   >
                     Try again
@@ -724,21 +1012,30 @@ export function Mailbox({ accounts, navigation, initialPage }: MailboxProps) {
           ) : page.items.length === 0 ? (
             <div className="p-4">
               <EmptyState
-                icon={<Icon name={accounts.length === 0 ? "mail" : "inbox"} size={28} />}
+                icon={
+                  <Icon
+                    name={activeSearch ? "search" : accounts.length === 0 ? "mail" : "inbox"}
+                    size={28}
+                  />
+                }
                 title={
-                  accounts.length === 0
-                    ? "No accounts connected"
-                    : selectedFolder
-                      ? `No mail in ${selectedFolder.name} yet`
-                      : `Nothing in ${title} yet`
+                  activeSearch
+                    ? "No messages match your search"
+                    : accounts.length === 0
+                      ? "No accounts connected"
+                      : selectedFolder
+                        ? `No mail in ${selectedFolder.name} yet`
+                        : `Nothing in ${title} yet`
                 }
                 description={
-                  accounts.length === 0
-                    ? "Connect a mailbox to start reading and sending mail."
-                    : "Sync an account from account settings to bring in the latest messages."
+                  activeSearch
+                    ? `Nothing matched “${activeSearch}”. Try fewer words or remove an operator.`
+                    : accounts.length === 0
+                      ? "Connect a mailbox to start reading and sending mail."
+                      : "Sync an account from account settings to bring in the latest messages."
                 }
                 action={
-                  accounts.length === 0 ? (
+                  activeSearch ? null : accounts.length === 0 ? (
                     <Link
                       href="/settings/accounts"
                       className="inline-flex h-[var(--control-h-sm)] items-center rounded-md border border-border bg-surface px-3 text-xs font-medium text-foreground shadow-xs transition-colors hover:bg-surface-2"
@@ -757,7 +1054,10 @@ export function Mailbox({ accounts, navigation, initialPage }: MailboxProps) {
               />
             </div>
           ) : (
-            <ul aria-label={`${title} messages`} className="divide-y divide-border">
+            <ul
+              aria-label={activeSearch ? "Search results" : `${title} messages`}
+              className="divide-y divide-border"
+            >
               {page.items.map((thread) => (
                 <MailboxRow
                   key={thread.id}
@@ -866,6 +1166,7 @@ function optimisticPage(
   threadIds: ReadonlySet<string>,
   kind: MailActionKind,
   selection: Selection,
+  searchMode = false,
 ): MailboxPageView {
   const items: MailboxThreadView[] = [];
 
@@ -887,6 +1188,10 @@ function optimisticPage(
       if (selection.view !== "starred") items.push({ ...thread, isStarred: false });
       continue;
     }
+
+    // A search result that was archived/trashed no longer belongs in the
+    // current result set; undo restores the captured page.
+    if (searchMode) continue;
 
     // Moving out of a filtered view removes the row. All Mail and Starred keep
     // it because the conversation still belongs there.
