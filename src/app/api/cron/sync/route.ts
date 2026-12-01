@@ -28,6 +28,7 @@ async function run(request: Request): Promise<NextResponse> {
       failed: summary.failed,
       skipped: summary.skipped,
       expiredBodies: summary.expiredBodies,
+      expiredUndos: summary.expiredUndos,
     },
     { headers: HEADERS },
   );

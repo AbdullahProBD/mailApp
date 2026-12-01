@@ -7,12 +7,16 @@ import {
   INITIAL_SYNC_DAYS,
   MAX_BODY_CHARS,
   SyncProviderError,
+  type MailActionDestination,
   type MailFolderKind,
   type MailSyncProvider,
+  type SyncActionOutcome,
+  type SyncActionTarget,
   type SyncAddress,
   type SyncBatch,
   type SyncFolder,
   type SyncInput,
+  type SyncMailAction,
   type SyncMessage,
 } from "@/lib/mail/sync";
 
@@ -29,6 +33,53 @@ const METADATA_HEADERS = [
   "Date",
   "Authentication-Results",
 ] as const;
+
+/** Standard Gmail labels used before the local folder cache catches up. */
+const GMAIL_DESTINATIONS: Partial<Record<MailFolderKind, MailActionDestination>> = {
+  inbox: { providerId: "INBOX", name: "Inbox", kind: "inbox" },
+  archive: { providerId: "ALL", name: "All Mail", kind: "archive" },
+  sent: { providerId: "SENT", name: "Sent", kind: "sent" },
+  drafts: { providerId: "DRAFT", name: "Drafts", kind: "drafts" },
+  spam: { providerId: "SPAM", name: "Spam", kind: "spam" },
+  trash: { providerId: "TRASH", name: "Trash", kind: "trash" },
+};
+
+function gmailDestination(kind: MailFolderKind): MailActionDestination | null {
+  const destination = GMAIL_DESTINATIONS[kind];
+  return destination ? { ...destination } : null;
+}
+
+function gmailLabelChanges(action: SyncMailAction): {
+  addLabelIds: string[];
+  removeLabelIds: string[];
+} {
+  switch (action.kind) {
+    case "read":
+      return { addLabelIds: [], removeLabelIds: ["UNREAD"] };
+    case "unread":
+      return { addLabelIds: ["UNREAD"], removeLabelIds: [] };
+    case "star":
+      return { addLabelIds: ["STARRED"], removeLabelIds: [] };
+    case "unstar":
+      return { addLabelIds: [], removeLabelIds: ["STARRED"] };
+    case "archive":
+      return { addLabelIds: [], removeLabelIds: ["INBOX", "SPAM", "TRASH"] };
+    case "trash":
+      return { addLabelIds: ["TRASH"], removeLabelIds: ["INBOX", "SPAM"] };
+    case "spam":
+      return { addLabelIds: ["SPAM"], removeLabelIds: ["INBOX", "TRASH"] };
+    case "not-spam":
+      return { addLabelIds: ["INBOX"], removeLabelIds: ["SPAM"] };
+    case "move": {
+      const destinationId = action.destination.providerId;
+      return {
+        // "ALL" is implicit in Gmail and cannot be added explicitly.
+        addLabelIds: action.destination.kind === "archive" ? [] : [destinationId],
+        removeLabelIds: ["INBOX", "SPAM", "TRASH"].filter((id) => id !== destinationId),
+      };
+    }
+  }
+}
 
 const profileSchema = z.object({
   historyId: z.string().min(1),
@@ -146,6 +197,10 @@ export function gmailLabelKind(label: Pick<GmailLabel, "id" | "type">): MailFold
       return "spam";
     case "TRASH":
       return "trash";
+    case "ALL":
+      // All Mail is where Gmail keeps archived conversations. It is chosen
+      // only when no Inbox/Sent/Draft/Spam/Trash label applies.
+      return "archive";
     default:
       break;
   }
@@ -220,9 +275,9 @@ function pickFolder(
   for (const id of labelIds) {
     if (folderIdByLabel.has(id)) return id;
   }
-  // An archived message with no user label has no folder we can represent
-  // without pretending it belongs to the inbox.
-  return null;
+  // Gmail may omit the implicit All Mail label from a message. Any message with
+  // no Inbox/Sent/Draft/Spam/Trash or user label is archived.
+  return folderIdByLabel.get("ALL") ?? null;
 }
 
 function mapMessage(
@@ -300,6 +355,28 @@ export function gmailBodyFromMessage(message: GmailMessage): {
   return result;
 }
 
+function gmailStatusError(status: number): never {
+  if (status === 401 || status === 403) {
+    throw new SyncProviderError(
+      "Gmail rejected this connection. Reconnect the account.",
+      "auth",
+      status,
+    );
+  }
+  if (status === 429) {
+    throw new SyncProviderError(
+      "Gmail is limiting requests. Try again shortly.",
+      "network",
+      status,
+    );
+  }
+  throw new SyncProviderError(
+    "Gmail is temporarily unavailable. Try again shortly.",
+    "network",
+    status,
+  );
+}
+
 async function gmailRequest<T>(
   path: string,
   params: Readonly<Record<string, string | readonly string[]>> | undefined,
@@ -330,33 +407,42 @@ async function gmailRequest<T>(
     throw new SyncProviderError("Could not reach Gmail. Try again shortly.", "network");
   }
 
-  if (response.status === 401 || response.status === 403) {
-    throw new SyncProviderError(
-      "Gmail rejected this connection. Reconnect the account.",
-      "auth",
-      response.status,
-    );
-  }
-  if (response.status === 429) {
-    throw new SyncProviderError(
-      "Gmail is limiting requests. Try again shortly.",
-      "network",
-      response.status,
-    );
-  }
-  if (!response.ok) {
-    throw new SyncProviderError(
-      "Gmail is temporarily unavailable. Try again shortly.",
-      "network",
-      response.status,
-    );
-  }
+  if (!response.ok) gmailStatusError(response.status);
 
   const parsed = schema.safeParse(await response.json().catch(() => null));
   if (!parsed.success) {
     throw new SyncProviderError("Gmail returned an unexpected response.", "unknown");
   }
   return parsed.data;
+}
+
+async function gmailMutation(
+  path: string,
+  body: Record<string, unknown>,
+  accessToken: string,
+  fetchImpl: typeof fetch,
+): Promise<void> {
+  let response: Response;
+  try {
+    response = await fetchImpl(`${GMAIL_API}/${path}`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${accessToken}`,
+        accept: "application/json",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(body),
+      cache: "no-store",
+      signal: AbortSignal.timeout(30_000),
+    });
+  } catch (error) {
+    if (error instanceof Error && error.name === "TimeoutError") {
+      throw new SyncProviderError("Gmail took too long to respond.", "timeout");
+    }
+    throw new SyncProviderError("Could not reach Gmail. Try again shortly.", "network");
+  }
+
+  if (!response.ok) gmailStatusError(response.status);
 }
 
 function historyMessageIds(page: GmailHistory): string[] {
@@ -584,6 +670,21 @@ export function createGmailProvider(
       );
       return gmailBodyFromMessage(message);
     },
+    async applyAction(
+      target: SyncActionTarget,
+      action: SyncMailAction,
+    ): Promise<SyncActionOutcome> {
+      const changes = gmailLabelChanges(action);
+      if (changes.addLabelIds.length === 0 && changes.removeLabelIds.length === 0) return {};
+      await gmailMutation(
+        `messages/${encodeURIComponent(target.providerMessageId)}/modify`,
+        changes,
+        account.accessToken,
+        fetchImpl,
+      );
+      return {};
+    },
+    actionDestination: gmailDestination,
   };
 }
 
@@ -594,4 +695,5 @@ export const __test = {
   splitReferences,
   foldersFromLabels,
   gmailBodyFromMessage,
+  gmailLabelChanges,
 };

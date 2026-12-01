@@ -364,6 +364,21 @@ export const senderImageAllowlist = pgTable("sender_image_allowlist", {
   ...timestamps,
 });
 
+export const mailActionUndo = pgTable(
+  "mail_action_undo",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    threadId: uuid("thread_id")
+      .notNull()
+      .references(() => threads.id, { onDelete: "cascade" }),
+    kind: text("kind").notNull(),
+    state: jsonb("state").notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    ...timestamps,
+  },
+  (table) => [index("mail_action_undo_expires_idx").on(table.expiresAt)],
+);
+
 export const attachments = pgTable(
   "attachments",
   {

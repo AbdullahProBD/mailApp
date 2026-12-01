@@ -50,12 +50,14 @@ implemented (`docs/phase-6-oauth-sync.md`, `docs/ops/scheduler.md`,
 ## Not yet implemented
 
 - **Provider-side flag, move and deletion changes.** Existing messages are not
-  re-fetched when read/starred changes on the provider; Gmail multi-label
+  re-fetched when read/starred changes outside MailApp; Gmail multi-label
   semantics and Graph folder moves are simplified (see
-  `docs/phase-6-oauth-sync.md`).
-- **Attachments and conversation actions.** The reader and lazy body cache are
-  implemented in `docs/phase-6-reading.md`; attachment viewing, reply and bulk
-  actions continue Phase 6.
+  `docs/phase-6-oauth-sync.md`). Actions taken inside MailApp are synced and
+  documented in `docs/phase-6-actions.md`.
+- **Attachments.** The reader and lazy body cache are implemented in
+  `docs/phase-6-reading.md`; attachment viewing and compose actions continue
+  Phase 6. Conversation actions are implemented in
+  `docs/phase-6-actions.md`.
 - **Provider push webhooks.** Gmail Pub/Sub and Microsoft Graph subscription
   renewal will call the same sync service; signature verification and replay
   protection come with those providers.

@@ -11,10 +11,13 @@ import {
   SyncProviderError,
   type MailFolderKind,
   type MailSyncProvider,
+  type SyncActionOutcome,
+  type SyncActionTarget,
   type SyncAddress,
   type SyncBatch,
   type SyncFolder,
   type SyncInput,
+  type SyncMailAction,
   type SyncMessage,
 } from "@/lib/mail/sync";
 
@@ -102,6 +105,11 @@ interface FetchedMessage {
 }
 
 const MAX_BODY_BYTES = 20 * 1024 * 1024;
+
+function messageUid(providerMessageId: string): number | null {
+  const uid = Number.parseInt(providerMessageId, 10);
+  return Number.isSafeInteger(uid) && uid > 0 ? uid : null;
+}
 
 function headerValue(headers: Buffer | undefined, name: string): string | null {
   if (!headers) return null;
@@ -349,8 +357,8 @@ export function createImapProvider(account: ImapProviderAccount): MailSyncProvid
       if (!target.folderProviderId) {
         throw new SyncProviderError("This message's folder is no longer available.", "unknown");
       }
-      const uid = Number.parseInt(target.providerMessageId, 10);
-      if (!Number.isSafeInteger(uid) || uid <= 0) {
+      const uid = messageUid(target.providerMessageId);
+      if (!uid) {
         throw new SyncProviderError("This message cannot be opened.", "unknown");
       }
 
@@ -377,6 +385,75 @@ export function createImapProvider(account: ImapProviderAccount): MailSyncProvid
           throw new SyncProviderError("This message is too large to open here.", "unknown");
         }
         return { html, text };
+      } finally {
+        await client.logout().catch(() => undefined);
+      }
+    },
+    async applyAction(
+      target: SyncActionTarget,
+      action: SyncMailAction,
+    ): Promise<SyncActionOutcome> {
+      const credentials = account.credentials;
+      const password = typeof credentials?.password === "string" ? credentials.password : null;
+      const user =
+        typeof credentials?.user === "string" && credentials.user.length > 0
+          ? credentials.user
+          : account.address;
+      if (!credentials || !password) {
+        throw new SyncConfigurationError(
+          "This account needs an app password to change messages.",
+          "credentials-missing",
+        );
+      }
+      if (!target.folderProviderId) {
+        throw new SyncProviderError("This message's folder is no longer available.", "unknown");
+      }
+      const uid = messageUid(target.providerMessageId);
+      if (!uid) {
+        throw new SyncProviderError("This message cannot be changed.", "unknown");
+      }
+      if ("destination" in action && action.destination.providerId === target.folderProviderId) {
+        return {};
+      }
+
+      const server = resolveServer(account, credentials);
+      const client = createImapClient(server, user, password);
+      try {
+        await client.connect();
+        await client.mailboxOpen(target.folderProviderId);
+
+        if (action.kind === "read" || action.kind === "unread") {
+          const updated =
+            action.kind === "read"
+              ? await client.messageFlagsRemove(String(uid), ["\\Seen"], { uid: true })
+              : await client.messageFlagsAdd(String(uid), ["\\Seen"], { uid: true });
+          if (!updated) {
+            throw new SyncProviderError("The mail server did not accept this change.", "unknown");
+          }
+          return {};
+        }
+        if (action.kind === "star" || action.kind === "unstar") {
+          const updated =
+            action.kind === "star"
+              ? await client.messageFlagsAdd(String(uid), ["\\Flagged"], { uid: true })
+              : await client.messageFlagsRemove(String(uid), ["\\Flagged"], { uid: true });
+          if (!updated) {
+            throw new SyncProviderError("The mail server did not accept this change.", "unknown");
+          }
+          return {};
+        }
+
+        if (!("destination" in action)) {
+          throw new SyncProviderError("This action is not supported.", "unknown");
+        }
+        const moved = await client.messageMove(String(uid), action.destination.providerId, {
+          uid: true,
+        });
+        if (!moved) {
+          throw new SyncProviderError("The mail server did not move this message.", "unknown");
+        }
+        const newUid = moved.uidMap?.get(uid);
+        return newUid ? { providerMessageId: String(newUid) } : {};
       } finally {
         await client.logout().catch(() => undefined);
       }
