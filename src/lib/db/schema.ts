@@ -234,6 +234,32 @@ export const mailSyncState = pgTable("mail_sync_state", {
   ...timestamps,
 });
 
+export const mailPushSubscriptions = pgTable(
+  "mail_push_subscriptions",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    accountId: uuid("account_id")
+      .notNull()
+      .unique()
+      .references(() => mailAccounts.id, { onDelete: "cascade" }),
+    provider: text("provider").notNull(),
+    externalId: text("external_id").notNull(),
+    resource: text("resource"),
+    secretHash: text("secret_hash"),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    status: text("status").notNull().default("active"),
+    lastError: text("last_error"),
+    lastErrorAt: timestamp("last_error_at", { withTimezone: true }),
+    nextAttemptAt: timestamp("next_attempt_at", { withTimezone: true }),
+    lastRenewedAt: timestamp("last_renewed_at", { withTimezone: true }),
+    ...timestamps,
+  },
+  (table) => [
+    uniqueIndex("mail_push_subscriptions_external_unique").on(table.provider, table.externalId),
+    index("mail_push_subscriptions_due_idx").on(table.status, table.expiresAt, table.nextAttemptAt),
+  ],
+);
+
 export const folders = pgTable(
   "folders",
   {
