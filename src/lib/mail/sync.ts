@@ -66,6 +66,45 @@ export interface SyncBodyTarget {
   folderProviderId: string | null;
 }
 
+/** Provider-neutral conversation actions. */
+export const MAIL_ACTION_KINDS = [
+  "read",
+  "unread",
+  "star",
+  "unstar",
+  "archive",
+  "trash",
+  "spam",
+  "not-spam",
+  "move",
+] as const;
+
+export type MailActionKind = (typeof MAIL_ACTION_KINDS)[number];
+
+/** A folder the provider can move a message into. */
+export interface MailActionDestination {
+  providerId: string;
+  name: string;
+  kind: MailFolderKind;
+}
+
+export interface SyncActionTarget {
+  providerMessageId: string;
+  folderProviderId: string | null;
+}
+
+export type SyncMailAction =
+  | { kind: "read" | "unread" | "star" | "unstar" }
+  | {
+      kind: "archive" | "trash" | "spam" | "not-spam" | "move";
+      destination: MailActionDestination;
+    };
+
+export interface SyncActionOutcome {
+  /** Some providers (Graph, IMAP) assign a new id after a move. */
+  providerMessageId?: string;
+}
+
 export interface SyncMessageBody {
   html: string | null;
   text: string | null;
@@ -80,6 +119,16 @@ export interface MailSyncProvider {
    * sync headers only; the reader reports that instead of inventing content.
    */
   fetchBody?(target: SyncBodyTarget): Promise<SyncMessageBody>;
+  /**
+   * Applies one read/star/archive/trash/spam/move action. Optional providers
+   * expose a stable failure through SyncProviderError, never raw API text.
+   */
+  applyAction?(target: SyncActionTarget, action: SyncMailAction): Promise<SyncActionOutcome>;
+  /**
+   * Returns a standard folder the local cache has not seen yet, so the first
+   * action after a fresh connect does not wait for another sync.
+   */
+  actionDestination?(kind: MailFolderKind): MailActionDestination | null;
 }
 
 export interface SyncResultSummary {

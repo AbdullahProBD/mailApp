@@ -1,7 +1,8 @@
 # Phase 6 — Reading surface
 
-Status: the thread list, folder navigation, reader and lazy body loading are
-implemented. Conversation actions, virtualisation and search still follow.
+Status: the thread list, folder navigation, reader, lazy body loading and
+conversation actions are implemented. Virtualisation, search and provider push
+events still follow. Action details are in `docs/phase-6-actions.md`.
 
 ## What was built
 
@@ -144,12 +145,12 @@ inbox visual baseline was regenerated for the larger targets.
 - **Virtualisation.** The list renders the loaded pages directly. TanStack
   Virtual and the 50,000-message/60 fps acceptance target remain a separate
   follow-up.
-- **Row actions.** Hover quick actions, multi-select, bulk actions with undo and
-  optimistic provider sync are not wired yet.
 - **Attachments.** The reader names that attachments exist but cannot inline or
   download them yet.
-- **Conversation actions.** Reply, forward, star, archive, delete and mark read
-  still need optimistic provider sync and undo.
+- **Remaining conversation actions.** Inline reply, reply all, forward, print,
+  source view, mute, report phishing and arbitrary label editing are still
+  deferred. Star, archive, trash, spam, read/unread and move are implemented in
+  `docs/phase-6-actions.md`.
 - **Contact-aware spoof detection.** The banner uses provider authentication
   results; comparing a display name against known contacts is not implemented
   yet.

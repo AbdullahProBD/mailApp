@@ -13,7 +13,8 @@ schedulers usually send `POST`.
 
 ## What a tick does
 
-1. Deletes expired encrypted reader-body cache rows in bounded index-backed work.
+1. Deletes expired encrypted reader-body cache rows and expired action-undo
+   records in bounded index-backed work.
 2. Selects accounts whose configured interval has elapsed, oldest sync first.
 3. Skips `needs_reauth` and `disconnected` accounts, accounts with a live sync
    lease, and accounts inside failure backoff.
@@ -34,7 +35,8 @@ The response is intentionally small:
   "succeeded": 2,
   "failed": 1,
   "skipped": 0,
-  "expiredBodies": 0
+  "expiredBodies": 0,
+  "expiredUndos": 0
 }
 ```
 
@@ -87,7 +89,7 @@ the secret in the scheduler's secret store, not in SQL or source control.
 - `skipped > 0` means the 45-second budget or the five-account limit was reached.
   Increase the trigger frequency rather than raising the tick limits without
   checking the deployment's function timeout.
-- Apply migrations `0019`, `0020` and `0021` before enabling the scheduler.
+- Apply migrations `0019` through `0022` before enabling the scheduler.
 
 ## Deferred
 

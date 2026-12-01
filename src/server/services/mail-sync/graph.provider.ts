@@ -6,18 +6,37 @@ import {
   INITIAL_SYNC_DAYS,
   MAX_BODY_CHARS,
   SyncProviderError,
+  type MailActionDestination,
   type MailFolderKind,
   type MailSyncProvider,
+  type SyncActionOutcome,
+  type SyncActionTarget,
   type SyncAddress,
   type SyncBatch,
   type SyncFolder,
   type SyncInput,
+  type SyncMailAction,
   type SyncMessage,
 } from "@/lib/mail/sync";
 
 const GRAPH_API = "https://graph.microsoft.com/v1.0";
 const OVERLAP_MS = 15 * 60_000;
 const MAX_FOLDER_REQUESTS = 20;
+
+/** Graph accepts well-known folder names as move destinations. */
+const GRAPH_DESTINATIONS: Partial<Record<MailFolderKind, MailActionDestination>> = {
+  inbox: { providerId: "inbox", name: "Inbox", kind: "inbox" },
+  archive: { providerId: "archive", name: "Archive", kind: "archive" },
+  sent: { providerId: "sentitems", name: "Sent Items", kind: "sent" },
+  drafts: { providerId: "drafts", name: "Drafts", kind: "drafts" },
+  spam: { providerId: "junkemail", name: "Junk Email", kind: "spam" },
+  trash: { providerId: "deleteditems", name: "Deleted Items", kind: "trash" },
+};
+
+function graphDestination(kind: MailFolderKind): MailActionDestination | null {
+  const destination = GRAPH_DESTINATIONS[kind];
+  return destination ? { ...destination } : null;
+}
 
 const MESSAGE_SELECT = [
   "id",
@@ -190,6 +209,28 @@ function safeGraphUrl(value: string): string {
   return url.toString();
 }
 
+function graphStatusError(status: number): never {
+  if (status === 401 || status === 403) {
+    throw new SyncProviderError(
+      "Microsoft rejected this connection. Reconnect the account.",
+      "auth",
+      status,
+    );
+  }
+  if (status === 429) {
+    throw new SyncProviderError(
+      "Microsoft is limiting requests. Try again shortly.",
+      "network",
+      status,
+    );
+  }
+  throw new SyncProviderError(
+    "Microsoft mail is temporarily unavailable. Try again shortly.",
+    "network",
+    status,
+  );
+}
+
 async function graphRequest<T>(
   pathOrUrl: string,
   schema: z.ZodType<T>,
@@ -213,27 +254,44 @@ async function graphRequest<T>(
     throw new SyncProviderError("Could not reach Microsoft mail. Try again shortly.", "network");
   }
 
-  if (response.status === 401 || response.status === 403) {
-    throw new SyncProviderError(
-      "Microsoft rejected this connection. Reconnect the account.",
-      "auth",
-      response.status,
-    );
+  if (!response.ok) graphStatusError(response.status);
+
+  const parsed = schema.safeParse(await response.json().catch(() => null));
+  if (!parsed.success) {
+    throw new SyncProviderError("Microsoft returned an unexpected response.", "unknown");
   }
-  if (response.status === 429) {
-    throw new SyncProviderError(
-      "Microsoft is limiting requests. Try again shortly.",
-      "network",
-      response.status,
-    );
+  return parsed.data;
+}
+
+async function graphMutation<T>(
+  path: string,
+  method: "PATCH" | "POST",
+  body: Record<string, unknown>,
+  schema: z.ZodType<T>,
+  accessToken: string,
+  fetchImpl: typeof fetch,
+): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetchImpl(`${GRAPH_API}${path}`, {
+      method,
+      headers: {
+        authorization: `Bearer ${accessToken}`,
+        accept: "application/json",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(body),
+      cache: "no-store",
+      signal: AbortSignal.timeout(30_000),
+    });
+  } catch (error) {
+    if (error instanceof Error && error.name === "TimeoutError") {
+      throw new SyncProviderError("Microsoft mail took too long to respond.", "timeout");
+    }
+    throw new SyncProviderError("Could not reach Microsoft mail. Try again shortly.", "network");
   }
-  if (!response.ok) {
-    throw new SyncProviderError(
-      "Microsoft mail is temporarily unavailable. Try again shortly.",
-      "network",
-      response.status,
-    );
-  }
+
+  if (!response.ok) graphStatusError(response.status);
 
   const parsed = schema.safeParse(await response.json().catch(() => null));
   if (!parsed.success) {
@@ -468,6 +526,52 @@ export function createGraphProvider(
       if (type === "text") return { html: null, text: content };
       return { html: null, text: null };
     },
+    async applyAction(
+      target: SyncActionTarget,
+      action: SyncMailAction,
+    ): Promise<SyncActionOutcome> {
+      const messagePath = `/me/messages/${encodeURIComponent(target.providerMessageId)}`;
+      switch (action.kind) {
+        case "read":
+        case "unread":
+          await graphMutation(
+            messagePath,
+            "PATCH",
+            { isRead: action.kind === "read" },
+            z.unknown(),
+            account.accessToken,
+            fetchImpl,
+          );
+          return {};
+        case "star":
+        case "unstar":
+          await graphMutation(
+            messagePath,
+            "PATCH",
+            { flag: { flagStatus: action.kind === "star" ? "flagged" : "notFlagged" } },
+            z.unknown(),
+            account.accessToken,
+            fetchImpl,
+          );
+          return {};
+        case "archive":
+        case "trash":
+        case "spam":
+        case "not-spam":
+        case "move": {
+          const moved = await graphMutation(
+            `${messagePath}/move`,
+            "POST",
+            { destinationId: action.destination.providerId },
+            z.object({ id: z.string().min(1) }),
+            account.accessToken,
+            fetchImpl,
+          );
+          return { providerMessageId: moved.id };
+        }
+      }
+    },
+    actionDestination: graphDestination,
   };
 }
 

@@ -3,7 +3,9 @@
 import Link from "next/link";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 
-import { Avatar } from "@/components/ui/avatar";
+import { MailboxRow } from "@/app/_components/mailbox-row";
+import { UndoToast } from "@/app/_components/mailbox-undo";
+import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { EmptyState, ErrorState } from "@/components/ui/states";
 import { Skeleton, SkeletonGroup } from "@/components/ui/skeleton";
@@ -17,6 +19,7 @@ import {
   type MailboxThreadView,
   type MailboxView,
 } from "@/lib/mail/mailbox";
+import type { MailActionKind } from "@/lib/mail/sync";
 import { cn } from "@/lib/utils/cn";
 
 export interface MailboxAccount {
@@ -56,6 +59,46 @@ interface PageResponse {
   nextCursor?: string | null;
   navigation?: MailboxNavigationView;
   error?: string;
+}
+
+interface ActionResponse {
+  ok: boolean;
+  undoId?: string;
+  navigation?: MailboxNavigationView;
+  error?: string;
+  message?: string;
+}
+
+interface UndoNotice {
+  message: string;
+  undoIds: string[];
+  page: MailboxPageView;
+  navigation: MailboxNavigationView;
+  scopeAccountId: string | null;
+}
+
+async function requestAction(
+  threadId: string,
+  kind: MailActionKind,
+  scopeAccountId: string | null,
+): Promise<ActionResponse> {
+  const response = await fetch(`/api/mail/threads/${threadId}/actions`, {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json" },
+    body: JSON.stringify({ action: kind, scopeAccountId }),
+  });
+  const payload = (await response.json().catch(() => null)) as ActionResponse | null;
+  return payload ?? { ok: false, error: "request-failed" };
+}
+
+async function requestUndo(undoId: string, scopeAccountId: string | null): Promise<ActionResponse> {
+  const response = await fetch(`/api/mail/actions/${undoId}/undo`, {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json" },
+    body: JSON.stringify({ scopeAccountId }),
+  });
+  const payload = (await response.json().catch(() => null)) as ActionResponse | null;
+  return payload ?? { ok: false, error: "request-failed" };
 }
 
 async function requestPage(
@@ -104,13 +147,22 @@ export function Mailbox({ accounts, navigation, initialPage }: MailboxProps) {
   const [error, setError] = useState<string | null>(null);
   const [moreError, setMoreError] = useState<string | null>(null);
   const [announcement, setAnnouncement] = useState("");
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [lastSelectedId, setLastSelectedId] = useState<string | null>(null);
+  const [actionBusy, setActionBusy] = useState(false);
+  const [undoBusy, setUndoBusy] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [undoNotice, setUndoNotice] = useState<UndoNotice | null>(null);
   const filterHeadingId = useId();
   const listTitleId = useId();
+  const selectAllRef = useRef<HTMLInputElement | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
   const activeQueryRef = useRef("");
   const sentinelRef = useRef<HTMLDivElement | null>(null);
   const endRef = useRef<HTMLSpanElement | null>(null);
+  const actionBusyRef = useRef(false);
+  const undoBusyRef = useRef(false);
   const showAccountNames = accounts.length > 1;
 
   const selectedFolder = selection.folderId
@@ -120,12 +172,35 @@ export function Mailbox({ accounts, navigation, initialPage }: MailboxProps) {
   const activeCount =
     selectedFolder?.totalCount ??
     nav.views.find((view) => view.view === selection.view)?.totalCount;
+  const allVisibleSelected =
+    page.items.length > 0 && page.items.every((thread) => selectedIds.has(thread.id));
+  const someVisibleSelected = page.items.some((thread) => selectedIds.has(thread.id));
+
+  useEffect(() => {
+    if (selectAllRef.current) {
+      selectAllRef.current.indeterminate = someVisibleSelected && !allVisibleSelected;
+    }
+  }, [allVisibleSelected, someVisibleSelected]);
+
+  useEffect(() => {
+    if (!undoNotice) return;
+    const timer = window.setTimeout(() => {
+      if (!undoBusy) setUndoNotice(null);
+    }, 10_000);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [undoNotice, undoBusy]);
 
   function changeQuery(nextAccountId: string | null, nextSelection: Selection) {
     setAccountId(nextAccountId);
     setSelection(nextSelection);
     setError(null);
     setMoreError(null);
+    setActionError(null);
+    setUndoNotice(null);
+    setSelectedIds(new Set());
+    setLastSelectedId(null);
     setLoading(true);
     setLoadingMore(false);
     abortRef.current?.abort();
@@ -158,9 +233,154 @@ export function Mailbox({ accounts, navigation, initialPage }: MailboxProps) {
     })();
   }
 
+  function toggleSelected(threadId: string, shiftKey: boolean) {
+    setSelectedIds((current) => {
+      const next = new Set(current);
+      const currentIndex = page.items.findIndex((thread) => thread.id === threadId);
+      const lastIndex = lastSelectedId
+        ? page.items.findIndex((thread) => thread.id === lastSelectedId)
+        : -1;
+      const shouldSelect = !current.has(threadId);
+
+      if (shiftKey && currentIndex >= 0 && lastIndex >= 0) {
+        const [start, end] =
+          currentIndex < lastIndex ? [currentIndex, lastIndex] : [lastIndex, currentIndex];
+        for (let index = start; index <= end; index += 1) {
+          const thread = page.items[index];
+          if (!thread) continue;
+          if (shouldSelect) {
+            next.add(thread.id);
+          } else {
+            next.delete(thread.id);
+          }
+        }
+      } else if (shouldSelect) {
+        next.add(threadId);
+      } else {
+        next.delete(threadId);
+      }
+      return next;
+    });
+    setLastSelectedId(threadId);
+  }
+
+  function toggleSelectAll() {
+    if (allVisibleSelected) {
+      setSelectedIds((current) => {
+        const next = new Set(current);
+        for (const thread of page.items) next.delete(thread.id);
+        return next;
+      });
+    } else {
+      setSelectedIds((current) => {
+        const next = new Set(current);
+        for (const thread of page.items) next.add(thread.id);
+        return next;
+      });
+    }
+  }
+
+  async function runAction(threadIds: readonly string[], kind: MailActionKind) {
+    if (actionBusyRef.current || threadIds.length === 0 || loading || loadingMore) return;
+    const ids = [...new Set(threadIds)];
+    const snapshotPage = page;
+    const snapshotNav = nav;
+    const key = activeQueryRef.current;
+    actionBusyRef.current = true;
+    setActionBusy(true);
+    setActionError(null);
+    setSelectedIds(new Set());
+    setLastSelectedId(null);
+    setPage(optimisticPage(snapshotPage, new Set(ids), kind, selection));
+
+    try {
+      const results = await Promise.all(ids.map((id) => requestAction(id, kind, accountId)));
+      const successfulIds = ids.filter((_, index) => results[index]?.ok);
+      const failures = results.filter((result) => !result.ok);
+      const undoIds = results.flatMap((result) =>
+        result.ok && result.undoId ? [result.undoId] : [],
+      );
+      const latestNavigation = [...results]
+        .reverse()
+        .find((result) => result.ok && result.navigation)?.navigation;
+
+      if (activeQueryRef.current !== key) return;
+      if (latestNavigation) setNav(latestNavigation);
+      if (failures.length > 0) {
+        const firstMessage = failures[0]?.message ?? "Could not change that conversation.";
+        setActionError(
+          failures.length === 1
+            ? firstMessage
+            : `${String(failures.length)} of ${String(ids.length)} conversations could not be changed. ${firstMessage}`,
+        );
+        // Successful calls stay applied; failed rows return to the snapshot.
+        setPage(optimisticPage(snapshotPage, new Set(successfulIds), kind, selection));
+      }
+
+      if (successfulIds.length > 0 && undoIds.length > 0) {
+        const message = describeAction(kind, successfulIds.length);
+        setUndoNotice({
+          message,
+          undoIds,
+          page: snapshotPage,
+          navigation: snapshotNav,
+          scopeAccountId: accountId,
+        });
+        setAnnouncement(`${message}. Undo available.`);
+      } else if (failures.length === 0) {
+        setAnnouncement("No conversations were changed.");
+      }
+    } catch {
+      if (activeQueryRef.current === key) {
+        setPage(snapshotPage);
+        setNav(snapshotNav);
+      }
+      setActionError("Could not reach the server. Check your connection and try again.");
+      setAnnouncement("Action failed.");
+    } finally {
+      actionBusyRef.current = false;
+      setActionBusy(false);
+    }
+  }
+
+  async function undoLastAction() {
+    const notice = undoNotice;
+    if (!notice || undoBusyRef.current) return;
+    undoBusyRef.current = true;
+    setUndoBusy(true);
+    setActionError(null);
+    try {
+      const results = await Promise.all(
+        notice.undoIds.map((undoId) => requestUndo(undoId, notice.scopeAccountId)),
+      );
+      const failures = results.filter((result) => !result.ok);
+      if (failures.length > 0) {
+        setActionError(
+          failures[0]?.message ??
+            "Could not undo that change. Refresh the mailbox to see its state.",
+        );
+        setAnnouncement("Undo failed.");
+      } else {
+        const latestNavigation = [...results]
+          .reverse()
+          .find((result) => result.ok && result.navigation)?.navigation;
+        setPage(notice.page);
+        setNav(latestNavigation ?? notice.navigation);
+        setAnnouncement("Change undone.");
+      }
+      setUndoNotice(null);
+    } catch {
+      setActionError("Could not reach the server to undo that change.");
+      setAnnouncement("Undo failed.");
+    } finally {
+      undoBusyRef.current = false;
+      setUndoBusy(false);
+    }
+  }
+
   const loadMore = useCallback(
     (fromButton = false) => {
-      if (loading || loadingMore || !page.nextCursor) return;
+      if (loading || loadingMore || actionBusy || !page.nextCursor) return;
       const key = activeQueryRef.current;
       const signal = abortRef.current?.signal ?? new AbortController().signal;
       const cursor = page.nextCursor;
@@ -187,7 +407,7 @@ export function Mailbox({ accounts, navigation, initialPage }: MailboxProps) {
         }
       })();
     },
-    [accountId, loading, loadingMore, page.nextCursor, selection],
+    [accountId, actionBusy, loading, loadingMore, page.nextCursor, selection],
   );
 
   useEffect(() => {
@@ -368,16 +588,108 @@ export function Mailbox({ accounts, navigation, initialPage }: MailboxProps) {
         </div>
 
         <div className="mt-3 overflow-hidden rounded-xl border border-border bg-surface">
-          <div className="flex items-baseline justify-between gap-3 border-b border-border px-4 py-3">
-            <h2 id={listTitleId} className="text-sm font-semibold text-foreground">
+          <div className="flex items-center gap-3 border-b border-border px-4 py-3">
+            {!error && !loading && page.items.length > 0 ? (
+              <input
+                ref={selectAllRef}
+                type="checkbox"
+                checked={allVisibleSelected}
+                disabled={actionBusy}
+                onChange={toggleSelectAll}
+                aria-label="Select all conversations in this view"
+                className="size-4 shrink-0 cursor-pointer rounded border-border accent-[var(--accent)] disabled:cursor-not-allowed"
+              />
+            ) : null}
+            <h2
+              id={listTitleId}
+              className="min-w-0 flex-1 truncate text-sm font-semibold text-foreground"
+            >
               {title}
             </h2>
             {typeof activeCount === "number" ? (
-              <p className="text-2xs text-muted-foreground">
+              <p className="shrink-0 text-2xs text-muted-foreground">
                 {activeCount === 1 ? "1 conversation" : `${String(activeCount)} conversations`}
               </p>
             ) : null}
           </div>
+
+          {selectedIds.size > 0 ? (
+            <div
+              role="group"
+              aria-label={`${String(selectedIds.size)} selected conversations`}
+              className="flex flex-wrap items-center gap-1.5 border-b border-border bg-accent-soft/30 px-3 py-2"
+            >
+              <p className="me-1 text-xs font-semibold text-foreground">
+                {selectedIds.size === 1 ? "1 selected" : `${String(selectedIds.size)} selected`}
+              </p>
+              <BulkAction
+                icon="archive"
+                label="Archive"
+                disabled={actionBusy}
+                onClick={() => void runAction([...selectedIds], "archive")}
+              />
+              <BulkAction
+                icon="trash"
+                label="Trash"
+                disabled={actionBusy}
+                onClick={() => void runAction([...selectedIds], "trash")}
+              />
+              <BulkAction
+                icon="mail"
+                label="Mark read"
+                disabled={actionBusy}
+                onClick={() => void runAction([...selectedIds], "read")}
+              />
+              <BulkAction
+                icon="eye-off"
+                label="Mark unread"
+                disabled={actionBusy}
+                onClick={() => void runAction([...selectedIds], "unread")}
+              />
+              <BulkAction
+                icon="star"
+                label="Star"
+                disabled={actionBusy}
+                onClick={() => void runAction([...selectedIds], "star")}
+              />
+              {selection.view === "spam" ? (
+                <BulkAction
+                  icon="check-circle"
+                  label="Not spam"
+                  disabled={actionBusy}
+                  onClick={() => void runAction([...selectedIds], "not-spam")}
+                />
+              ) : (
+                <BulkAction
+                  icon="alert-triangle"
+                  label="Spam"
+                  disabled={actionBusy}
+                  onClick={() => void runAction([...selectedIds], "spam")}
+                />
+              )}
+              <BulkAction
+                icon="x"
+                label="Clear selection"
+                disabled={actionBusy}
+                onClick={() => {
+                  setSelectedIds(new Set());
+                  setLastSelectedId(null);
+                }}
+              />
+            </div>
+          ) : null}
+
+          {actionError ? (
+            <div className="border-b border-border p-3">
+              <Alert
+                tone="danger"
+                title="Some changes could not be applied"
+                icon={<Icon name="alert-circle" size={18} />}
+              >
+                {actionError}
+              </Alert>
+            </div>
+          ) : null}
 
           {error ? (
             <div className="p-4">
@@ -447,7 +759,17 @@ export function Mailbox({ accounts, navigation, initialPage }: MailboxProps) {
           ) : (
             <ul aria-label={`${title} messages`} className="divide-y divide-border">
               {page.items.map((thread) => (
-                <MailboxRow key={thread.id} thread={thread} showAccountName={showAccountNames} />
+                <MailboxRow
+                  key={thread.id}
+                  thread={thread}
+                  showAccountName={showAccountNames}
+                  selected={selectedIds.has(thread.id)}
+                  busy={actionBusy}
+                  onSelect={toggleSelected}
+                  onAction={(threadId, kind) => {
+                    void runAction([threadId], kind);
+                  }}
+                />
               ))}
             </ul>
           )}
@@ -498,120 +820,102 @@ export function Mailbox({ accounts, navigation, initialPage }: MailboxProps) {
           ) : null}
         </div>
       </section>
+
+      {undoNotice ? (
+        <UndoToast
+          message={undoNotice.message}
+          busy={undoBusy}
+          onUndo={() => {
+            void undoLastAction();
+          }}
+          onDismiss={() => {
+            setUndoNotice(null);
+          }}
+        />
+      ) : null}
     </div>
   );
 }
 
-function MailboxRow({
-  thread,
-  showAccountName,
+function BulkAction({
+  icon,
+  label,
+  disabled,
+  onClick,
 }: {
-  thread: MailboxThreadView;
-  showAccountName: boolean;
+  icon: IconName;
+  label: string;
+  disabled: boolean;
+  onClick: () => void;
 }) {
-  const sender = thread.senderName ?? thread.senderAddress;
   return (
-    <li>
-      <Link
-        href={`/mail/${thread.id}`}
-        className={cn(
-          "block px-4 py-3 transition-colors hover:bg-surface-2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--ring)]",
-          !thread.isRead && "bg-accent-soft/20",
-        )}
-      >
-        <div className="flex items-start gap-3">
-          <span aria-hidden="true" className="mt-0.5 shrink-0">
-            <Avatar name={sender} size="sm" />
-          </span>
-          <div className="min-w-0 flex-1">
-            <div className="flex items-baseline gap-2">
-              <p
-                className={cn(
-                  "min-w-0 truncate text-sm",
-                  thread.isRead ? "font-medium" : "font-semibold",
-                )}
-                title={sender}
-                dir="auto"
-              >
-                {sender}
-              </p>
-              {thread.messageCount > 1 ? (
-                <span
-                  className="shrink-0 rounded-full bg-surface-3 px-1.5 text-2xs text-muted-foreground"
-                  aria-label={`${String(thread.messageCount)} messages`}
-                >
-                  {formatCount(thread.messageCount)}
-                </span>
-              ) : null}
-              <time
-                dateTime={thread.receivedIso}
-                title={thread.receivedFullLabel}
-                className="ms-auto shrink-0 text-2xs text-muted-foreground"
-              >
-                {thread.receivedLabel}
-              </time>
-            </div>
-            <div className="mt-0.5 flex items-center gap-1.5">
-              {!thread.isRead ? (
-                <>
-                  <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-accent" />
-                  <span className="sr-only">Unread.</span>
-                </>
-              ) : null}
-              <p
-                className={cn(
-                  "min-w-0 truncate text-sm",
-                  thread.isRead ? "text-foreground" : "font-semibold text-foreground",
-                )}
-                title={thread.subject}
-                dir="auto"
-              >
-                {thread.subject}
-              </p>
-              {thread.hasAttachments ? (
-                <>
-                  <Icon name="paperclip" size={14} className="shrink-0 text-muted-foreground" />
-                  <span className="sr-only">Has attachments.</span>
-                </>
-              ) : null}
-              {thread.isStarred ? (
-                <>
-                  <Icon name="star" size={14} className="shrink-0 text-warning" />
-                  <span className="sr-only">Starred.</span>
-                </>
-              ) : null}
-              <span className="ms-auto flex shrink-0 items-center gap-1.5">
-                {showAccountName ? (
-                  <span
-                    aria-hidden="true"
-                    className="hidden max-w-24 truncate text-2xs text-muted-foreground sm:inline"
-                    dir="auto"
-                  >
-                    {thread.accountName}
-                  </span>
-                ) : null}
-                <span
-                  aria-hidden="true"
-                  className="size-2 shrink-0 rounded-full"
-                  style={{ backgroundColor: thread.accountColor ?? FALLBACK_ACCOUNT_COLOR }}
-                />
-                <span className="sr-only">{thread.accountName}</span>
-              </span>
-            </div>
-            {thread.snippet ? (
-              <p
-                className="mt-0.5 line-clamp-1 text-xs text-muted-foreground"
-                title={thread.snippet}
-                dir="auto"
-              >
-                {thread.snippet}
-              </p>
-            ) : null}
-          </div>
-        </div>
-      </Link>
-    </li>
+    <button
+      type="button"
+      disabled={disabled}
+      onClick={onClick}
+      className="inline-flex h-[var(--control-h-sm)] items-center gap-1.5 rounded-md border border-border bg-surface px-2 text-2xs font-medium text-foreground shadow-xs transition-colors hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)] disabled:cursor-not-allowed disabled:opacity-55"
+    >
+      <Icon name={icon} size={13} aria-hidden="true" />
+      <span>{label}</span>
+    </button>
   );
+}
+
+function optimisticPage(
+  page: MailboxPageView,
+  threadIds: ReadonlySet<string>,
+  kind: MailActionKind,
+  selection: Selection,
+): MailboxPageView {
+  const items: MailboxThreadView[] = [];
+
+  for (const thread of page.items) {
+    if (!threadIds.has(thread.id)) {
+      items.push(thread);
+      continue;
+    }
+
+    if (kind === "read" || kind === "unread") {
+      items.push({ ...thread, isRead: kind === "read" });
+      continue;
+    }
+    if (kind === "star") {
+      items.push({ ...thread, isStarred: true });
+      continue;
+    }
+    if (kind === "unstar") {
+      if (selection.view !== "starred") items.push({ ...thread, isStarred: false });
+      continue;
+    }
+
+    // Moving out of a filtered view removes the row. All Mail and Starred keep
+    // it because the conversation still belongs there.
+    const staysVisible =
+      !selection.folderId && (selection.view === "all" || selection.view === "starred");
+    if (staysVisible) items.push(thread);
+  }
+
+  return { items, nextCursor: page.nextCursor };
+}
+
+function describeAction(kind: MailActionKind, count: number): string {
+  const verbs: Record<MailActionKind, string> = {
+    read: "marked as read",
+    unread: "marked as unread",
+    star: "starred",
+    unstar: "unstarred",
+    archive: "archived",
+    trash: "moved to trash",
+    spam: "marked as spam",
+    "not-spam": "moved to inbox",
+    move: "moved",
+  };
+  const verb = verbs[kind];
+  return count === 1 ? `Conversation ${verb}.` : `${String(count)} conversations ${verb}.`;
+}
+
+function formatCount(value: number): string {
+  return value > 99 ? "99+" : String(value);
 }
 
 function mergeUnique(
@@ -620,10 +924,6 @@ function mergeUnique(
 ): MailboxThreadView[] {
   const seen = new Set(current.map((thread) => thread.id));
   return [...current, ...incoming.filter((thread) => !seen.has(thread.id))];
-}
-
-function formatCount(value: number): string {
-  return value > 99 ? "99+" : String(value);
 }
 
 function navItemClass(active: boolean): string {
