@@ -22,6 +22,16 @@ import {
 const GRAPH_API = "https://graph.microsoft.com/v1.0";
 const OVERLAP_MS = 15 * 60_000;
 const MAX_FOLDER_REQUESTS = 20;
+/** Change-tracked folders per account; the rest stay backfill-only. */
+const DELTA_FOLDER_LIMIT = 8;
+/** Delta page requests per sync run, leaving room for backfill and bodies. */
+const DELTA_REQUESTS_PER_RUN = 3;
+/** Removed ids re-fetched per run before the rest wait in the cursor. */
+const DELTA_REMOVALS_PER_RUN = 100;
+/** Parallel destination lookups; each is a bounded metadata request. */
+const REMOVAL_CONCURRENCY = 5;
+/** Cursor guard; the schema accepts the same number. */
+const MAX_PENDING_REMOVALS = 2000;
 
 /** Graph accepts well-known folder names as move destinations. */
 const GRAPH_DESTINATIONS: Partial<Record<MailFolderKind, MailActionDestination>> = {
@@ -103,6 +113,18 @@ const messagePageSchema = z.object({
   "@odata.nextLink": z.url().optional(),
 });
 
+/** Delta entries are either a full message or an `@removed` tombstone. */
+const deltaEntrySchema = z.looseObject({
+  id: z.string().min(1),
+  "@removed": z.object({ reason: z.string().optional() }).optional(),
+});
+
+const deltaPageSchema = z.object({
+  value: z.array(deltaEntrySchema),
+  "@odata.nextLink": z.url().optional(),
+  "@odata.deltaLink": z.url().optional(),
+});
+
 const messageBodySchema = z.object({
   body: z.object({
     contentType: z.string(),
@@ -120,6 +142,14 @@ interface GraphCursor {
   nextLink?: string | undefined;
   deltaSince?: string | undefined;
   catchUpSince?: string | undefined;
+  /** When delta tracking started; every folder's first delta is filtered from here. */
+  deltaStartedAt?: string | undefined;
+  /** Folder id → nextLink or deltaLink for incremental change tracking. */
+  deltaLinks?: Record<string, string> | undefined;
+  /** Round-robin position across folders that already have a delta link. */
+  deltaIndex?: number | undefined;
+  /** Removed ids waiting for a destination lookup on the next run. */
+  pendingRemovedIds?: string[] | undefined;
 }
 
 const cursorSchema = z.object({
@@ -127,6 +157,10 @@ const cursorSchema = z.object({
   nextLink: z.url().optional(),
   deltaSince: z.string().min(1).optional(),
   catchUpSince: z.string().min(1).optional(),
+  deltaStartedAt: z.string().min(1).optional(),
+  deltaLinks: z.record(z.string().min(1), z.url()).optional(),
+  deltaIndex: z.int().min(0).max(10_000).optional(),
+  pendingRemovedIds: z.array(z.string().min(1)).max(2000).optional(),
 });
 
 export interface GraphProviderAccount {
@@ -150,6 +184,12 @@ function readCursor(value: Record<string, unknown>): GraphCursor {
     ...(parsed.data.nextLink ? { nextLink: parsed.data.nextLink } : {}),
     ...(validInstant(parsed.data.deltaSince) ? { deltaSince: parsed.data.deltaSince } : {}),
     ...(validInstant(parsed.data.catchUpSince) ? { catchUpSince: parsed.data.catchUpSince } : {}),
+    ...(validInstant(parsed.data.deltaStartedAt)
+      ? { deltaStartedAt: parsed.data.deltaStartedAt }
+      : {}),
+    ...(parsed.data.deltaLinks ? { deltaLinks: parsed.data.deltaLinks } : {}),
+    ...(parsed.data.deltaIndex !== undefined ? { deltaIndex: parsed.data.deltaIndex } : {}),
+    ...(parsed.data.pendingRemovedIds ? { pendingRemovedIds: parsed.data.pendingRemovedIds } : {}),
   };
 }
 
@@ -408,6 +448,42 @@ function maxReceivedAt(
   return newest;
 }
 
+const DELTA_KIND_RANK: Record<MailFolderKind, number> = {
+  inbox: 0,
+  sent: 1,
+  drafts: 2,
+  archive: 3,
+  spam: 4,
+  trash: 5,
+  custom: 6,
+};
+
+/**
+ * The folders worth tracking for incremental changes. Inbox is first so new
+ * mail is never delayed; the rest keep a stable order and a bounded count.
+ */
+function trackedDeltaFolders(folders: readonly SyncFolder[]): SyncFolder[] {
+  return [...folders]
+    .sort((left, right) => {
+      const rank = DELTA_KIND_RANK[left.kind] - DELTA_KIND_RANK[right.kind];
+      return rank !== 0 ? rank : left.name.localeCompare(right.name);
+    })
+    .slice(0, DELTA_FOLDER_LIMIT);
+}
+
+function deltaPath(folderId: string, since: string, limit: number): string {
+  const params = new URLSearchParams({
+    $select: MESSAGE_SELECT,
+    $filter: `receivedDateTime ge ${since}`,
+    $top: String(Math.min(Math.max(limit, 1), 100)),
+  });
+  return `/me/mailFolders/${encodeURIComponent(folderId)}/messages/delta?${params.toString()}`;
+}
+
+function messagePath(providerMessageId: string): string {
+  return `/me/messages/${encodeURIComponent(providerMessageId)}?$select=${MESSAGE_SELECT}`;
+}
+
 /**
  * Microsoft Graph provider.
  *
@@ -429,86 +505,282 @@ export function createGraphProvider(
       const defaultFolderId = folders.find((folder) => folder.kind === "inbox")?.providerId ?? null;
 
       const cursor = readCursor(input.cursor);
-      const currentPhase = cursor.phase ?? "incremental";
-      let phase: GraphPhase = currentPhase;
+      let phase: GraphPhase = cursor.phase ?? "incremental";
       let catchUpSince = cursor.catchUpSince;
       let deltaSince = cursor.deltaSince;
-      let page: MessagePage;
+      const messageMap = new Map<string, SyncMessage>();
+      const presentIds = new Set<string>();
+      const removedCandidates = new Set<string>();
 
-      if (cursor.nextLink) {
-        page = await graphRequest(
-          cursor.nextLink,
-          messagePageSchema,
-          account.accessToken,
-          fetchImpl,
-        );
-      } else if (currentPhase === "catchup" && catchUpSince) {
-        page = await graphRequest(
-          messagesPath(catchUpSince, input.limit),
-          messagePageSchema,
-          account.accessToken,
-          fetchImpl,
-        );
-      } else if (currentPhase === "incremental" && deltaSince) {
-        const anchor = Date.parse(deltaSince);
-        const since = new Date(
-          (Number.isNaN(anchor) ? input.now.getTime() : anchor) - OVERLAP_MS,
-        ).toISOString();
-        page = await graphRequest(
-          messagesPath(since, input.limit),
-          messagePageSchema,
-          account.accessToken,
-          fetchImpl,
-        );
-      } else {
-        const startedAt = input.now.toISOString();
-        const since = new Date(input.now.getTime() - INITIAL_SYNC_DAYS * 86_400_000).toISOString();
-        phase = "backfill";
-        catchUpSince = startedAt;
-        page = await graphRequest(
-          messagesPath(since, input.limit),
-          messagePageSchema,
-          account.accessToken,
-          fetchImpl,
-        );
-      }
+      const fetchDeltaPage = async (path: string) =>
+        graphRequest(path, deltaPageSchema, account.accessToken, fetchImpl);
 
-      const messages = page.value
-        .map((message) => mapMessage(message, defaultFolderId))
-        .filter((message): message is SyncMessage => message !== null)
-        .filter((message) => message.folderProviderId.length > 0);
+      const collectDeltaPage = (
+        page: Awaited<ReturnType<typeof fetchDeltaPage>>,
+        fallbackFolderId: string,
+      ): void => {
+        for (const entry of page.value) {
+          if (entry["@removed"]) {
+            removedCandidates.add(entry.id);
+            continue;
+          }
+          const parsed = graphMessageSchema.safeParse(entry);
+          if (!parsed.success) {
+            throw new SyncProviderError("Microsoft returned an unexpected response.", "unknown");
+          }
+          const message = mapMessage(parsed.data, fallbackFolderId);
+          if (!message || message.folderProviderId.length === 0) continue;
+          messageMap.set(message.providerMessageId, message);
+          presentIds.add(message.providerMessageId);
+        }
+      };
 
-      deltaSince = maxReceivedAt(messages, deltaSince);
-      const nextLink = page["@odata.nextLink"];
+      if (phase !== "incremental" || !cursor.deltaStartedAt) {
+        // Initial backfill, catch-up, or one final poll before delta tracking
+        // starts. Every upsert is idempotent.
+        let page: MessagePage;
+        let setupOnly = false;
 
-      if (phase === "backfill") {
-        if (nextLink) {
+        if (cursor.nextLink) {
+          page = await graphRequest(
+            cursor.nextLink,
+            messagePageSchema,
+            account.accessToken,
+            fetchImpl,
+          );
+        } else if (phase === "catchup" && catchUpSince) {
+          page = await graphRequest(
+            messagesPath(catchUpSince, input.limit),
+            messagePageSchema,
+            account.accessToken,
+            fetchImpl,
+          );
+        } else if (phase === "incremental" && deltaSince) {
+          setupOnly = true;
+          const anchor = Date.parse(deltaSince);
+          const since = new Date(
+            (Number.isNaN(anchor) ? input.now.getTime() : anchor) - OVERLAP_MS,
+          ).toISOString();
+          page = await graphRequest(
+            messagesPath(since, input.limit),
+            messagePageSchema,
+            account.accessToken,
+            fetchImpl,
+          );
+        } else {
+          const startedAt = input.now.toISOString();
+          const since = new Date(
+            input.now.getTime() - INITIAL_SYNC_DAYS * 86_400_000,
+          ).toISOString();
           phase = "backfill";
-        } else {
-          phase = "catchup";
+          catchUpSince = startedAt;
+          page = await graphRequest(
+            messagesPath(since, input.limit),
+            messagePageSchema,
+            account.accessToken,
+            fetchImpl,
+          );
         }
-      } else if (phase === "catchup") {
-        if (nextLink) {
-          phase = "catchup";
-        } else {
-          phase = "incremental";
-          if (!deltaSince) deltaSince = catchUpSince;
-          catchUpSince = undefined;
+
+        for (const message of page.value
+          .map((entry) => mapMessage(entry, defaultFolderId))
+          .filter((entry): entry is SyncMessage => entry !== null)
+          .filter((entry) => entry.folderProviderId.length > 0)) {
+          messageMap.set(message.providerMessageId, message);
+          presentIds.add(message.providerMessageId);
         }
-      } else {
-        phase = "incremental";
+        deltaSince = maxReceivedAt([...messageMap.values()], deltaSince);
+        const nextLink = page["@odata.nextLink"];
+
+        if (setupOnly) {
+          deltaSince ??= input.now.toISOString();
+          const deltaStartedAt = input.now.toISOString();
+          const deltaLinks: Record<string, string> = {};
+          const inbox = trackedDeltaFolders(folders).find((folder) => folder.kind === "inbox");
+          if (inbox) {
+            const deltaPage = await fetchDeltaPage(
+              deltaPath(inbox.providerId, deltaStartedAt, input.limit),
+            );
+            collectDeltaPage(deltaPage, inbox.providerId);
+            const link = deltaPage["@odata.nextLink"] ?? deltaPage["@odata.deltaLink"];
+            if (!link) {
+              throw new SyncProviderError("Microsoft returned an unexpected response.", "unknown");
+            }
+            deltaLinks[inbox.providerId] = safeGraphUrl(link);
+          }
+          deltaSince = maxReceivedAt([...messageMap.values()], deltaSince);
+          const setupRemovals = [
+            ...new Set([...(cursor.pendingRemovedIds ?? []), ...removedCandidates]),
+          ]
+            .filter((id) => !presentIds.has(id))
+            .slice(0, MAX_PENDING_REMOVALS);
+          return {
+            folders,
+            messages: [...messageMap.values()],
+            cursor: {
+              phase: "incremental",
+              deltaSince,
+              deltaStartedAt,
+              deltaLinks,
+              deltaIndex: 0,
+              ...(setupRemovals.length > 0 ? { pendingRemovedIds: setupRemovals } : {}),
+            },
+          };
+        }
+
+        let nextPhase = phase;
+        if (phase === "backfill") {
+          nextPhase = nextLink ? "backfill" : "catchup";
+        } else if (phase === "catchup") {
+          if (nextLink) {
+            nextPhase = "catchup";
+          } else {
+            nextPhase = "incremental";
+            if (!deltaSince) deltaSince = catchUpSince;
+            catchUpSince = undefined;
+          }
+        }
+
+        if (nextPhase === "incremental" && !deltaSince) {
+          deltaSince = input.now.toISOString();
+        }
+
+        const nextCursor: GraphCursor = { phase: nextPhase };
+        if (nextLink) nextCursor.nextLink = nextLink;
+        if (deltaSince) nextCursor.deltaSince = deltaSince;
+        if (nextPhase !== "incremental" && catchUpSince) {
+          nextCursor.catchUpSince = catchUpSince;
+        }
+
+        return { folders, messages: [...messageMap.values()], cursor: { ...nextCursor } };
       }
 
-      if (phase === "incremental" && !deltaSince) {
-        deltaSince = input.now.toISOString();
+      const deltaStartedAt = cursor.deltaStartedAt ?? input.now.toISOString();
+      const tracked = trackedDeltaFolders(folders);
+      const trackedIds = new Set(tracked.map((folder) => folder.providerId));
+      const deltaLinks = new Map<string, string>();
+      for (const [folderId, link] of Object.entries(cursor.deltaLinks ?? {})) {
+        if (trackedIds.has(folderId)) deltaLinks.set(folderId, link);
       }
 
-      const nextCursor: GraphCursor = { phase };
-      if (nextLink) nextCursor.nextLink = nextLink;
+      let budget = DELTA_REQUESTS_PER_RUN;
+      const inbox = tracked.find((folder) => folder.kind === "inbox");
+      const others = tracked.filter((folder) => folder.providerId !== inbox?.providerId);
+      let deltaIndex = cursor.deltaIndex ?? 0;
+
+      const processLinkedFolder = async (folder: SyncFolder): Promise<void> => {
+        const link = deltaLinks.get(folder.providerId);
+        if (!link) return;
+        let page: Awaited<ReturnType<typeof fetchDeltaPage>>;
+        try {
+          page = await fetchDeltaPage(link);
+        } catch (error) {
+          // Expired delta tokens (410) and removed folders (404) restart with
+          // a fresh link on a later tick; other failures keep the cursor.
+          if (
+            error instanceof SyncProviderError &&
+            (error.status === 410 || error.status === 404)
+          ) {
+            deltaLinks.delete(folder.providerId);
+            return;
+          }
+          throw error;
+        }
+        collectDeltaPage(page, folder.providerId);
+        const nextLink = page["@odata.nextLink"] ?? page["@odata.deltaLink"];
+        if (!nextLink) {
+          throw new SyncProviderError("Microsoft returned an unexpected response.", "unknown");
+        }
+        deltaLinks.set(folder.providerId, safeGraphUrl(nextLink));
+      };
+
+      if (inbox && deltaLinks.has(inbox.providerId) && budget > 0) {
+        await processLinkedFolder(inbox);
+        budget -= 1;
+      }
+
+      const missing = tracked.find((folder) => !deltaLinks.has(folder.providerId));
+      if (missing && budget > 0) {
+        const deltaPage = await fetchDeltaPage(
+          deltaPath(missing.providerId, deltaStartedAt, input.limit),
+        );
+        collectDeltaPage(deltaPage, missing.providerId);
+        const link = deltaPage["@odata.nextLink"] ?? deltaPage["@odata.deltaLink"];
+        if (!link) {
+          throw new SyncProviderError("Microsoft returned an unexpected response.", "unknown");
+        }
+        deltaLinks.set(missing.providerId, safeGraphUrl(link));
+        budget -= 1;
+      }
+
+      if (budget > 0 && others.length > 0) {
+        const linked = others.filter((folder) => deltaLinks.has(folder.providerId));
+        if (linked.length > 0) {
+          const folder = linked[deltaIndex % linked.length];
+          if (folder) {
+            await processLinkedFolder(folder);
+            deltaIndex = (deltaIndex + 1) % linked.length;
+          }
+        }
+      }
+
+      // A removal can be a move: re-fetch the id and keep the message when the
+      // provider still has it in another folder. Only a 404 is a tombstone.
+      const removalQueue = [
+        ...new Set([...(cursor.pendingRemovedIds ?? []), ...removedCandidates]),
+      ].filter((id) => !presentIds.has(id));
+      const removedMessageIds: string[] = [];
+      const selectedRemovals = removalQueue.slice(0, DELTA_REMOVALS_PER_RUN);
+      const remainingRemovals = removalQueue.slice(
+        DELTA_REMOVALS_PER_RUN,
+        DELTA_REMOVALS_PER_RUN + MAX_PENDING_REMOVALS,
+      );
+
+      for (let start = 0; start < selectedRemovals.length; start += REMOVAL_CONCURRENCY) {
+        const chunk = selectedRemovals.slice(start, start + REMOVAL_CONCURRENCY);
+        const resolved = await Promise.all(
+          chunk.map(async (id) => {
+            try {
+              const message = await graphRequest(
+                messagePath(id),
+                graphMessageSchema,
+                account.accessToken,
+                fetchImpl,
+              );
+              return { id, message: mapMessage(message, null) };
+            } catch (error) {
+              if (error instanceof SyncProviderError && error.status === 404) {
+                return { id, message: null };
+              }
+              throw error;
+            }
+          }),
+        );
+        for (const entry of resolved) {
+          if (entry.message && entry.message.folderProviderId.length > 0) {
+            messageMap.set(entry.message.providerMessageId, entry.message);
+          } else {
+            removedMessageIds.push(entry.id);
+          }
+        }
+      }
+
+      deltaSince = maxReceivedAt([...messageMap.values()], deltaSince);
+      const nextCursor: GraphCursor = {
+        phase: "incremental",
+        deltaStartedAt,
+        deltaLinks: Object.fromEntries(deltaLinks),
+        deltaIndex,
+      };
       if (deltaSince) nextCursor.deltaSince = deltaSince;
-      if (phase !== "incremental" && catchUpSince) nextCursor.catchUpSince = catchUpSince;
+      if (remainingRemovals.length > 0) nextCursor.pendingRemovedIds = remainingRemovals;
 
-      return { folders, messages, cursor: { ...nextCursor } };
+      return {
+        folders,
+        messages: [...messageMap.values()],
+        removedMessageIds,
+        cursor: { ...nextCursor },
+      };
     },
     async fetchBody(target) {
       const message = await graphRequest(

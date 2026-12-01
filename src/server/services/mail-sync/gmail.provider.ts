@@ -104,13 +104,22 @@ const listSchema = z.object({
   nextPageToken: z.string().optional(),
 });
 
+const historyEntrySchema = z.object({ message: messageRefSchema });
+
 const historySchema = z.object({
   historyId: z.string().min(1),
   nextPageToken: z.string().optional(),
   history: z
     .array(
       z.object({
-        messagesAdded: z.array(z.object({ message: messageRefSchema })).optional(),
+        messagesAdded: z.array(historyEntrySchema).optional(),
+        messagesDeleted: z.array(historyEntrySchema).optional(),
+        labelsAdded: z
+          .array(historyEntrySchema.extend({ labelIds: z.array(z.string()).optional() }))
+          .optional(),
+        labelsRemoved: z
+          .array(historyEntrySchema.extend({ labelIds: z.array(z.string()).optional() }))
+          .optional(),
       }),
     )
     .optional(),
@@ -161,6 +170,7 @@ interface GmailCursor {
   backfillPageToken?: string | undefined;
   historyPageToken?: string | undefined;
   pendingMessageIds?: string[] | undefined;
+  pendingRemovalIds?: string[] | undefined;
 }
 
 const cursorSchema = z.object({
@@ -168,6 +178,7 @@ const cursorSchema = z.object({
   backfillPageToken: z.string().min(1).optional(),
   historyPageToken: z.string().min(1).optional(),
   pendingMessageIds: z.array(z.string().min(1)).max(2000).optional(),
+  pendingRemovalIds: z.array(z.string().min(1)).max(2000).optional(),
 });
 
 export interface GmailProviderAccount {
@@ -445,17 +456,33 @@ async function gmailMutation(
   if (!response.ok) gmailStatusError(response.status);
 }
 
-function historyMessageIds(page: GmailHistory): string[] {
-  const ids: string[] = [];
-  const seen = new Set<string>();
+interface GmailHistoryChanges {
+  /** Messages whose folder, flags or labels changed and must be re-fetched. */
+  changedIds: string[];
+  /** Messages Gmail reports as permanently deleted. */
+  removedIds: string[];
+}
+
+/**
+ * Gmail history is chronological, so the last event for an id wins. An id that
+ * was added and later deleted must not be re-fetched; an id restored after a
+ * delete must not be tombstoned.
+ */
+function historyChanges(page: GmailHistory): GmailHistoryChanges {
+  const state = new Map<string, "changed" | "removed">();
   for (const record of page.history ?? []) {
-    for (const added of record.messagesAdded ?? []) {
-      if (seen.has(added.message.id)) continue;
-      seen.add(added.message.id);
-      ids.push(added.message.id);
-    }
+    for (const entry of record.messagesAdded ?? []) state.set(entry.message.id, "changed");
+    for (const entry of record.labelsAdded ?? []) state.set(entry.message.id, "changed");
+    for (const entry of record.labelsRemoved ?? []) state.set(entry.message.id, "changed");
+    for (const entry of record.messagesDeleted ?? []) state.set(entry.message.id, "removed");
   }
-  return ids;
+
+  const changedIds: string[] = [];
+  const removedIds: string[] = [];
+  for (const [id, action] of state) {
+    (action === "removed" ? removedIds : changedIds).push(id);
+  }
+  return { changedIds, removedIds };
 }
 
 /**
@@ -488,24 +515,24 @@ export function createGmailProvider(
       );
 
       const cursor = readCursor(input.cursor);
-      let selected: string[] = [];
-      const nextCursor: GmailCursor = {};
+      let historyId = cursor.historyId;
+      let historyPageToken = cursor.historyPageToken;
+      let backfillPageToken = cursor.backfillPageToken;
+      let changedIds: string[] = cursor.pendingMessageIds ?? [];
+      let removedIds: string[] = cursor.pendingRemovalIds ?? [];
+      const hasPending = changedIds.length > 0 || removedIds.length > 0;
 
-      if (cursor.pendingMessageIds?.length) {
-        selected = cursor.pendingMessageIds.slice(0, input.limit);
-        const rest = cursor.pendingMessageIds.slice(input.limit);
-        if (rest.length > 0) nextCursor.pendingMessageIds = rest;
-        if (cursor.historyId) nextCursor.historyId = cursor.historyId;
-        if (cursor.historyPageToken) nextCursor.historyPageToken = cursor.historyPageToken;
-        if (cursor.backfillPageToken) nextCursor.backfillPageToken = cursor.backfillPageToken;
-      } else if (cursor.historyPageToken && cursor.historyId) {
+      if (hasPending) {
+        // The queues are drained before another history page is opened, so a
+        // slow tick never advances the checkpoint past unprocessed ids.
+      } else if (historyPageToken && historyId) {
         let page: GmailHistory | null = null;
         try {
           page = await gmailRequest(
             "history",
             {
-              startHistoryId: cursor.historyId,
-              pageToken: cursor.historyPageToken,
+              startHistoryId: historyId,
+              pageToken: historyPageToken,
               maxResults: String(Math.min(input.limit, 500)),
             },
             historySchema,
@@ -516,23 +543,21 @@ export function createGmailProvider(
           // An expired history page token is safe to drop: the saved
           // historyId still establishes the next checkpoint.
           if (!(error instanceof SyncProviderError) || error.status !== 400) throw error;
+          historyPageToken = undefined;
         }
 
-        if (!page) {
-          nextCursor.historyId = cursor.historyId;
-        } else {
-          const ids = historyMessageIds(page);
-          selected = ids.slice(0, input.limit);
-          const rest = ids.slice(input.limit);
-          if (rest.length > 0) nextCursor.pendingMessageIds = rest;
+        if (page) {
+          const changes = historyChanges(page);
+          changedIds = changes.changedIds;
+          removedIds = changes.removedIds;
           if (page.nextPageToken) {
-            nextCursor.historyId = cursor.historyId;
-            nextCursor.historyPageToken = page.nextPageToken;
+            historyPageToken = page.nextPageToken;
           } else {
-            nextCursor.historyId = page.historyId;
+            historyId = page.historyId;
+            historyPageToken = undefined;
           }
         }
-      } else if (cursor.backfillPageToken && cursor.historyId) {
+      } else if (backfillPageToken && historyId) {
         let page: GmailList | null = null;
         try {
           page = await gmailRequest(
@@ -540,7 +565,7 @@ export function createGmailProvider(
             {
               q: `newer_than:${String(INITIAL_SYNC_DAYS)}d`,
               maxResults: String(Math.min(input.limit, 500)),
-              pageToken: cursor.backfillPageToken,
+              pageToken: backfillPageToken,
             },
             listSchema,
             account.accessToken,
@@ -550,17 +575,20 @@ export function createGmailProvider(
           // Expired page tokens are expected after a long pause. Drop the
           // backfill rather than failing every subsequent run.
           if (!(error instanceof SyncProviderError) || error.status !== 400) throw error;
+          backfillPageToken = undefined;
         }
-        selected = (page?.messages ?? []).map((message) => message.id).slice(0, input.limit);
-        nextCursor.historyId = cursor.historyId;
-        if (page?.nextPageToken) nextCursor.backfillPageToken = page.nextPageToken;
-      } else if (cursor.historyId) {
+
+        if (page) {
+          changedIds = page.messages?.map((message) => message.id) ?? [];
+          backfillPageToken = page.nextPageToken;
+        }
+      } else if (historyId) {
         let page: GmailHistory | null = null;
         try {
           page = await gmailRequest(
             "history",
             {
-              startHistoryId: cursor.historyId,
+              startHistoryId: historyId,
               maxResults: String(Math.min(input.limit, 500)),
             },
             historySchema,
@@ -572,15 +600,13 @@ export function createGmailProvider(
         }
 
         if (page) {
-          const ids = historyMessageIds(page);
-          selected = ids.slice(0, input.limit);
-          const rest = ids.slice(input.limit);
-          if (rest.length > 0) nextCursor.pendingMessageIds = rest;
+          const changes = historyChanges(page);
+          changedIds = changes.changedIds;
+          removedIds = changes.removedIds;
           if (page.nextPageToken) {
-            nextCursor.historyId = cursor.historyId;
-            nextCursor.historyPageToken = page.nextPageToken;
+            historyPageToken = page.nextPageToken;
           } else {
-            nextCursor.historyId = page.historyId;
+            historyId = page.historyId;
           }
         } else {
           // History expired: restart from the recent window with a new
@@ -602,9 +628,9 @@ export function createGmailProvider(
             account.accessToken,
             fetchImpl,
           );
-          selected = (page.messages ?? []).map((message) => message.id).slice(0, input.limit);
-          nextCursor.historyId = profile.historyId;
-          if (page.nextPageToken) nextCursor.backfillPageToken = page.nextPageToken;
+          changedIds = page.messages?.map((message) => message.id) ?? [];
+          historyId = profile.historyId;
+          backfillPageToken = page.nextPageToken;
         }
       } else {
         const profile = await gmailRequest(
@@ -624,14 +650,23 @@ export function createGmailProvider(
           account.accessToken,
           fetchImpl,
         );
-        selected = (page.messages ?? []).map((message) => message.id).slice(0, input.limit);
-        nextCursor.historyId = profile.historyId;
-        if (page.nextPageToken) nextCursor.backfillPageToken = page.nextPageToken;
+        changedIds = page.messages?.map((message) => message.id) ?? [];
+        historyId = profile.historyId;
+        backfillPageToken = page.nextPageToken;
       }
 
+      const removalQueue = [...new Set(removedIds)];
+      const changedQueue = [...new Set(changedIds)].filter((id) => !removalQueue.includes(id));
+      const removalBudget = Math.min(removalQueue.length, input.limit);
+      const selectedRemovals = removalQueue.slice(0, removalBudget);
+      const remainingRemovals = removalQueue.slice(removalBudget);
+      const selectedChanged = changedQueue.slice(0, Math.max(input.limit - removalBudget, 0));
+      const remainingChanged = changedQueue.slice(selectedChanged.length);
+
       const messages: SyncMessage[] = [];
-      for (let start = 0; start < selected.length; start += MESSAGE_FETCH_CONCURRENCY) {
-        const chunk = selected.slice(start, start + MESSAGE_FETCH_CONCURRENCY);
+      const deletedDuringFetch: string[] = [];
+      for (let start = 0; start < selectedChanged.length; start += MESSAGE_FETCH_CONCURRENCY) {
+        const chunk = selectedChanged.slice(start, start + MESSAGE_FETCH_CONCURRENCY);
         const fetched = await Promise.all(
           chunk.map(async (id) => {
             try {
@@ -645,20 +680,36 @@ export function createGmailProvider(
                 account.accessToken,
                 fetchImpl,
               );
-              return mapMessage(message, folderIdByLabel);
+              return { id, message: mapMessage(message, folderIdByLabel) };
             } catch (error) {
-              // A message deleted between list and fetch is not a sync failure.
-              if (error instanceof SyncProviderError && error.status === 404) return null;
+              // A message deleted between history and fetch is a tombstone,
+              // not a sync failure.
+              if (error instanceof SyncProviderError && error.status === 404) {
+                return { id, message: null, deleted: true };
+              }
               throw error;
             }
           }),
         );
-        for (const message of fetched) {
-          if (message) messages.push(message);
+        for (const entry of fetched) {
+          if (entry.message) messages.push(entry.message);
+          if ("deleted" in entry && entry.deleted) deletedDuringFetch.push(entry.id);
         }
       }
 
-      return { folders, messages, cursor: { ...nextCursor } };
+      const nextCursor: GmailCursor = {};
+      if (historyId) nextCursor.historyId = historyId;
+      if (historyPageToken) nextCursor.historyPageToken = historyPageToken;
+      if (backfillPageToken) nextCursor.backfillPageToken = backfillPageToken;
+      if (remainingChanged.length > 0) nextCursor.pendingMessageIds = remainingChanged;
+      if (remainingRemovals.length > 0) nextCursor.pendingRemovalIds = remainingRemovals;
+
+      return {
+        folders,
+        messages,
+        removedMessageIds: [...new Set([...selectedRemovals, ...deletedDuringFetch])],
+        cursor: { ...nextCursor },
+      };
     },
     async fetchBody(target) {
       const message = await gmailRequest(

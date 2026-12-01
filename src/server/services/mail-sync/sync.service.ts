@@ -7,9 +7,9 @@ import {
   claimSyncLease,
   completeSyncSuccess,
   getSyncStatus,
+  persistSyncBatch,
   recordSyncFailure,
   upsertSyncFolders,
-  upsertSyncMessages,
 } from "@/server/repositories/mail-sync.repository";
 import {
   getMailAccount,
@@ -163,10 +163,16 @@ export async function syncMailAccount(
       limit: options.limit ?? MAX_SYNC_MESSAGES_PER_RUN,
     });
     const folderIds = await upsertSyncFolders(accountId, batch.folders, db);
-    const written = await upsertSyncMessages(accountId, batch.messages, folderIds, db);
+    const persisted = await persistSyncBatch(
+      accountId,
+      { messages: batch.messages, removedMessageIds: batch.removedMessageIds ?? [] },
+      folderIds,
+      db,
+    );
     const summary: SyncResultSummary = {
       folders: batch.folders.length,
-      messages: written,
+      messages: persisted.written,
+      removed: persisted.removed,
       durationMs: Date.now() - startedAt,
     };
 

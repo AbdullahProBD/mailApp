@@ -37,7 +37,11 @@ function scriptedFetch(responses: Response[]): { fetchImpl: typeof fetch; calls:
   const fetchImpl = ((input: RequestInfo | URL): Promise<Response> => {
     calls.push(input instanceof Request ? input.url : String(input));
     const response = responses.shift();
-    return response ? Promise.resolve(response) : Promise.reject(new Error("unexpected fetch"));
+    return response
+      ? Promise.resolve(response)
+      : Promise.reject(
+          new Error(`unexpected fetch: ${input instanceof Request ? input.url : String(input)}`),
+        );
   }) as typeof fetch;
   return { fetchImpl, calls };
 }
@@ -370,6 +374,113 @@ describe("Gmail sync provider", () => {
     expect(batch.messages.map((message) => message.providerMessageId)).toEqual(["m1"]);
     expect(batch.cursor).toEqual({ historyId: "100", pendingMessageIds: ["m2"] });
   });
+
+  it("re-fetches label changes and tombstones permanent deletes", async () => {
+    const { fetchImpl } = scriptedFetch([
+      json({
+        labels: [
+          { id: "INBOX", name: "INBOX", type: "system" },
+          { id: "ALL", name: "All Mail", type: "system" },
+          { id: "Label_1", name: "Projects", type: "user" },
+        ],
+      }),
+      json({
+        historyId: "106",
+        history: [
+          {
+            labelsRemoved: [{ message: { id: "m1", threadId: "t1" }, labelIds: ["INBOX"] }],
+          },
+          { messagesDeleted: [{ message: { id: "m2", threadId: "t2" } }] },
+        ],
+      }),
+      json(gmailMessage("m1", ["Label_1", "STARRED"], { snippet: "Archived note" })),
+    ]);
+    const provider = createGmailProvider(
+      { address: "me@example.com", accessToken: "access" },
+      { fetchImpl },
+    );
+
+    const batch = await provider.sync({ cursor: { historyId: "100" }, now, limit: 10 });
+
+    expect(batch.messages).toHaveLength(1);
+    expect(batch.messages[0]).toMatchObject({
+      providerMessageId: "m1",
+      folderProviderId: "Label_1",
+      isStarred: true,
+    });
+    expect(batch.removedMessageIds).toEqual(["m2"]);
+    expect(batch.cursor).toEqual({ historyId: "106" });
+  });
+
+  it("treats a 404 on a changed message as a deletion", async () => {
+    const { fetchImpl } = scriptedFetch([
+      json({ labels: [{ id: "INBOX", name: "INBOX", type: "system" }] }),
+      json({
+        historyId: "106",
+        history: [
+          { labelsAdded: [{ message: { id: "m1", threadId: "t1" }, labelIds: ["STARRED"] }] },
+        ],
+      }),
+      json({ error: "not found" }, 404),
+    ]);
+    const provider = createGmailProvider(
+      { address: "me@example.com", accessToken: "access" },
+      { fetchImpl },
+    );
+
+    const batch = await provider.sync({ cursor: { historyId: "100" }, now, limit: 10 });
+
+    expect(batch.messages).toEqual([]);
+    expect(batch.removedMessageIds).toEqual(["m1"]);
+    expect(batch.cursor).toEqual({ historyId: "106" });
+  });
+
+  it("drains queued removals before opening more history", async () => {
+    const { fetchImpl, calls } = scriptedFetch([
+      json({ labels: [{ id: "INBOX", name: "INBOX", type: "system" }] }),
+    ]);
+    const provider = createGmailProvider(
+      { address: "me@example.com", accessToken: "access" },
+      { fetchImpl },
+    );
+
+    const batch = await provider.sync({
+      cursor: {
+        historyId: "100",
+        pendingMessageIds: ["m1"],
+        pendingRemovalIds: ["m9"],
+      },
+      now,
+      limit: 1,
+    });
+
+    expect(batch.messages).toEqual([]);
+    expect(batch.removedMessageIds).toEqual(["m9"]);
+    expect(batch.cursor).toEqual({ historyId: "100", pendingMessageIds: ["m1"] });
+    expect(calls).toHaveLength(1);
+  });
+
+  it("lets a later delete win over an earlier add in the same history page", async () => {
+    const { fetchImpl } = scriptedFetch([
+      json({ labels: [{ id: "INBOX", name: "INBOX", type: "system" }] }),
+      json({
+        historyId: "106",
+        history: [
+          { messagesAdded: [{ message: { id: "m1", threadId: "t1" } }] },
+          { messagesDeleted: [{ message: { id: "m1", threadId: "t1" } }] },
+        ],
+      }),
+    ]);
+    const provider = createGmailProvider(
+      { address: "me@example.com", accessToken: "access" },
+      { fetchImpl },
+    );
+
+    const batch = await provider.sync({ cursor: { historyId: "100" }, now, limit: 10 });
+
+    expect(batch.messages).toEqual([]);
+    expect(batch.removedMessageIds).toEqual(["m1"]);
+  });
 });
 
 function graphFolder(
@@ -390,7 +501,11 @@ function graphFolder(
   };
 }
 
-function graphMessage(id: string, receivedAt: string): Record<string, unknown> {
+function graphMessage(
+  id: string,
+  receivedAt: string,
+  overrides: Record<string, unknown> = {},
+): Record<string, unknown> {
   return {
     id,
     internetMessageId: `<${id}@example.com>`,
@@ -414,7 +529,12 @@ function graphMessage(id: string, receivedAt: string): Record<string, unknown> {
       { name: "In-Reply-To", value: "<root@example.com>" },
     ],
     size: 1234,
+    ...overrides,
   };
+}
+
+function inboxOnlyFolderResponse(): Response {
+  return json({ value: [graphFolder("f-inbox", "Inbox", "inbox")] });
 }
 
 function folderResponses(): Response[] {
@@ -506,6 +626,191 @@ describe("Microsoft Graph sync provider", () => {
     expect(third.calls.some((call) => call.includes("receivedDateTime+ge+2026-03-02T12"))).toBe(
       true,
     );
+  });
+
+  it("starts per-folder delta tracking after one final poll", async () => {
+    const deltaLink =
+      "https://graph.microsoft.com/v1.0/me/mailFolders/f-inbox/messages/delta?$deltatoken=one";
+    const { fetchImpl, calls } = scriptedFetch([
+      inboxOnlyFolderResponse(),
+      json({ value: [graphMessage("g4", "2026-03-02T11:30:00Z")] }),
+      json({
+        value: [{ id: "gone", "@removed": { reason: "deleted" } }],
+        "@odata.deltaLink": deltaLink,
+      }),
+    ]);
+    const provider = createGraphProvider(
+      { address: "me@example.com", accessToken: "access" },
+      { fetchImpl },
+    );
+
+    const batch = await provider.sync({
+      cursor: { phase: "incremental", deltaSince: "2026-03-02T11:00:00.000Z" },
+      now,
+      limit: 10,
+    });
+
+    expect(batch.messages.map((message) => message.providerMessageId)).toEqual(["g4"]);
+    expect(batch.cursor).toMatchObject({
+      phase: "incremental",
+      deltaStartedAt: now.toISOString(),
+      deltaLinks: { "f-inbox": deltaLink },
+      deltaIndex: 0,
+      pendingRemovedIds: ["gone"],
+    });
+    expect(
+      calls.some((call) =>
+        decodeURIComponent(call)
+          .replaceAll("+", " ")
+          .includes("receivedDateTime ge 2026-03-02T10:45"),
+      ),
+    ).toBe(true);
+    expect(calls[2]).toContain("/mailFolders/f-inbox/messages/delta");
+  });
+
+  it("applies delta updates and tombstones a deleted message", async () => {
+    const oldLink =
+      "https://graph.microsoft.com/v1.0/me/mailFolders/f-inbox/messages/delta?$deltatoken=one";
+    const newLink =
+      "https://graph.microsoft.com/v1.0/me/mailFolders/f-inbox/messages/delta?$deltatoken=two";
+    const { fetchImpl, calls } = scriptedFetch([
+      inboxOnlyFolderResponse(),
+      json({
+        value: [
+          graphMessage("g1", "2026-03-01T10:00:00Z", {
+            isRead: true,
+            flag: { flagStatus: "notFlagged" },
+          }),
+          { id: "g2", "@removed": { reason: "deleted" } },
+        ],
+        "@odata.deltaLink": newLink,
+      }),
+      json({ error: "not found" }, 404),
+    ]);
+    const provider = createGraphProvider(
+      { address: "me@example.com", accessToken: "access" },
+      { fetchImpl },
+    );
+
+    const batch = await provider.sync({
+      cursor: {
+        phase: "incremental",
+        deltaStartedAt: now.toISOString(),
+        deltaSince: "2026-03-01T10:00:00.000Z",
+        deltaLinks: { "f-inbox": oldLink },
+      },
+      now,
+      limit: 10,
+    });
+
+    expect(batch.messages).toHaveLength(1);
+    expect(batch.messages[0]).toMatchObject({
+      providerMessageId: "g1",
+      isRead: true,
+      isStarred: false,
+    });
+    expect(batch.removedMessageIds).toEqual(["g2"]);
+    expect(batch.cursor).toMatchObject({ deltaLinks: { "f-inbox": newLink } });
+    expect(batch.cursor.pendingRemovedIds).toBeUndefined();
+    expect(calls.some((call) => call.includes("/me/messages/g2"))).toBe(true);
+  });
+
+  it("keeps a removed message that still exists in another folder", async () => {
+    const oldLink =
+      "https://graph.microsoft.com/v1.0/me/mailFolders/f-inbox/messages/delta?$deltatoken=one";
+    const newLink =
+      "https://graph.microsoft.com/v1.0/me/mailFolders/f-inbox/messages/delta?$deltatoken=two";
+    const { fetchImpl } = scriptedFetch([
+      inboxOnlyFolderResponse(),
+      json({
+        value: [{ id: "g2", "@removed": { reason: "deleted" } }],
+        "@odata.deltaLink": newLink,
+      }),
+      json(graphMessage("g2", "2026-03-01T10:00:00Z", { parentFolderId: "f-archive" })),
+    ]);
+    const provider = createGraphProvider(
+      { address: "me@example.com", accessToken: "access" },
+      { fetchImpl },
+    );
+
+    const batch = await provider.sync({
+      cursor: {
+        phase: "incremental",
+        deltaStartedAt: now.toISOString(),
+        deltaLinks: { "f-inbox": oldLink },
+      },
+      now,
+      limit: 10,
+    });
+
+    expect(batch.messages).toHaveLength(1);
+    expect(batch.messages[0]).toMatchObject({
+      providerMessageId: "g2",
+      folderProviderId: "f-archive",
+    });
+    expect(batch.removedMessageIds).toEqual([]);
+  });
+
+  it("restarts an expired delta link from a fresh filter", async () => {
+    const expiredLink =
+      "https://graph.microsoft.com/v1.0/me/mailFolders/f-inbox/messages/delta?$deltatoken=old";
+    const freshLink =
+      "https://graph.microsoft.com/v1.0/me/mailFolders/f-inbox/messages/delta?$deltatoken=fresh";
+    const { fetchImpl, calls } = scriptedFetch([
+      inboxOnlyFolderResponse(),
+      json({ error: "gone" }, 410),
+      json({ value: [], "@odata.deltaLink": freshLink }),
+    ]);
+    const provider = createGraphProvider(
+      { address: "me@example.com", accessToken: "access" },
+      { fetchImpl },
+    );
+
+    const batch = await provider.sync({
+      cursor: {
+        phase: "incremental",
+        deltaStartedAt: now.toISOString(),
+        deltaLinks: { "f-inbox": expiredLink },
+      },
+      now,
+      limit: 10,
+    });
+
+    expect(batch.messages).toEqual([]);
+    expect(batch.cursor).toMatchObject({ deltaLinks: { "f-inbox": freshLink } });
+    expect(calls[1]).toBe(expiredLink);
+    expect(calls[2]).toContain("/mailFolders/f-inbox/messages/delta");
+  });
+
+  it("drains pending removals before accepting new delta pages", async () => {
+    const oldLink =
+      "https://graph.microsoft.com/v1.0/me/mailFolders/f-inbox/messages/delta?$deltatoken=one";
+    const newLink =
+      "https://graph.microsoft.com/v1.0/me/mailFolders/f-inbox/messages/delta?$deltatoken=two";
+    const { fetchImpl } = scriptedFetch([
+      inboxOnlyFolderResponse(),
+      json({ value: [], "@odata.deltaLink": newLink }),
+      json({ error: "not found" }, 404),
+    ]);
+    const provider = createGraphProvider(
+      { address: "me@example.com", accessToken: "access" },
+      { fetchImpl },
+    );
+
+    const batch = await provider.sync({
+      cursor: {
+        phase: "incremental",
+        deltaStartedAt: now.toISOString(),
+        deltaLinks: { "f-inbox": oldLink },
+        pendingRemovedIds: ["g9"],
+      },
+      now,
+      limit: 10,
+    });
+
+    expect(batch.removedMessageIds).toEqual(["g9"]);
+    expect(batch.cursor).toMatchObject({ deltaLinks: { "f-inbox": newLink } });
+    expect(batch.cursor.pendingRemovedIds).toBeUndefined();
   });
 
   it("fetches a Graph HTML body", async () => {
