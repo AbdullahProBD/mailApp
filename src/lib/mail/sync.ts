@@ -7,6 +7,8 @@
 
 export const INITIAL_SYNC_DAYS = 30;
 export const MAX_SYNC_MESSAGES_PER_RUN = 500;
+/** Largest HTML or text body accepted from a provider (characters). */
+export const MAX_BODY_CHARS = 5_000_000;
 
 export type MailFolderKind = "inbox" | "sent" | "drafts" | "archive" | "spam" | "trash" | "custom";
 
@@ -28,6 +30,8 @@ export interface SyncMessage {
   providerMessageId: string;
   folderProviderId: string;
   messageIdHeader: string | null;
+  /** Provider-added Authentication-Results header, when the provider exposes it. */
+  authenticationResults?: string | null;
   inReplyTo: string | null;
   references: string[];
   from: SyncAddress;
@@ -56,10 +60,26 @@ export interface SyncInput {
   limit: number;
 }
 
+export interface SyncBodyTarget {
+  providerMessageId: string;
+  /** Provider folder path/label/id, when the reader knows it. */
+  folderProviderId: string | null;
+}
+
+export interface SyncMessageBody {
+  html: string | null;
+  text: string | null;
+}
+
 export interface MailSyncProvider {
   /** Stable provider id used in errors, never an address or credential. */
   readonly providerId: string;
   sync(input: SyncInput): Promise<SyncBatch>;
+  /**
+   * Fetches one full body on demand. Optional because a provider may be able to
+   * sync headers only; the reader reports that instead of inventing content.
+   */
+  fetchBody?(target: SyncBodyTarget): Promise<SyncMessageBody>;
 }
 
 export interface SyncResultSummary {

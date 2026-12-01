@@ -1,11 +1,14 @@
 import "server-only";
 
 import { ImapFlow, type ListResponse } from "imapflow";
+import { simpleParser } from "mailparser";
 
 import { getProviderPreset } from "@/lib/mail/providers";
 import {
   INITIAL_SYNC_DAYS,
+  MAX_BODY_CHARS,
   MAX_SYNC_MESSAGES_PER_RUN,
+  SyncProviderError,
   type MailFolderKind,
   type MailSyncProvider,
   type SyncAddress,
@@ -95,6 +98,36 @@ interface FetchedMessage {
   internalDate?: Date | string;
   size?: number;
   bodyStructure?: BodyStructure | null;
+  headers?: Buffer;
+}
+
+const MAX_BODY_BYTES = 20 * 1024 * 1024;
+
+function headerValue(headers: Buffer | undefined, name: string): string | null {
+  if (!headers) return null;
+  const text = headers.toString("utf8").replace(/\r?\n[ \t]+/gu, " ");
+  for (const line of text.split(/\r?\n/u)) {
+    const separator = line.indexOf(":");
+    if (separator <= 0) continue;
+    if (line.slice(0, separator).trim().toLowerCase() === name.toLowerCase()) {
+      return line.slice(separator + 1).trim();
+    }
+  }
+  return null;
+}
+
+function createImapClient(server: ImapServer, user: string, password: string): ImapFlow {
+  return new ImapFlow({
+    host: server.host,
+    port: server.port,
+    secure: server.secure,
+    auth: { user, pass: password },
+    logger: false,
+    tls: { rejectUnauthorized: true, minVersion: "TLSv1.2" },
+    connectionTimeout: 15_000,
+    greetingTimeout: 15_000,
+    socketTimeout: 30_000,
+  });
 }
 
 function addressOf(value: EnvelopeAddress | undefined): SyncAddress | null {
@@ -163,6 +196,7 @@ function mapMessage(message: FetchedMessage, folderId: string): SyncMessage | nu
     providerMessageId: String(message.uid),
     folderProviderId: folderId,
     messageIdHeader: envelope?.messageId ?? null,
+    authenticationResults: headerValue(message.headers, "Authentication-Results"),
     inReplyTo: envelope?.inReplyTo ?? null,
     references: [],
     from,
@@ -219,17 +253,7 @@ export function createImapProvider(account: ImapProviderAccount): MailSyncProvid
       }
       const server = resolveServer(account, credentials);
 
-      const client = new ImapFlow({
-        host: server.host,
-        port: server.port,
-        secure: server.secure,
-        auth: { user, pass: password },
-        logger: false,
-        tls: { rejectUnauthorized: true, minVersion: "TLSv1.2" },
-        connectionTimeout: 15_000,
-        greetingTimeout: 15_000,
-        socketTimeout: 30_000,
-      });
+      const client = createImapClient(server, user, password);
 
       try {
         await client.connect();
@@ -287,6 +311,7 @@ export function createImapProvider(account: ImapProviderAccount): MailSyncProvid
               internalDate: true,
               size: true,
               bodyStructure: true,
+              headers: ["Authentication-Results"],
             },
             { uid: true },
           )) {
@@ -308,10 +333,58 @@ export function createImapProvider(account: ImapProviderAccount): MailSyncProvid
         await client.logout().catch(() => undefined);
       }
     },
+    async fetchBody(target) {
+      const credentials = account.credentials;
+      const password = typeof credentials?.password === "string" ? credentials.password : null;
+      const user =
+        typeof credentials?.user === "string" && credentials.user.length > 0
+          ? credentials.user
+          : account.address;
+      if (!credentials || !password) {
+        throw new SyncConfigurationError(
+          "This account needs an app password to open messages.",
+          "credentials-missing",
+        );
+      }
+      if (!target.folderProviderId) {
+        throw new SyncProviderError("This message's folder is no longer available.", "unknown");
+      }
+      const uid = Number.parseInt(target.providerMessageId, 10);
+      if (!Number.isSafeInteger(uid) || uid <= 0) {
+        throw new SyncProviderError("This message cannot be opened.", "unknown");
+      }
+
+      const server = resolveServer(account, credentials);
+      const client = createImapClient(server, user, password);
+      try {
+        await client.connect();
+        await client.mailboxOpen(target.folderProviderId);
+        const message = await client.fetchOne(
+          String(uid),
+          { uid: true, size: true, source: { maxLength: MAX_BODY_BYTES } },
+          { uid: true },
+        );
+        if (!message || !message.source) {
+          throw new SyncProviderError("This message is no longer on the mail server.", "unknown");
+        }
+        if (typeof message.size === "number" && message.size > MAX_BODY_BYTES) {
+          throw new SyncProviderError("This message is too large to open here.", "unknown");
+        }
+        const parsed = await simpleParser(message.source);
+        const html = parsed.html || null;
+        const text = parsed.text || null;
+        if ((html?.length ?? 0) > MAX_BODY_CHARS || (text?.length ?? 0) > MAX_BODY_CHARS) {
+          throw new SyncProviderError("This message is too large to open here.", "unknown");
+        }
+        return { html, text };
+      } finally {
+        await client.logout().catch(() => undefined);
+      }
+    },
   };
 }
 
 /** Exported for tests without opening a socket. */
-export const __test = { mapMessage, hasAttachment, addressesOf };
+export const __test = { mapMessage, hasAttachment, addressesOf, headerValue };
 
 export { MAX_SYNC_MESSAGES_PER_RUN };

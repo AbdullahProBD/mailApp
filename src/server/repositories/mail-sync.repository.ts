@@ -4,6 +4,7 @@ import { and, eq, inArray, isNull, lt, or, sql } from "drizzle-orm";
 
 import { getDb, type DbExecutor } from "@/lib/db/client";
 import { folders, mailSyncState, messages, threads } from "@/lib/db/schema";
+import { parseAuthenticationResults } from "@/lib/mail/authentication";
 import type { SyncFolder, SyncMessage } from "@/lib/mail/sync";
 
 export interface SyncStatus {
@@ -257,30 +258,36 @@ export async function upsertSyncMessages(
   await db
     .insert(messages)
     .values(
-      syncMessages.map((message) => ({
-        accountId,
-        threadId: threadIds.get(threadKey(message)) ?? null,
-        folderId: folderIds.get(message.folderProviderId) ?? null,
-        providerMessageId: message.providerMessageId,
-        messageIdHeader: message.messageIdHeader,
-        inReplyTo: message.inReplyTo,
-        referencesHeader: message.references,
-        fromAddress: message.from.address,
-        fromName: message.from.name,
-        toAddresses: message.to,
-        ccAddresses: message.cc,
-        bccAddresses: [],
-        subject: message.subject,
-        snippet: message.snippet,
-        receivedAt: message.receivedAt,
-        sizeBytes: message.sizeBytes,
-        isRead: message.isRead,
-        isStarred: message.isStarred,
-        isFlagged: message.isFlagged,
-        hasAttachments: message.hasAttachments,
-        isDraft: message.isDraft,
-        updatedAt: new Date(),
-      })),
+      syncMessages.map((message) => {
+        const authentication = parseAuthenticationResults(message.authenticationResults);
+        return {
+          accountId,
+          threadId: threadIds.get(threadKey(message)) ?? null,
+          folderId: folderIds.get(message.folderProviderId) ?? null,
+          providerMessageId: message.providerMessageId,
+          messageIdHeader: message.messageIdHeader,
+          inReplyTo: message.inReplyTo,
+          referencesHeader: message.references,
+          fromAddress: message.from.address,
+          fromName: message.from.name,
+          toAddresses: message.to,
+          ccAddresses: message.cc,
+          bccAddresses: [],
+          subject: message.subject,
+          snippet: message.snippet,
+          receivedAt: message.receivedAt,
+          sizeBytes: message.sizeBytes,
+          isRead: message.isRead,
+          isStarred: message.isStarred,
+          isFlagged: message.isFlagged,
+          hasAttachments: message.hasAttachments,
+          isDraft: message.isDraft,
+          spfResult: authentication.spf,
+          dkimResult: authentication.dkim,
+          dmarcResult: authentication.dmarc,
+          updatedAt: new Date(),
+        };
+      }),
     )
     .onConflictDoUpdate({
       target: [messages.accountId, messages.providerMessageId],
@@ -303,6 +310,9 @@ export async function upsertSyncMessages(
         isFlagged: sql`excluded.is_flagged`,
         hasAttachments: sql`excluded.has_attachments`,
         isDraft: sql`excluded.is_draft`,
+        spfResult: sql`excluded.spf_result`,
+        dkimResult: sql`excluded.dkim_result`,
+        dmarcResult: sql`excluded.dmarc_result`,
         updatedAt: new Date(),
       },
     });

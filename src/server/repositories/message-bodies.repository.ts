@@ -8,6 +8,7 @@ import { z } from "zod";
 import { decryptString, encryptString } from "@/lib/crypto";
 import { getDb, type DbExecutor } from "@/lib/db/client";
 import { messageBodies } from "@/lib/db/schema";
+import { MAX_BODY_CHARS } from "@/lib/mail/sync";
 
 /**
  * Message bodies are the largest and most sensitive payload in the database.
@@ -25,8 +26,8 @@ const TTL_SECONDS = { min: 60, max: 7 * 24 * 60 * 60 } as const;
 
 const upsertBodySchema = z.object({
   messageId: z.uuid(),
-  bodyHtml: z.string().max(2_000_000).optional(),
-  bodyText: z.string().max(2_000_000).optional(),
+  bodyHtml: z.string().max(MAX_BODY_CHARS).optional(),
+  bodyText: z.string().max(MAX_BODY_CHARS).optional(),
   ttlSeconds: z.int().min(TTL_SECONDS.min).max(TTL_SECONDS.max).default(3600),
 });
 

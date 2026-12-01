@@ -4,6 +4,7 @@ import { z } from "zod";
 
 import {
   INITIAL_SYNC_DAYS,
+  MAX_BODY_CHARS,
   SyncProviderError,
   type MailFolderKind,
   type MailSyncProvider,
@@ -81,6 +82,13 @@ const graphMessageSchema = z.object({
 const messagePageSchema = z.object({
   value: z.array(graphMessageSchema),
   "@odata.nextLink": z.url().optional(),
+});
+
+const messageBodySchema = z.object({
+  body: z.object({
+    contentType: z.string(),
+    content: z.string().nullish(),
+  }),
 });
 
 type GraphFolder = z.infer<typeof folderSchema>;
@@ -261,7 +269,9 @@ async function listFolders(accessToken: string, fetchImpl: typeof fetch): Promis
 function headerMap(message: GraphMessage): Map<string, string> {
   const map = new Map<string, string>();
   for (const header of message.internetMessageHeaders ?? []) {
-    map.set(header.name.toLowerCase(), header.value);
+    const name = header.name.toLowerCase();
+    // Keep the receiving provider's first header value, not a forged duplicate.
+    if (!map.has(name)) map.set(name, header.value);
   }
   return map;
 }
@@ -300,6 +310,7 @@ function mapMessage(message: GraphMessage, defaultFolderId: string | null): Sync
     providerMessageId: message.id,
     folderProviderId: message.parentFolderId ?? defaultFolderId ?? "",
     messageIdHeader: headers.get("message-id") ?? message.internetMessageId ?? null,
+    authenticationResults: headers.get("authentication-results") ?? null,
     inReplyTo: headers.get("in-reply-to") ?? null,
     references: splitReferences(headers.get("references") ?? null),
     from,
@@ -440,6 +451,22 @@ export function createGraphProvider(
       if (phase !== "incremental" && catchUpSince) nextCursor.catchUpSince = catchUpSince;
 
       return { folders, messages, cursor: { ...nextCursor } };
+    },
+    async fetchBody(target) {
+      const message = await graphRequest(
+        `/me/messages/${encodeURIComponent(target.providerMessageId)}?$select=body`,
+        messageBodySchema,
+        account.accessToken,
+        fetchImpl,
+      );
+      const content = message.body.content;
+      if (!content || content.length > MAX_BODY_CHARS) {
+        return { html: null, text: null };
+      }
+      const type = message.body.contentType.toLowerCase();
+      if (type === "html") return { html: content, text: null };
+      if (type === "text") return { html: null, text: content };
+      return { html: null, text: null };
     },
   };
 }

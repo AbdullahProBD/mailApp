@@ -1,7 +1,7 @@
 # Phase 6 — Reading surface
 
-Status: the thread list, folder navigation and cursor pagination are implemented.
-The reader, conversation actions and virtualisation still follow.
+Status: the thread list, folder navigation, reader and lazy body loading are
+implemented. Conversation actions, virtualisation and search still follow.
 
 ## What was built
 
@@ -36,16 +36,76 @@ The reader, conversation actions and virtualisation still follow.
   subject and snippet from the newest message, so a reply that arrives in a later
   run updates the list row.
 
+## Reader and conversation surface
+
+- **`/mail/[threadId]`** is a server-rendered conversation. The newest message
+  opens first; older messages use native `<details>` and fetch their body only
+  when opened. A single-message thread renders one open card.
+- **`GET /api/mail/messages/[id]/body`** loads one body from the provider on
+  demand, caches the raw HTML/text encrypted with a one-hour TTL, then sanitises
+  it for every response. A cache hit never calls the provider again.
+- **Provider body support** is part of the sync contract:
+  - Gmail fetches `format=full` and recursively prefers `text/html`, falling back
+    to `text/plain`; attachment parts are skipped.
+  - Microsoft Graph selects `body` and accepts HTML or text content.
+  - IMAP fetches the raw source by UID from the message's folder and parses it
+    with `mailparser`. Bodies are capped at 5 MB for Gmail/Graph and 20 MB for
+    IMAP before parsing.
+- **Sanitisation** is a server-side allowlist: no scripts, event handlers,
+  forms, frames, objects, SVG/MathML, meta refresh, base tags or remote fonts.
+  Inline CSS is limited by property name and a value allowlist that rejects
+  `url()`, `expression`, `@import`, `var()` and similar resource loaders.
+- **Sandbox** is a `srcDoc` iframe with `sandbox="allow-top-navigation-by-user-activation"`
+  and no scripts or same-origin access. Its document carries a strict CSP
+  (`default-src 'none'`, no scripts, no forms, no frames, no connections) and a
+  dark-mode reading stylesheet. The frame height is estimated from the sanitised
+  content, capped at 65vh, rather than reserving a fixed empty pane.
+- **Remote images** are blocked by default. Every image is rewritten to a signed
+  same-origin proxy path; the reader offers **Load images** for this view and
+  **Always from this sender**. The allowlist is stored in
+  `sender_image_allowlist` (migration `0021`). The proxy only accepts raster
+  content types (not SVG), re-resolves every redirect hop, rejects private,
+  loopback, link-local and credential-bearing URLs, and streams with an 8 MB
+  cap.
+- **Links** are rewritten to `/mail/link` with a signed, 24-hour token that binds
+  the destination to the message and expiry. The confirmation page shows the
+  true URL, warns about plain HTTP, numeric hosts, punycode/mixed-script domains,
+  credentials and unusual ports, then requires an explicit **Continue**. The
+  token keeps the page usable from the sandboxed iframe without weakening the
+  `SameSite=Strict` session cookie.
+- **Authentication banner** parses the receiving provider's first
+  `Authentication-Results` header. DMARC failure, SPF failure without a passing
+  DKIM signature, or a reported phishing message shows a danger banner; soft
+  failures show a warning; passing and missing results are stated honestly
+  rather than implied.
+- **Accessibility**: the page has a skip link and focusable conversation target,
+  native disclosure controls for older messages, labelled iframes, visible
+  timestamps in the owner's zone, logical RTL properties, `dir="auto"` for
+  sender/subject content, and text alternatives for attachments and stars.
+- **Typography**: long-form text uses a 70-character measure, 16px body copy,
+  `overflow-wrap: anywhere`, and tables that shrink to the frame.
+
+A temporary Playwright audit seeded a two-message conversation with a failing
+authentication banner, a blocked remote image, a link, a table and long text. It
+reported **no axe violations in light or dark mode**, **no horizontal overflow at
+320, 768, 1024 and 1440px**, verified conversation expansion, image consent,
+sender allowlisting and the link-confirmation round trip. The seed and audit spec
+were removed after the run so the suite stays credential-free.
+
 ## Security notes
 
-- Every route and page is owner-only; the feed contains no credentials, tokens or
-  raw provider payloads.
+- Every route and page is owner-only except the signed link-confirmation page,
+  which exposes only the destination carried in its signed token. The feed and
+  body responses contain no credentials, tokens or raw provider payloads.
 - Cursors carry only an instant and a thread UUID, are length-bounded and are
   validated before they reach SQL.
 - Responses are `no-store` with `nosniff`; no mailbox data is cached by the
   browser or an intermediary.
-- The list reads header metadata only. Message bodies remain encrypted-at-rest
-  and are not touched by this surface.
+- Message bodies are encrypted at rest with AES-256-GCM and a row-bound AAD.
+  Expired cache rows are deleted by `deleteExpiredMessageBodies` on every
+  scheduler tick.
+- IMAP body fetching reuses the same TLS settings as sync and caps the fetched
+  source before parsing.
 
 ## Interface quality pass
 
@@ -66,8 +126,8 @@ The reader, conversation actions and virtualisation still follow.
 - Inner layout uses logical properties (`text-start`, `ms-auto`,
   `padding-inline-start`), and user-supplied names, subjects and snippets use
   `dir="auto"`.
-- Nav and filter targets are 32px tall, rows no longer show a hover style while
-  they are not yet clickable, and truncated text keeps a `title` fallback.
+- Nav and filter targets are 32px tall. Rows are real links to the reader with a
+  hover and focus-visible state, and truncated text keeps a `title` fallback.
 - Loading skeletons are hidden from the accessibility tree so the single
   skeleton-group status announces once.
 - Activating **Load more** for the final page moves focus to the end-of-list
@@ -82,12 +142,17 @@ inbox visual baseline was regenerated for the larger targets.
 ## Not yet implemented
 
 - **Virtualisation.** The list renders the loaded pages directly. TanStack
-  Virtual and the 50,000-message/60 fps acceptance target come with the reader
-  work.
+  Virtual and the 50,000-message/60 fps acceptance target remain a separate
+  follow-up.
 - **Row actions.** Hover quick actions, multi-select, bulk actions with undo and
   optimistic provider sync are not wired yet.
-- **Reader and conversation view.** Sanitised HTML in a sandboxed iframe, remote
-  image policy, attachments and thread expansion are the next Phase 6 step.
+- **Attachments.** The reader names that attachments exist but cannot inline or
+  download them yet.
+- **Conversation actions.** Reply, forward, star, archive, delete and mark read
+  still need optimistic provider sync and undo.
+- **Contact-aware spoof detection.** The banner uses provider authentication
+  results; comparing a display name against known contacts is not implemented
+  yet.
 - **Search.** Full-text search and provider-side fallback are not started.
 - **Provider push webhooks.** Scheduled sync is implemented through
   `/api/cron/sync` (`docs/ops/scheduler.md`); Gmail/Graph push subscriptions
@@ -101,3 +166,15 @@ inbox visual baseline was regenerated for the larger targets.
   per-account narrowing.
 - Mailbox timestamps for today, earlier days and zone-boundary "today".
 - Migration index assertions include the new reading-surface indexes.
+- Sanitizer payload suite (script tags, event handlers, `javascript:` URLs, SVG,
+  MathML, forms, frames, meta refresh, base tags and CSS resource loaders),
+  plain-text escaping/linkification, CSP document wrapper and height estimate.
+- Authentication-results parsing, DKIM aggregation, forged-header handling and
+  the danger/warning/pass/unknown banner decisions.
+- Body cache encryption, TTL expiry, cleanup, provider cache hits, image
+  consent, sender allowlisting and safe provider-error mapping.
+- Gmail full-body extraction, Graph body selection, IMAP header unfolding and
+  provider-body request paths.
+- Signed link and image tokens: round trip, tamper rejection and expiry.
+- Image proxy: private-address blocking, redirect revalidation, raster-only
+  content types and size caps.
