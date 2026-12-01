@@ -21,7 +21,7 @@ import {
   setMailAccountStatus,
   type MailAccount,
 } from "@/server/repositories/mail-accounts.repository";
-import { deleteDraft, getDraft } from "@/server/repositories/drafts.repository";
+import { deleteDraftIfVersion, getDraft } from "@/server/repositories/drafts.repository";
 import { getReplySourceMessage } from "@/server/repositories/mail-send.repository";
 import { getFreshOAuthAccessToken } from "@/server/services/mail-oauth-tokens.service";
 import type { ImapClientFactory } from "@/server/services/mail-sync/imap.provider";
@@ -45,7 +45,8 @@ export interface SendDraftOptions {
 }
 
 export type SendDraftServiceResult =
-  { ok: true; messageId: string } | { ok: false; error: MailSendErrorCode; status: number };
+  | { ok: true; messageId: string; draftRetained?: boolean }
+  | { ok: false; error: MailSendErrorCode; status: number };
 
 const ERROR_STATUS: Record<MailSendErrorCode, number> = {
   invalid: 422,
@@ -223,7 +224,10 @@ export async function sendDraft(
     return { ok: false, error: mapped.error, status: ERROR_STATUS[mapped.error] };
   }
 
-  await deleteDraft(draftId, db);
+  // A later autosave may have advanced the version while the provider was
+  // working. Keep those newer edits instead of deleting work the owner can
+  // still see; the send itself already succeeded.
+  const deleted = await deleteDraftIfVersion(draftId, input.version, db);
   try {
     await appendAuditEntry(
       {
@@ -231,7 +235,11 @@ export async function sendDraft(
         actor: "owner",
         targetType: "mail_draft",
         targetId: draftId,
-        metadata: { provider: account.providerType, messageId: message.messageId },
+        metadata: {
+          provider: account.providerType,
+          messageId: message.messageId,
+          draftRetained: !deleted,
+        },
       },
       db,
     );
@@ -240,7 +248,11 @@ export async function sendDraft(
     // a successful send into a failure the client might retry.
     logger.warn({ event: "mail.send.audit_failed" }, "Could not append send audit entry");
   }
-  return { ok: true, messageId: message.messageId };
+  return {
+    ok: true,
+    messageId: message.messageId,
+    ...(deleted ? {} : { draftRetained: true }),
+  };
 }
 
 export const __test = {

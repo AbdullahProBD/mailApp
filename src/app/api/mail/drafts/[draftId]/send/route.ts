@@ -73,5 +73,12 @@ export async function POST(request: Request, { params }: { params: Promise<{ dra
       { status: result.status, headers: HEADERS },
     );
   }
-  return NextResponse.json({ ok: true, messageId: result.messageId }, { headers: HEADERS });
+  return NextResponse.json(
+    {
+      ok: true,
+      messageId: result.messageId,
+      ...(result.draftRetained ? { draftRetained: true } : {}),
+    },
+    { headers: HEADERS },
+  );
 }

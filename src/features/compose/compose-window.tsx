@@ -44,13 +44,19 @@ interface ComposeWindowProps {
 }
 
 const SEND_ERRORS: Record<string, string> = {
-  "needs-reauth": "Reconnect this account before sending.",
-  auth: "This account needs to be reconnected before sending.",
-  "smtp-missing": "Add SMTP settings for this account before sending.",
-  credentials: "This account is missing its sending credentials.",
-  "invalid-recipients": "Check the recipient addresses and try again.",
-  invalid: "Check the message details and try again.",
+  "account-needs-reauth": "Reconnect this account before sending.",
+  "account-unavailable": "This account is no longer available for sending.",
+  "smtp-not-configured": "Add SMTP settings for this account before sending.",
+  "smtp-credentials-missing": "This account is missing its sending credentials.",
+  "recipients-required": "Add at least one recipient before sending.",
+  "provider-auth": "The mail provider rejected this account's sign-in.",
+  "provider-network": "Could not reach the mail provider. Your draft is still here.",
+  "provider-timeout": "The mail provider took too long to respond. Try again.",
+  "provider-rejected": "The mail provider rejected this message. Check the recipients.",
+  "rate-limited": "Too many sends right now. Wait a moment and try again.",
+  invalid: "Check the recipients, subject and message body.",
   conflict: "This draft changed elsewhere. Resolve the conflict and try again.",
+  "not-found": "This draft no longer exists.",
   "send-failed": "The message could not be sent. Your draft is still here.",
 };
 
@@ -353,6 +359,7 @@ export function ComposeWindow({
       const payload = (await response.json().catch(() => null)) as {
         ok: boolean;
         messageId?: string;
+        draftRetained?: boolean;
         error?: string;
       } | null;
       if (!response.ok || !payload?.ok) {
@@ -363,7 +370,9 @@ export function ComposeWindow({
       clearRecovery(draft.id);
       toast({
         title: "Message sent",
-        description: `To ${draftRef.current.to.map((recipient) => recipient.address).join(", ")}`,
+        description: payload.draftRetained
+          ? "A newer version of this draft was kept."
+          : `To ${draftRef.current.to.map((recipient) => recipient.address).join(", ")}`,
         tone: "success",
       });
       onSent();

@@ -200,3 +200,16 @@ export async function deleteDraft(draftId: string, db: DbExecutor = getDb()): Pr
   const rows = await db.delete(drafts).where(eq(drafts.id, draftId)).returning({ id: drafts.id });
   return rows.length > 0;
 }
+
+/** Deletes only if the draft has not changed since the send snapshot. */
+export async function deleteDraftIfVersion(
+  draftId: string,
+  version: number,
+  db: DbExecutor = getDb(),
+): Promise<boolean> {
+  const rows = await db
+    .delete(drafts)
+    .where(and(eq(drafts.id, draftId), eq(drafts.version, version)))
+    .returning({ id: drafts.id });
+  return rows.length > 0;
+}
