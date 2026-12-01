@@ -97,6 +97,25 @@ export const serverEnvSchema = z.object({
   GOOGLE_CLIENT_SECRET: z.string().min(1).optional(),
   MICROSOFT_CLIENT_ID: z.string().min(1).optional(),
   MICROSOFT_CLIENT_SECRET: z.string().min(1).optional(),
+  /**
+   * Gmail Pub/Sub push configuration. Both values are required together in
+   * production; leaving both empty keeps polling-only installations working.
+   */
+  GMAIL_PUBSUB_TOPIC: z.preprocess(
+    (value) => (typeof value === "string" && value.trim() === "" ? undefined : value),
+    z
+      .string()
+      .max(320, "GMAIL_PUBSUB_TOPIC must be at most 320 characters")
+      .regex(
+        /^projects\/[a-z0-9-]+\/topics\/[A-Za-z0-9._~+%-]+$/u,
+        "GMAIL_PUBSUB_TOPIC must be a Google Cloud topic resource name",
+      )
+      .optional(),
+  ),
+  GMAIL_PUBSUB_SERVICE_ACCOUNT: z.preprocess(
+    (value) => (typeof value === "string" && value.trim() === "" ? undefined : value),
+    z.email("GMAIL_PUBSUB_SERVICE_ACCOUNT must be a valid email address").max(320).optional(),
+  ),
 });
 
 export type ServerEnv = z.infer<typeof serverEnvSchema>;
@@ -150,5 +169,13 @@ function assertProductionSafety(env: ServerEnv): void {
 
   if (env.TRUSTED_PROXY_HEADERS !== "true") {
     throw new Error("TRUSTED_PROXY_HEADERS must be true in production");
+  }
+
+  const hasGmailTopic = env.GMAIL_PUBSUB_TOPIC !== undefined;
+  const hasGmailServiceAccount = env.GMAIL_PUBSUB_SERVICE_ACCOUNT !== undefined;
+  if (hasGmailTopic !== hasGmailServiceAccount) {
+    throw new Error(
+      "GMAIL_PUBSUB_TOPIC and GMAIL_PUBSUB_SERVICE_ACCOUNT must be set together in production",
+    );
   }
 }

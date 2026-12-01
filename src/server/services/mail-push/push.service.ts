@@ -10,6 +10,7 @@ import type { DbExecutor } from "@/lib/db/client";
 import {
   listMailAccounts,
   setMailAccountStatus,
+  type MailAccount,
 } from "@/server/repositories/mail-accounts.repository";
 import {
   deletePushSubscription,
@@ -19,11 +20,14 @@ import {
   type PushSubscription,
 } from "@/server/repositories/mail-push.repository";
 import { getFreshOAuthAccessToken } from "@/server/services/mail-oauth-tokens.service";
+import { gmailPushExternalId, registerGmailWatch } from "./gmail-watch.service";
+import { getGooglePushTopic } from "./google-push-config";
 
 const GRAPH_API = "https://graph.microsoft.com/v1.0";
 const GRAPH_RESOURCE = "me/messages";
-const RENEW_BEFORE_MS = 24 * 60 * 60_000;
-const SUBSCRIPTION_LIFETIME_MS = 2 * 24 * 60 * 60_000;
+const GRAPH_RENEW_BEFORE_MS = 24 * 60 * 60_000;
+const GRAPH_SUBSCRIPTION_LIFETIME_MS = 2 * 24 * 60 * 60_000;
+const GMAIL_RENEW_BEFORE_MS = 48 * 60 * 60_000;
 const ERROR_RETRY_MS = 15 * 60_000;
 const DUPLICATE_RETRY_MS = 3 * 24 * 60 * 60_000;
 const REQUEST_TIMEOUT_MS = 20_000;
@@ -37,6 +41,8 @@ const subscriptionSchema = z.object({
 });
 
 type GraphSubscription = z.infer<typeof subscriptionSchema>;
+
+type PushAccount = MailAccount & { providerType: "gmail" | "microsoft" };
 
 class PushProviderError extends Error {
   constructor(
@@ -65,6 +71,10 @@ export interface RunPushMaintenanceOptions {
   maxDurationMs?: number;
   /** Test seam; production derives the public webhook URL from APP_URL. */
   notificationUrl?: string;
+}
+
+function isPushAccount(account: MailAccount): account is PushAccount {
+  return account.providerType === "gmail" || account.providerType === "microsoft";
 }
 
 function graphError(status: number): PushProviderError {
@@ -149,7 +159,7 @@ async function createSubscription(
         changeType: "created,updated,deleted",
         notificationUrl,
         resource: GRAPH_RESOURCE,
-        expirationDateTime: new Date(now.getTime() + SUBSCRIPTION_LIFETIME_MS).toISOString(),
+        expirationDateTime: new Date(now.getTime() + GRAPH_SUBSCRIPTION_LIFETIME_MS).toISOString(),
         clientState,
         latestSupportedTlsVersion: "v1_2",
       },
@@ -172,7 +182,7 @@ async function renewSubscription(
     {
       method: "PATCH",
       body: {
-        expirationDateTime: new Date(now.getTime() + SUBSCRIPTION_LIFETIME_MS).toISOString(),
+        expirationDateTime: new Date(now.getTime() + GRAPH_SUBSCRIPTION_LIFETIME_MS).toISOString(),
       },
     },
     subscriptionSchema,
@@ -196,11 +206,141 @@ function failureDelay(error: unknown): number {
   return ERROR_RETRY_MS;
 }
 
+function accountIsDue(
+  account: PushAccount,
+  subscription: PushSubscription | undefined,
+  gmailTopic: string | null,
+  now: Date,
+): boolean {
+  if (!subscription || subscription.provider !== account.providerType) return true;
+  if (subscription.status === "error") {
+    // A recorded failure must retry once its backoff window has elapsed, even
+    // when the previous watch still has several days left.
+    return !subscription.nextAttemptAt || subscription.nextAttemptAt.getTime() <= now.getTime();
+  }
+
+  if (account.providerType === "gmail") {
+    if (!gmailTopic) return false;
+    return (
+      subscription.expiresAt.getTime() <= now.getTime() + GMAIL_RENEW_BEFORE_MS ||
+      subscription.resource !== gmailTopic ||
+      subscription.externalId !== gmailPushExternalId(account.address)
+    );
+  }
+
+  return subscription.expiresAt.getTime() <= now.getTime() + GRAPH_RENEW_BEFORE_MS;
+}
+
+async function maintainGmailWatch(
+  account: PushAccount,
+  accessToken: string,
+  topic: string,
+  existing: PushSubscription | undefined,
+  now: Date,
+  fetchImpl: typeof fetch,
+  db: DbExecutor | undefined,
+): Promise<"created" | "renewed"> {
+  let expiresAt: Date;
+  try {
+    expiresAt = await registerGmailWatch(accessToken, topic, {
+      now,
+      fetchImpl,
+    });
+  } catch (error) {
+    // Gmail keeps one watch per mailbox, so the registration call is also the
+    // renewal. A 404 means our stored watch is stale; remove it and register
+    // again exactly once before recording a failure.
+    if (!existing || !(error instanceof SyncProviderError) || error.status !== 404) {
+      throw error;
+    }
+    await deletePushSubscription(account.id, db);
+    expiresAt = await registerGmailWatch(accessToken, topic, {
+      now,
+      fetchImpl,
+    });
+  }
+
+  await upsertPushSubscription(
+    {
+      accountId: account.id,
+      provider: "gmail",
+      externalId: gmailPushExternalId(account.address),
+      resource: topic,
+      secretHash: null,
+      expiresAt,
+    },
+    now,
+    db,
+  );
+  return existing ? "renewed" : "created";
+}
+
+async function maintainMicrosoftSubscription(
+  account: PushAccount,
+  accessToken: string,
+  notificationUrl: string,
+  existing: PushSubscription | undefined,
+  now: Date,
+  fetchImpl: typeof fetch,
+  db: DbExecutor | undefined,
+): Promise<"created" | "renewed"> {
+  if (existing && existing.expiresAt.getTime() > now.getTime()) {
+    try {
+      const renewedSubscription = await renewSubscription(
+        existing.externalId,
+        accessToken,
+        now,
+        fetchImpl,
+      );
+      await upsertPushSubscription(
+        {
+          accountId: account.id,
+          provider: "microsoft",
+          externalId: renewedSubscription.id,
+          resource: renewedSubscription.resource ?? GRAPH_RESOURCE,
+          secretHash: existing.secretHash,
+          expiresAt: subscriptionExpiry(renewedSubscription, now),
+        },
+        now,
+        db,
+      );
+      return "renewed";
+    } catch (error) {
+      // A subscription deleted on the provider side is recreated with a
+      // fresh clientState; anything else is retried with backoff.
+      if (!(error instanceof PushProviderError) || error.status !== 404) throw error;
+      await deletePushSubscription(account.id, db);
+    }
+  }
+
+  const createdSubscription = await createSubscription(
+    accessToken,
+    notificationUrl,
+    now,
+    fetchImpl,
+  );
+  await upsertPushSubscription(
+    {
+      accountId: account.id,
+      provider: "microsoft",
+      externalId: createdSubscription.subscription.id,
+      resource: createdSubscription.subscription.resource ?? GRAPH_RESOURCE,
+      secretHash: hmacSha256Hex(createdSubscription.clientState, getServerEnv().SESSION_PEPPER),
+      expiresAt: subscriptionExpiry(createdSubscription.subscription, now),
+    },
+    now,
+    db,
+  );
+  return "created";
+}
+
 /**
- * Creates or renews Microsoft Graph push subscriptions for connected accounts.
+ * Creates or renews provider push subscriptions for connected accounts.
  *
- * Only accounts with stored OAuth tokens are considered. The per-tick budget
- * keeps subscription API calls from delaying the mail sync tick.
+ * Microsoft Graph and Gmail share one per-tick budget so push maintenance can
+ * never starve mail sync. Only accounts with stored OAuth tokens are
+ * considered, and a provider is skipped when its webhook configuration is
+ * absent. The Gmail watch is optional; polling-only installations keep working.
  */
 export async function runPushMaintenance(
   options: RunPushMaintenanceOptions = {},
@@ -211,9 +351,11 @@ export async function runPushMaintenance(
   const limit = options.limit ?? DEFAULT_LIMIT;
   const maxDurationMs = options.maxDurationMs ?? DEFAULT_MAX_DURATION_MS;
   const notificationUrl = options.notificationUrl ?? notificationUrlFromEnv();
+  const gmailTopic = getGooglePushTopic();
+  const microsoftEnabled = Boolean(notificationUrl?.startsWith("https://"));
   const startedAt = Date.now();
 
-  if (!notificationUrl || !notificationUrl.startsWith("https://")) {
+  if (!microsoftEnabled && !gmailTopic) {
     return {
       considered: 0,
       created: 0,
@@ -225,28 +367,20 @@ export async function runPushMaintenance(
   }
 
   const accounts = (await listMailAccounts(db)).filter(
-    (account) =>
-      account.providerType === "microsoft" &&
+    (account): account is PushAccount =>
+      isPushAccount(account) &&
       account.hasOauthTokens &&
       account.status !== "needs_reauth" &&
-      account.status !== "disconnected",
+      account.status !== "disconnected" &&
+      (account.providerType === "gmail" ? gmailTopic !== null : microsoftEnabled),
   );
   const subscriptions = await listPushSubscriptions(db);
   const byAccount = new Map<string, PushSubscription>(
     subscriptions.map((subscription) => [subscription.accountId, subscription] as const),
   );
-  const due = accounts.filter((account) => {
-    const subscription = byAccount.get(account.id);
-    if (!subscription) return true;
-    if (
-      subscription.status === "error" &&
-      subscription.nextAttemptAt &&
-      subscription.nextAttemptAt.getTime() > now.getTime()
-    ) {
-      return false;
-    }
-    return subscription.expiresAt.getTime() <= now.getTime() + RENEW_BEFORE_MS;
-  });
+  const due = accounts.filter((account) =>
+    accountIsDue(account, byAccount.get(account.id), gmailTopic, now),
+  );
 
   let created = 0;
   let renewed = 0;
@@ -258,63 +392,42 @@ export async function runPushMaintenance(
     if (attempted > 0 && Date.now() - startedAt >= maxDurationMs) break;
     attempted += 1;
 
-    const existing = byAccount.get(account.id);
+    const stored = byAccount.get(account.id);
+    const existing = stored?.provider === account.providerType ? stored : undefined;
     try {
-      const accessToken = await getFreshOAuthAccessToken(account.id, "microsoft", {
+      const accessToken = await getFreshOAuthAccessToken(account.id, account.providerType, {
         now,
         ...(db ? { db } : {}),
         fetchImpl,
       });
 
-      if (existing && existing.expiresAt.getTime() > now.getTime()) {
-        try {
-          const renewedSubscription = await renewSubscription(
-            existing.externalId,
-            accessToken,
-            now,
-            fetchImpl,
-          );
-          await upsertPushSubscription(
-            {
-              accountId: account.id,
-              provider: "microsoft",
-              externalId: renewedSubscription.id,
-              resource: renewedSubscription.resource ?? GRAPH_RESOURCE,
-              secretHash: existing.secretHash,
-              expiresAt: subscriptionExpiry(renewedSubscription, now),
-            },
-            now,
-            db,
-          );
-          renewed += 1;
-          continue;
-        } catch (error) {
-          // A subscription deleted on the provider side is recreated with a
-          // fresh clientState; anything else is retried with backoff.
-          if (!(error instanceof PushProviderError) || error.status !== 404) throw error;
-          await deletePushSubscription(account.id, db);
-        }
+      if (account.providerType === "gmail") {
+        if (!gmailTopic) continue;
+        const outcome = await maintainGmailWatch(
+          account,
+          accessToken,
+          gmailTopic,
+          existing,
+          now,
+          fetchImpl,
+          db,
+        );
+        if (outcome === "renewed") renewed += 1;
+        else created += 1;
+      } else {
+        if (!notificationUrl) continue;
+        const outcome = await maintainMicrosoftSubscription(
+          account,
+          accessToken,
+          notificationUrl,
+          existing,
+          now,
+          fetchImpl,
+          db,
+        );
+        if (outcome === "renewed") renewed += 1;
+        else created += 1;
       }
-
-      const createdSubscription = await createSubscription(
-        accessToken,
-        notificationUrl,
-        now,
-        fetchImpl,
-      );
-      await upsertPushSubscription(
-        {
-          accountId: account.id,
-          provider: "microsoft",
-          externalId: createdSubscription.subscription.id,
-          resource: createdSubscription.subscription.resource ?? GRAPH_RESOURCE,
-          secretHash: hmacSha256Hex(createdSubscription.clientState, getServerEnv().SESSION_PEPPER),
-          expiresAt: subscriptionExpiry(createdSubscription.subscription, now),
-        },
-        now,
-        db,
-      );
-      created += 1;
     } catch (error) {
       failed += 1;
       if (
@@ -325,7 +438,7 @@ export async function runPushMaintenance(
       }
       await markPushSubscriptionFailure(
         account.id,
-        "microsoft",
+        account.providerType,
         failureMessage(error),
         new Date(now.getTime() + failureDelay(error)),
         now,

@@ -19,4 +19,6 @@ Object.assign(process.env, {
   UPSTASH_REDIS_REST_URL: "https://example.upstash.io",
   UPSTASH_REDIS_REST_TOKEN: "upstash-token-for-tests",
   APP_URL: "https://mail.example.com",
+  GMAIL_PUBSUB_TOPIC: "projects/mailapp-tests/topics/gmail-push",
+  GMAIL_PUBSUB_SERVICE_ACCOUNT: "gmail-push@mailapp-tests.iam.gserviceaccount.com",
 });

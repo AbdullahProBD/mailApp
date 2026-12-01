@@ -24,9 +24,10 @@ schedulers usually send `POST`.
 5. Processes at most **5 accounts** per tick and stops opening new syncs after
    **45 seconds**, leaving room inside the route's 60-second limit. Remaining due
    accounts are picked up by the next tick.
-6. Creates or renews Microsoft Graph push subscriptions for up to **3 accounts**
-   and **8 seconds**. See `docs/phase-6-push.md`. A maintenance failure is
-   reported as `push: null` and never fails the mail sync response.
+6. Creates or renews Microsoft Graph push subscriptions and Gmail Pub/Sub
+   watches for up to **3 accounts** and **8 seconds**, shared across both
+   providers. See `docs/phase-6-push.md`. A maintenance failure is reported as
+   `push: null` and never fails the mail sync response.
 
 The response is intentionally small:
 
@@ -103,5 +104,7 @@ the secret in the scheduler's secret store, not in SQL or source control.
 
 ## Deferred
 
-Gmail Pub/Sub push is not implemented yet. Microsoft Graph subscription renewal
-shares this endpoint and the same secret policy (`docs/phase-6-push.md`).
+Provider lifecycle events (`subscriptionRemoved`, `missed`) and a visible
+"real-time updates active" state on the accounts page are deferred. Gmail
+Pub/Sub and Microsoft Graph renewal share this endpoint and the same secret
+policy (`docs/phase-6-push.md`).

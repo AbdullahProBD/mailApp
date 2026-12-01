@@ -32,6 +32,7 @@ import {
 import { createRule, listRules } from "@/server/repositories/rules.repository";
 import { listSignatures } from "@/server/repositories/signatures.repository";
 import { listTemplates } from "@/server/repositories/templates.repository";
+import { stopGmailWatchForAccount } from "@/server/services/mail-push/gmail-watch.service";
 
 /** Builds a portable snapshot without credentials, tokens or cached mail. */
 export async function buildOwnerDataExport(
@@ -324,6 +325,16 @@ export async function importOwnerData(
  * security settings, sessions and the append-only audit log.
  */
 export async function deleteAllOwnerData(db: DbExecutor = getDb()): Promise<void> {
+  // Stop every Gmail watch before the accounts and their tokens are deleted.
+  // Each call is best-effort and bounded; a Gmail outage never blocks the
+  // owner's delete-all-data action.
+  const accounts = await listMailAccounts(db);
+  await Promise.allSettled(
+    accounts
+      .filter((account) => account.providerType === "gmail")
+      .map((account) => stopGmailWatchForAccount(account.id, { db })),
+  );
+
   await db.transaction(async (tx) => {
     await tx.delete(mailAccounts);
     await tx.delete(labels);
