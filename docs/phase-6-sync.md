@@ -5,7 +5,8 @@ resync, scheduled sync and the thread list with folder navigation are
 implemented (`docs/phase-6-oauth-sync.md`, `docs/ops/scheduler.md`,
 `docs/phase-6-reading.md`). Provider change reconciliation for Gmail and Graph
 is in `docs/phase-6-reconciliation.md`; Microsoft Graph push subscriptions are
-in `docs/phase-6-push.md`. Bodies, attachments and the reader follow.
+in `docs/phase-6-push.md`. Reader bodies and attachments follow. Composer draft
+storage and sending are in `docs/phase-7-compose.md`.
 
 ## What was built
 
@@ -63,9 +64,9 @@ in `docs/phase-6-push.md`. Bodies, attachments and the reader follow.
   changes, moves and expunges wait for a later fetch or resync. Gmail, Graph and
   QRESYNC-capable IMAP are covered by `docs/phase-6-reconciliation.md`.
 - **Attachments.** The reader and lazy body cache are implemented in
-  `docs/phase-6-reading.md`; attachment viewing and compose actions continue
-  Phase 6. Conversation actions are implemented in
-  `docs/phase-6-actions.md`.
+  `docs/phase-6-reading.md`; attachment viewing remains. Conversation actions
+  are implemented in `docs/phase-6-actions.md`; composer drafts and sending are
+  in `docs/phase-7-compose.md`.
 - **Push lifecycle events.** Microsoft Graph and Gmail Pub/Sub push are
   implemented in `docs/phase-6-push.md`. Provider removal/missed events and a
   visible real-time status are deferred.
