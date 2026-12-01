@@ -11,8 +11,8 @@ bulk send and scheduled send remain deferred.
 - `src/features/compose` owns the client workspace. Up to several drafts can be
   open at once; only one is expanded, the rest wait in a bottom-left dock.
 - The window floats at the bottom-right on desktop, covers the viewport on
-  mobile, and has a full-screen mode. `Escape` minimises, `Cmd/Ctrl+Enter`
-  sends, and `Cmd/Ctrl+S` saves immediately.
+  mobile, and has a full-screen mode. `Escape` minimises unless focus is in a
+  text field, and `Cmd/Ctrl+Enter` sends. `Cmd/Ctrl+S` saves immediately.
 - A single-account installation starts a draft directly. With multiple
   accounts, Compose lists the sender accounts first; the From row can still
   switch to any send-as alias that belongs to the chosen account.
