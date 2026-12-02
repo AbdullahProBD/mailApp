@@ -11,6 +11,10 @@ import {
 import { createAlias } from "@/server/repositories/mail-account-aliases.repository";
 import { createMailAccount } from "@/server/repositories/mail-accounts.repository";
 import {
+  claimOwnerProfile,
+  updateOwnerProfile,
+} from "@/server/repositories/owner-profile.repository";
+import {
   createDraft,
   deleteDraft,
   getDraft,
@@ -192,5 +196,25 @@ describe("draft repository", () => {
       expect(account).not.toHaveProperty("oauthTokens");
       expect(account.aliases.every((alias) => !("createdAt" in alias))).toBe(true);
     }
+    // Without an owner profile the composer falls back to safe defaults.
+    expect(bootstrap).toMatchObject({ timeZone: "UTC", locale: "en-GB", hourCycle: 24 });
+  });
+
+  it("exposes the owner profile zone and clock without credentials", async () => {
+    const owner = await claimOwnerProfile({ email: "owner@example.com" }, database.db);
+    await updateOwnerProfile(
+      owner.id,
+      { timezone: "Asia/Karachi", locale: "en-GB", hourCycle: 12 },
+      database.db,
+    );
+
+    const bootstrap = await getComposeBootstrap(database.db);
+    expect(bootstrap).toMatchObject({
+      timeZone: "Asia/Karachi",
+      locale: "en-GB",
+      hourCycle: 12,
+    });
+    expect(JSON.stringify(bootstrap)).not.toContain("accessToken");
+    expect(JSON.stringify(bootstrap)).not.toContain("password");
   });
 });
