@@ -29,6 +29,7 @@ import {
   type DraftFields,
   type DraftRecord,
 } from "@/lib/mail/compose";
+import { isDefinitiveSendFailure } from "@/lib/mail/send";
 import { cn } from "@/lib/utils/cn";
 import { ComposeEditor, type ComposeEditorHandle } from "./compose-editor";
 import { RecipientField } from "./compose-recipient-field";
@@ -67,6 +68,8 @@ const SEND_ERRORS: Record<string, string> = {
   conflict: "This draft changed elsewhere. Resolve the conflict and try again.",
   "not-found": "This draft no longer exists.",
   "send-failed": "The message could not be sent. Your draft is still here.",
+  "send-in-progress": "A previous attempt is still being confirmed. Try again in a moment.",
+  "send-unknown": "We could not confirm this send. Check Sent before trying again.",
 };
 
 const ATTACHMENT_ERRORS: Record<string, string> = {
@@ -161,6 +164,7 @@ export function ComposeWindow({
   const [attachmentError, setAttachmentError] = useState<string | null>(null);
   const editorRef = useRef<ComposeEditorHandle>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const sendKeyRef = useRef<string | null>(null);
   const editSeqRef = useRef(0);
   const savePromiseRef = useRef<Promise<DraftRecord | null> | null>(null);
   const titleId = useId();
@@ -441,10 +445,12 @@ export function ComposeWindow({
           return;
         }
       }
+      const idempotencyKey = sendKeyRef.current ?? crypto.randomUUID();
+      sendKeyRef.current = idempotencyKey;
       const response = await fetch(`/api/mail/drafts/${draft.id}/send`, {
         method: "POST",
         headers: { "content-type": "application/json", accept: "application/json" },
-        body: JSON.stringify({ version: draftRef.current.version }),
+        body: JSON.stringify({ version: draftRef.current.version, idempotencyKey }),
       });
       const payload = (await response.json().catch(() => null)) as {
         ok: boolean;
@@ -454,9 +460,14 @@ export function ComposeWindow({
       } | null;
       if (!response.ok || !payload?.ok) {
         const code = payload?.error ?? "send-failed";
+        // Only forget the key when the server proved nothing was delivered.
+        // Network, timeout and unknown outcomes keep it so a retry cannot
+        // silently send a second copy.
+        if (isDefinitiveSendFailure(code)) sendKeyRef.current = null;
         setSendError(SEND_ERRORS[code] ?? SEND_ERRORS["send-failed"] ?? "Send failed.");
         return;
       }
+      sendKeyRef.current = null;
       clearRecovery(draft.id);
       toast({
         title: "Message sent",

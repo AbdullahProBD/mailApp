@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+
 import { eq } from "drizzle-orm";
 import { simpleParser } from "mailparser";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -157,7 +159,11 @@ describe("draft attachment delivery", () => {
     await addAttachment(draftId);
     const { fetchImpl, bodies } = scriptedFetch(200, { id: "gmail-id" });
 
-    const result = await sendDraft(draftId, { version: 1 }, { db: database.db, now, fetchImpl });
+    const result = await sendDraft(
+      draftId,
+      { version: 1, idempotencyKey: randomUUID() },
+      { db: database.db, now, fetchImpl },
+    );
 
     expect(result.ok).toBe(true);
     expect(bodies).toHaveLength(1);
@@ -190,7 +196,7 @@ describe("draft attachment delivery", () => {
 
     const result = await sendDraft(
       draftId,
-      { version: 1 },
+      { version: 1, idempotencyKey: randomUUID() },
       {
         db: database.db,
         now,
@@ -215,7 +221,11 @@ describe("draft attachment delivery", () => {
     await addAttachment(draftId, "graph.txt", "graph payload");
     const { fetchImpl, bodies } = scriptedFetch(202, {}, true);
 
-    const result = await sendDraft(draftId, { version: 1 }, { db: database.db, now, fetchImpl });
+    const result = await sendDraft(
+      draftId,
+      { version: 1, idempotencyKey: randomUUID() },
+      { db: database.db, now, fetchImpl },
+    );
 
     expect(result.ok).toBe(true);
     const payload = JSON.parse(bodies[0] ?? "{}") as {
@@ -278,7 +288,11 @@ describe("draft attachment delivery", () => {
       .where(eq(draftAttachments.id, attachment.id));
 
     const { fetchImpl, bodies } = scriptedFetch(200, { id: "unexpected" });
-    const result = await sendDraft(draftId, { version: 1 }, { db: database.db, now, fetchImpl });
+    const result = await sendDraft(
+      draftId,
+      { version: 1, idempotencyKey: randomUUID() },
+      { db: database.db, now, fetchImpl },
+    );
 
     expect(result).toEqual({ ok: false, error: "invalid", status: 422 });
     expect(bodies).toHaveLength(0);
@@ -315,7 +329,11 @@ describe("draft attachment delivery", () => {
       });
     };
 
-    const result = await sendDraft(draftId, { version: 1 }, { db: database.db, now, fetchImpl });
+    const result = await sendDraft(
+      draftId,
+      { version: 1, idempotencyKey: randomUUID() },
+      { db: database.db, now, fetchImpl },
+    );
 
     expect(result).toMatchObject({ ok: true, draftRetained: true });
     const retained = await getDraft(draftId, database.db);

@@ -468,6 +468,41 @@ export const draftAttachments = pgTable(
   (table) => [index("draft_attachments_draft_idx").on(table.draftId, table.createdAt, table.id)],
 );
 
+/**
+ * The live claim for one draft send. At most one row exists per draft; the
+ * state is `sending` while a request owns the lease and `unknown` after an
+ * outcome could not be confirmed. An expired lease is treated as unknown and
+ * is never taken over automatically.
+ */
+export const draftSendClaims = pgTable(
+  "draft_send_claims",
+  {
+    draftId: uuid("draft_id")
+      .primaryKey()
+      .references(() => drafts.id, { onDelete: "cascade" }),
+    idempotencyKey: uuid("idempotency_key").notNull(),
+    state: text("state").notNull(),
+    leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true }).notNull(),
+    ...timestamps,
+  },
+  (table) => [
+    uniqueIndex("draft_send_claims_key_unique").on(table.idempotencyKey),
+    index("draft_send_claims_lease_idx").on(table.leaseExpiresAt),
+  ],
+);
+
+/** Durable proof that one idempotency key already delivered a message. */
+export const sendReceipts = pgTable(
+  "send_receipts",
+  {
+    idempotencyKey: uuid("idempotency_key").primaryKey(),
+    draftId: uuid("draft_id"),
+    messageId: text("message_id").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index("send_receipts_draft_idx").on(table.draftId, table.createdAt)],
+);
+
 export const scheduleBatches = pgTable(
   "schedule_batches",
   {

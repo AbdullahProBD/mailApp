@@ -41,8 +41,9 @@ async function readJson(request: Request): Promise<unknown> {
 }
 
 /**
- * Sends one saved draft. There is deliberately no retry or Outbox here; the
- * local draft is deleted only after the provider accepted the message.
+ * Sends one saved draft. The request carries a client-generated idempotency
+ * key; the draft is deleted only after the provider accepted the message, and
+ * an unknown provider outcome is never resent automatically.
  */
 export async function POST(request: Request, { params }: { params: Promise<{ draftId: string }> }) {
   if (!sameOrigin(request)) {

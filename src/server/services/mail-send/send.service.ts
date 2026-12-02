@@ -11,6 +11,7 @@ import {
   MAIL_SEND_ERROR_CODES,
   MailSendProviderError,
   MailSendValidationError,
+  isDefinitiveSendFailure,
   replyHeaders,
   type MailSendErrorCode,
 } from "@/lib/mail/send";
@@ -23,8 +24,16 @@ import {
   setMailAccountStatus,
   type MailAccount,
 } from "@/server/repositories/mail-accounts.repository";
-import { deleteDraftIfVersion, getDraft } from "@/server/repositories/drafts.repository";
+import { getDraft } from "@/server/repositories/drafts.repository";
 import { listDraftAttachmentCiphertexts } from "@/server/repositories/draft-attachments.repository";
+import {
+  claimDraftSend,
+  completeDraftSend,
+  findSendReceipt,
+  markDraftSendClaimUnknown,
+  releaseDraftSendClaim,
+  warnClaimCleanupFailed,
+} from "@/server/repositories/draft-send.repository";
 import { getReplySourceMessage } from "@/server/repositories/mail-send.repository";
 import { getFreshOAuthAccessToken } from "@/server/services/mail-oauth-tokens.service";
 import type { ImapClientFactory } from "@/server/services/mail-sync/imap.provider";
@@ -66,6 +75,8 @@ const ERROR_STATUS: Record<MailSendErrorCode, number> = {
   "provider-rejected": 422,
   "send-failed": 500,
   "rate-limited": 429,
+  "send-in-progress": 409,
+  "send-unknown": 409,
 };
 
 function failure(error: MailSendErrorCode): SendDraftServiceResult {
@@ -147,19 +158,17 @@ async function deliver(
 }
 
 /**
- * Sends one saved draft exactly once per call.
- *
- * There is no Outbox or idempotency key in this slice: a client retry after a
- * lost response can send twice. The Phase 7 send-safety/Outbox work owns that
- * guarantee. Failures never delete the draft.
+ * Runs the existing send pipeline after the draft claim has been taken.
+ * Definitive failures are cleaned up by `sendDraft`; this function only maps
+ * the outcome.
  */
-export async function sendDraft(
+async function sendClaimedDraft(
   draftId: string,
-  input: { version: number },
-  options: SendDraftOptions = {},
+  input: { version: number; idempotencyKey: string },
+  options: SendDraftOptions,
+  db: DbExecutor,
+  now: Date,
 ): Promise<SendDraftServiceResult> {
-  const db = options.db ?? getDb();
-  const now = options.now ?? new Date();
   let draft: DraftRecord | null;
   try {
     draft = await getDraft(draftId, db);
@@ -249,10 +258,19 @@ export async function sendDraft(
     return { ok: false, error: mapped.error, status: ERROR_STATUS[mapped.error] };
   }
 
-  // A later autosave may have advanced the version while the provider was
-  // working. Keep those newer edits instead of deleting work the owner can
-  // still see; the send itself already succeeded.
-  const deleted = await deleteDraftIfVersion(draftId, input.version, db);
+  // Provider acceptance is the point of no return. Record the receipt and
+  // perform the version-checked deletion atomically; a newer autosave retains
+  // the draft but the key is still spent.
+  const completed = await completeDraftSend(
+    {
+      draftId,
+      idempotencyKey: input.idempotencyKey,
+      version: input.version,
+      messageId: message.messageId,
+    },
+    db,
+  );
+
   try {
     await appendAuditEntry(
       {
@@ -262,8 +280,8 @@ export async function sendDraft(
         targetId: draftId,
         metadata: {
           provider: account.providerType,
-          messageId: message.messageId,
-          draftRetained: !deleted,
+          messageId: completed.messageId,
+          draftRetained: !completed.deleted,
         },
       },
       db,
@@ -275,9 +293,78 @@ export async function sendDraft(
   }
   return {
     ok: true,
-    messageId: message.messageId,
-    ...(deleted ? {} : { draftRetained: true }),
+    messageId: completed.messageId,
+    ...(completed.deleted ? {} : { draftRetained: true }),
   };
+}
+
+/**
+ * Sends one saved draft at most once per idempotency key.
+ *
+ * A receipt short-circuits a repeat key before the draft is loaded. Otherwise
+ * one live claim owns the send; every validation failure that proves nothing
+ * was delivered releases it for the same key, while network/timeout/catch-all
+ * failures keep an explicit unknown state that is never resent automatically.
+ * This is not exactly-once: the provider call itself can still be ambiguous.
+ */
+export async function sendDraft(
+  draftId: string,
+  input: { version: number; idempotencyKey: string },
+  options: SendDraftOptions = {},
+): Promise<SendDraftServiceResult> {
+  const db = options.db ?? getDb();
+  const now = options.now ?? new Date();
+
+  try {
+    const receipt = await findSendReceipt(input.idempotencyKey, db);
+    if (receipt) {
+      // A key is scoped to the draft it was generated for. A reused key must
+      // never turn a different draft into a silent no-op or reveal its message.
+      if (receipt.draftId !== draftId) return failure("invalid");
+      return { ok: true, messageId: receipt.messageId };
+    }
+  } catch {
+    return failure("send-failed");
+  }
+
+  let claim;
+  try {
+    claim = await claimDraftSend(draftId, input.idempotencyKey, { now, db });
+  } catch {
+    return failure("send-failed");
+  }
+  if (!claim.ok) {
+    return claim.error === "draft-missing" ? failure("not-found") : failure(claim.error);
+  }
+
+  let result: SendDraftServiceResult;
+  try {
+    result = await sendClaimedDraft(draftId, input, options, db, now);
+  } catch {
+    // An unexpected error after the claim is deliberately unknown: it may have
+    // happened after the provider accepted the message.
+    try {
+      await markDraftSendClaimUnknown(draftId, input.idempotencyKey, { now, db });
+    } catch {
+      warnClaimCleanupFailed("mail.send.claim_unknown_failed");
+    }
+    return failure("send-failed");
+  }
+
+  if (!result.ok) {
+    try {
+      if (isDefinitiveSendFailure(result.error)) {
+        await releaseDraftSendClaim(draftId, input.idempotencyKey, db);
+      } else {
+        await markDraftSendClaimUnknown(draftId, input.idempotencyKey, { now, db });
+      }
+    } catch {
+      // Keeping the claim is the safe failure: a retry will be told the
+      // outcome is unknown instead of sending again.
+      warnClaimCleanupFailed("mail.send.claim_cleanup_failed");
+    }
+  }
+  return result;
 }
 
 export const __test = {
