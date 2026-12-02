@@ -1,9 +1,11 @@
 # Phase 6 — Reading surface
 
 Status: the thread list, folder navigation, reader, lazy body loading,
-conversation actions and synced-mail search are implemented. Virtualisation,
-saved searches and provider push events still follow. Action details are in
-`docs/phase-6-actions.md`; search is in `docs/phase-6-search.md`.
+conversation actions, synced-mail search and received-attachment downloads are
+implemented. Virtualisation, saved searches, inline preview and provider push
+events still follow. Action details are in `docs/phase-6-actions.md`; search is
+in `docs/phase-6-search.md`; received attachments are in
+`docs/phase-6-reader-attachments.md`.
 
 ## What was built
 
@@ -94,6 +96,26 @@ reported **no axe violations in light or dark mode**, **no horizontal overflow a
 sender allowlisting and the link-confirmation round trip. The seed and audit spec
 were removed after the run so the suite stays credential-free.
 
+## Received attachments
+
+- **Lazy list.** Opening a message with attachments loads metadata only from
+  `GET /api/mail/messages/[id]/attachments`. Collapsed messages and the initial
+  page render never call the endpoint. The compact list shows filename,
+  human-readable size and a Download link, with loading, empty,
+  error-with-retry and oversized states.
+- **Provider mapping.** Gmail walks `format=full` MIME parts, Microsoft Graph
+  lists `me/messages/{id}/attachments` and filters `isInline`, and IMAP walks
+  `BODYSTRUCTURE` and uses the IMAP part id. All three enforce a 25 MiB cap.
+- **Authenticated download.** `GET /api/mail/messages/[id]/attachments/[attachmentId]`
+  verifies both UUIDs and that the attachment belongs to the message. Bytes are
+  served as a forced download with a normalized `content-type`, an ASCII and
+  RFC 5987 filename, `nosniff`, a sandboxing CSP and `private, no-store`.
+- **Encrypted cache.** Migration `0027` adds `content_encrypted`, `cached_at`
+  and `expires_at` to `attachments`. Files are cached for one hour with
+  row-bound AAD; the scheduler clears expired bytes while keeping metadata.
+- No inline preview, CID/image handling, virus scanning or type allow-list is
+  implemented. Full details are in `docs/phase-6-reader-attachments.md`.
+
 ## Security notes
 
 - Every route and page is owner-only except the signed link-confirmation page,
@@ -105,7 +127,8 @@ were removed after the run so the suite stays credential-free.
   browser or an intermediary.
 - Message bodies are encrypted at rest with AES-256-GCM and a row-bound AAD.
   Expired cache rows are deleted by `deleteExpiredMessageBodies` on every
-  scheduler tick.
+  scheduler tick. Received-attachment bytes use the same envelope, are scoped
+  to the attachment row, and are cleared after their one-hour TTL.
 - IMAP body fetching reuses the same TLS settings as sync and caps the fetched
   source before parsing.
 
@@ -146,8 +169,9 @@ inbox visual baseline was regenerated for the larger targets.
 - **Virtualisation.** The list renders the loaded pages directly. TanStack
   Virtual and the 50,000-message/60 fps acceptance target remain a separate
   follow-up.
-- **Attachments.** The reader names that attachments exist but cannot inline or
-  download them yet.
+- **Attachments.** The reader now lists and downloads non-inline received
+  attachments (`docs/phase-6-reader-attachments.md`). Inline/CID preview, virus
+  scanning and type allow-lists are still deferred.
 - **Remaining conversation actions.** Inline reply, reply all, forward, print,
   source view, mute, report phishing and arbitrary label editing are still
   deferred. Star, archive, trash, spam, read/unread and move are implemented in
@@ -182,3 +206,7 @@ inbox visual baseline was regenerated for the larger targets.
 - Signed link and image tokens: round trip, tamper rejection and expiry.
 - Image proxy: private-address blocking, redirect revalidation, raster-only
   content types and size caps.
+- Received attachments: Gmail/Graph/IMAP metadata mapping, provider byte
+  downloads, metadata cache hits, encrypted round trip, TTL cleanup, size
+  limits, message scoping, route auth/UUID checks, download headers and filename
+  sanitization.
