@@ -1,9 +1,10 @@
 # Phase 7 — Compose: workspace, drafts and the send pipeline
 
 Status: the composer workspace, TipTap body, recipient tokens with suggestions
-from past correspondence, autosaved local drafts, templates, signatures, reader
-reply/reply-all/forward buttons, sanitized multipart MIME and provider delivery
-for Gmail, Microsoft Graph and IMAP+SMTP are implemented. Attachments, the
+from past correspondence, autosaved local drafts, templates, signatures,
+outgoing draft attachments, reader reply/reply-all/forward buttons, sanitized
+multipart MIME and provider delivery for Gmail, Microsoft Graph and IMAP+SMTP
+are implemented. Received-attachment viewing, inline images, the
 Outbox/idempotency key, edit-as-new, a manual address book, bulk send and
 scheduled send remain deferred.
 
@@ -384,9 +385,9 @@ the route's auth, origin, UUID and status contract.
 
 ## Deferred
 
-- **Attachments.** The draft row has an `attachments` JSON column, but this
-  slice neither uploads nor sends attachments; the current composer never
-  populates that column.
+- **Attachments.** Outgoing draft attachments are implemented in
+  `docs/phase-7-attachments.md`; received attachments and inline images are not.
+  The `drafts.attachments` JSON column stays empty.
 - **Outbox and idempotency.** No retry queue, no idempotency key, no
   exactly-once claim; see above.
 - **Edit-as-new.** Replying and forwarding are implemented; editing a sent
