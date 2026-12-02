@@ -129,6 +129,10 @@ export interface ComposeTemplate {
 }
 
 export interface ComposeBootstrap {
+  /** Owner scheduling/display zone and formats. Never credentials. */
+  timeZone: string;
+  locale: string;
+  hourCycle: 12 | 24;
   accounts: ComposeAccount[];
   signatures: ComposeSignature[];
   templates: ComposeTemplate[];

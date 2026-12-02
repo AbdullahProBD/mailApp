@@ -109,6 +109,45 @@ export async function enqueueScheduledEmail(
   return toScheduledEmail(row);
 }
 
+/**
+ * Finds the queue row for an idempotency key, if one exists.
+ *
+ * Creation checks this before validating the draft so a retry of a request
+ * whose response was lost returns the original schedule even if the draft has
+ * been autosaved since.
+ */
+export async function findScheduledEmailByIdempotencyKey(
+  idempotencyKey: string,
+  db: DbExecutor = getDb(),
+): Promise<ScheduledEmail | null> {
+  const rows = await db
+    .select()
+    .from(scheduledEmails)
+    .where(eq(scheduledEmails.idempotencyKey, idempotencyKey))
+    .limit(1);
+  const row = rows[0];
+  return row ? toScheduledEmail(row) : null;
+}
+
+/** The active queue row for a draft, if it is already scheduled or sending. */
+export async function findActiveScheduledEmailForDraft(
+  draftId: string,
+  db: DbExecutor = getDb(),
+): Promise<ScheduledEmail | null> {
+  const rows = await db
+    .select()
+    .from(scheduledEmails)
+    .where(
+      and(
+        eq(scheduledEmails.draftId, draftId),
+        inArray(scheduledEmails.state, ["scheduled", "sending"]),
+      ),
+    )
+    .limit(1);
+  const row = rows[0];
+  return row ? toScheduledEmail(row) : null;
+}
+
 export async function listScheduledEmails(
   accountId: string,
   db: DbExecutor = getDb(),
