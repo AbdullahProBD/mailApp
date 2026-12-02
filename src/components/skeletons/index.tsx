@@ -126,6 +126,33 @@ export function ComposerSkeleton() {
   );
 }
 
+/** Scheduled sends: account, recipient, subject, time and inline actions. */
+export function ScheduledListSkeleton({ rows = 4 }: { rows?: number }) {
+  return (
+    <div
+      role="status"
+      aria-busy="true"
+      aria-label="Loading scheduled messages"
+      className="divide-y divide-border rounded-xl border border-border bg-surface"
+    >
+      {Array.from({ length: rows }, (_, index) => (
+        <div key={index} className="flex items-start gap-3 p-4">
+          <Skeleton className="size-8 shrink-0 rounded-full" />
+          <div className="min-w-0 flex-1 space-y-2">
+            <Skeleton className="h-3.5 w-1/3" />
+            <Skeleton className="h-3.5 w-2/3" />
+            <Skeleton className="h-3 w-1/2" />
+          </div>
+          <div className="flex shrink-0 gap-2">
+            <Skeleton className="h-8 w-20 rounded-md" />
+            <Skeleton className="h-8 w-16 rounded-md" />
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 /** Settings page: section blocks with rows. */
 export function SettingsSkeleton() {
   return (

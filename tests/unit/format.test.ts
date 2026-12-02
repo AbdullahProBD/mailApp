@@ -3,6 +3,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 
 import {
+  formatCountdown,
   formatDate,
   formatDateTime,
   formatMailboxTimestamp,
@@ -182,6 +183,27 @@ describe("formatMailboxTimestamp", () => {
     const now = new Date("2026-03-02T00:30:00Z");
     expect(formatMailboxTimestamp(value, { timeZone: "America/Los_Angeles", now })).toBe("15:30");
     expect(formatMailboxTimestamp(value, { timeZone: "UTC", now })).toBe("1 Mar 2026");
+  });
+});
+
+describe("formatCountdown", () => {
+  const now = new Date("2026-11-18T21:05:00Z");
+
+  it("rounds to whole minutes and never shows seconds", () => {
+    expect(formatCountdown(new Date("2026-11-18T21:09:20Z"), { now })).toBe("in 4 min");
+    expect(formatCountdown(new Date("2026-11-18T21:05:20Z"), { now })).toBe("due now");
+    expect(formatCountdown(new Date("2026-11-18T21:04:00Z"), { now })).toBe("due now");
+  });
+
+  it("renders larger gaps in hours and days without seconds", () => {
+    expect(formatCountdown(new Date("2026-11-18T22:25:00Z"), { now })).toBe("in 1 hr 20 min");
+    expect(formatCountdown(new Date("2026-11-20T21:05:00Z"), { now })).toBe("in 2 days");
+    expect(formatCountdown(new Date("2026-11-20T23:05:00Z"), { now })).toBe("in 2 days 2 hr");
+  });
+
+  it("accepts an ISO timestamp and falls back safely for an invalid value", () => {
+    expect(formatCountdown("2026-11-18T21:09:00Z", { now })).toBe("in 4 min");
+    expect(formatCountdown("not-a-date", { now })).toBe("due now");
   });
 });
 

@@ -647,6 +647,15 @@ export function Mailbox({ accounts, navigation, initialPage }: MailboxProps) {
             })}
           </ul>
 
+          <ul className="space-y-0.5 border-t border-border pt-3">
+            <li>
+              <Link href="/scheduled" className={navItemClass(false)}>
+                <Icon name="clock" size={16} className="shrink-0" aria-hidden="true" />
+                <span className="truncate">Scheduled</span>
+              </Link>
+            </li>
+          </ul>
+
           {nav.folders.length > 0 ? (
             <div className="space-y-1">
               <p className="px-2 text-2xs font-semibold uppercase tracking-[0.16em] text-muted-foreground">
