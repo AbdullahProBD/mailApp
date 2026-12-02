@@ -257,6 +257,26 @@ test("owner setup and authenticated screens", async ({ page }) => {
   await page.getByRole("textbox", { name: "Message body" }).click();
   await page.keyboard.type("This draft autosaves in the composer.");
   await expect(page.getByText("Saved", { exact: true })).toBeVisible();
+
+  // Attachments upload immediately; the composer shows a removable chip and the
+  // files survive a cold reload with the draft.
+  const attachInput = page.getByLabel("Choose files to attach");
+  const attachmentList = page.getByRole("list", { name: "Attachments" });
+  await attachInput.setInputFiles({
+    name: "note.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.from("attachment fixture"),
+  });
+  await expect(attachmentList).toContainText("note.txt");
+  await expect(page.getByRole("button", { name: "Remove note.txt" })).toBeVisible();
+  await page.getByRole("button", { name: "Remove note.txt" }).click();
+  await expect(attachmentList).toBeHidden();
+  await attachInput.setInputFiles({
+    name: "again.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.from("second attachment"),
+  });
+  await expect(attachmentList).toContainText("again.txt");
   await expect(page).toHaveScreenshot("composer-draft.png");
   await page.getByRole("button", { name: "Minimise composer" }).click();
   await page.getByRole("button", { name: "Drafts", exact: true }).click();
@@ -273,6 +293,7 @@ test("owner setup and authenticated screens", async ({ page }) => {
   await expect(page.getByRole("textbox", { name: "Message body" })).toContainText(
     "This draft autosaves in the composer.",
   );
+  await expect(page.getByRole("list", { name: "Attachments" })).toContainText("again.txt");
   // The seeded sender has no SMTP credentials, so this exercises the real send
   // endpoint and the safe error path without network delivery.
   await page.getByRole("button", { name: "Send", exact: true }).click();
