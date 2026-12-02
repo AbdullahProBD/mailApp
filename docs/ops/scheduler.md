@@ -1,4 +1,15 @@
-# Mail sync scheduler
+# Mail schedulers
+
+Two independent endpoints exist. The sync scheduler runs due mailbox syncs and
+push-subscription maintenance; the scheduled-send dispatcher delivers rows that
+are already in the send queue. They share the same bearer secret and security
+rules but have separate limits, budgets and cron entries so one workload cannot
+starve the other.
+
+- Sync and maintenance: `GET|POST /api/cron/sync` (this document's first half).
+- Scheduled send: `GET|POST /api/cron/send` (see **Scheduled-send dispatcher**).
+
+## Mail sync scheduler
 
 One endpoint runs due mailbox syncs and push-subscription maintenance:
 
@@ -61,8 +72,9 @@ already been recorded in `mail_sync_state` and surfaced on the accounts page.
 - Requests carrying a browser `Sec-Fetch-Site` value are rejected even when the
   bearer token is correct, so the endpoint cannot be called from a page.
 - No CORS headers are returned and a rejected request has no body.
-- The secret only triggers syncs that are already due. It cannot create, alter
-  or accelerate mail.
+- The secret only triggers work that is already due. It cannot create, alter,
+  reschedule or accelerate mail: send only delivers rows whose `send_at_utc` has
+  already arrived.
 
 ## Vercel Cron
 
@@ -80,6 +92,65 @@ Vercel sends the configured `CRON_SECRET` as a bearer token automatically. The
 default 5-minute schedule matches the default per-account interval; accounts
 with a shorter interval still sync on the next tick rather than every minute.
 
+The send dispatcher wants per-minute granularity. Add a second entry only if the
+plan allows it:
+
+```json
+{
+  "crons": [
+    { "path": "/api/cron/sync", "schedule": "*/5 * * * *" },
+    { "path": "/api/cron/send", "schedule": "* * * * *" }
+  ]
+}
+```
+
+If the plan cannot run per-minute crons, use the external scheduler below for
+`/api/cron/send` and keep Vercel Cron for sync. A minute-level trigger still
+leaves rows queued when the function times out; the row lease and idempotency
+receipt make the next tick safe.
+
+## Scheduled-send dispatcher
+
+`GET|POST /api/cron/send` runs one bounded send tick:
+
+1. Reclaims at most 100 expired send leases, returning crashed rows to
+   `scheduled`.
+2. Counts due rows and claims at most **3** one at a time with
+   `FOR UPDATE SKIP LOCKED`.
+3. Sends each row through the same idempotent `sendDraft` pipeline as an
+   interactive send, reusing the row's idempotency key.
+4. Marks the row `sent`, or classifies the stable failure code:
+   - transient (`rate-limited`, `provider-network`, `provider-timeout`,
+     `send-failed`, `send-in-progress`, `send-unknown`) → backoff and retry;
+   - definitive (`invalid`, `not-found`, `conflict`, `recipients-required`,
+     `account-unavailable`, `account-needs-reauth`, `smtp-not-configured`,
+     `smtp-credentials-missing`, `provider-auth`, `provider-rejected`) →
+     dead-letter immediately;
+   - a row whose draft was deleted → receipt check first, then dead-letter with
+     `draft no longer exists`.
+5. Stops claiming new rows after **30 seconds**, leaving the rest for the next
+   tick.
+
+The response contains counts only; it never includes addresses, subjects,
+provider text or credentials:
+
+```json
+{
+  "ok": true,
+  "considered": 3,
+  "attempted": 3,
+  "sent": 2,
+  "retried": 1,
+  "failed": 0,
+  "skipped": 0,
+  "durationMs": 1840
+}
+```
+
+`last_error` on a row is a stable code or a fixed message, never provider text.
+See `docs/phase-8-scheduled-send.md` for the queue state machine, claim and
+reclaim rules, idempotency behaviour and the full failure matrix.
+
 ## Other schedulers
 
 Any HTTPS client works, for example:
@@ -89,7 +160,14 @@ curl -fsS -X POST https://mail.example.com/api/cron/sync \
   -H "Authorization: Bearer $CRON_SECRET"
 ```
 
-Supabase `pg_cron` + `pg_net` or Upstash QStash can call the same endpoint. Keep
+And for the send dispatcher:
+
+```sh
+curl -fsS -X POST https://mail.example.com/api/cron/send \
+  -H "Authorization: Bearer $CRON_SECRET"
+```
+
+Supabase `pg_cron` + `pg_net` or Upstash QStash can call the same endpoints. Keep
 the secret in the scheduler's secret store, not in SQL or source control.
 
 ## Monitoring
@@ -98,10 +176,17 @@ the secret in the scheduler's secret store, not in SQL or source control.
 - Growing `failed` with a healthy `considered` usually means expired app
   passwords or provider throttling. The account shows `needs_reauth` or `error`
   in Settings → Mail accounts.
-- `skipped > 0` means the 45-second budget or the five-account limit was reached.
-  Increase the trigger frequency rather than raising the tick limits without
-  checking the deployment's function timeout.
-- Apply migrations `0019` through `0027` before enabling the scheduler.
+- `skipped > 0` means the 45-second sync budget or the five-account limit was
+  reached. Increase the trigger frequency rather than raising the tick limits
+  without checking the deployment's function timeout.
+- For `/api/cron/send`, `skipped > 0` means the 30-second send budget or the
+  three-row limit was reached; the next tick continues the queue.
+- Growing `retried` on `/api/cron/send` with stable codes usually means provider
+  throttling or a temporary provider/network failure. Growing `failed` means
+  rows were dead-lettered and need owner inspection (missing draft, account
+  reconnection, invalid recipient, provider rejection).
+- A 500 from either endpoint has no body by design; check the platform logs.
+- Apply migrations `0019` through `0028` before enabling either scheduler.
 
 ## Deferred
 

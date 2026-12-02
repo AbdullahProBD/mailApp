@@ -1,0 +1,257 @@
+import "server-only";
+
+import { getDb, type DbExecutor } from "@/lib/db/client";
+import type { MailSendErrorCode } from "@/lib/mail/send";
+import { findSendReceipt } from "@/server/repositories/draft-send.repository";
+import {
+  claimDueScheduledEmails,
+  countDueScheduledEmails,
+  deadLetterScheduledEmail,
+  markScheduledEmailFailed,
+  markScheduledEmailSent,
+  reclaimExpiredLeases,
+  type ScheduledEmail,
+  type ScheduledEmailState,
+} from "@/server/repositories/scheduled-emails.repository";
+import { sendDraft, type SendDraftOptions, type SendDraftServiceResult } from "./send.service";
+
+/** How many rows one dispatcher invocation tries before leaving the rest. */
+export const DEFAULT_SCHEDULED_SEND_BATCH = 3;
+/** Leaves headroom inside the route's 60-second limit. */
+export const DEFAULT_SCHEDULED_SEND_BUDGET_MS = 30_000;
+/** Kept in step with the send pipeline's draft claim lease. */
+export const DEFAULT_SCHEDULED_SEND_LEASE_SECONDS = 120;
+/** Matches the repository's dead-letter threshold. */
+export const DEFAULT_SCHEDULED_SEND_MAX_ATTEMPTS = 5;
+/** Fixed reason so a deleted draft never leaks a former address or subject. */
+export const MISSING_DRAFT_REASON = "draft no longer exists";
+
+/**
+ * These failures may succeed on a later attempt. `rate-limited` is definitive
+ * for an interactive send (the owner can try again), but a queued row should
+ * wait out the provider's limit instead of being dead-lettered immediately.
+ */
+export const TRANSIENT_SEND_FAILURES = [
+  "rate-limited",
+  "provider-network",
+  "provider-timeout",
+  "send-failed",
+  "send-in-progress",
+  "send-unknown",
+] as const satisfies readonly MailSendErrorCode[];
+
+/** These prove the message can never be delivered as queued. */
+export const DEFINITIVE_SEND_FAILURES = [
+  "invalid",
+  "not-found",
+  "conflict",
+  "recipients-required",
+  "account-unavailable",
+  "account-needs-reauth",
+  "smtp-not-configured",
+  "smtp-credentials-missing",
+  "provider-auth",
+  "provider-rejected",
+] as const satisfies readonly MailSendErrorCode[];
+
+const TRANSIENT: ReadonlySet<MailSendErrorCode> = new Set(TRANSIENT_SEND_FAILURES);
+
+export type SendScheduledDraft = (
+  draftId: string,
+  input: { version: number; idempotencyKey: string },
+  options: SendDraftOptions,
+) => Promise<SendDraftServiceResult>;
+
+export interface RunScheduledSendOptions {
+  /** Fixed clock for the queue operations. */
+  now?: Date;
+  /** Maximum rows claimed in this tick. */
+  limit?: number;
+  /** Stop claiming new rows once this much wall time has elapsed. */
+  maxDurationMs?: number;
+  /** How long a claimed row stays leased to this worker. */
+  leaseSeconds?: number;
+  /** Retry cap before a transient failure is dead-lettered. */
+  maxAttempts?: number;
+  /** Bound for expired-lease maintenance in the same tick. */
+  reclaimLimit?: number;
+  /** Database override used by tests; production uses the shared client. */
+  db?: DbExecutor;
+  /** Forwarded to the send pipeline (fetch/transport test seams). */
+  sendOptions?: Omit<SendDraftOptions, "now" | "db">;
+  /** Test seam: production always uses the real idempotent send service. */
+  sendDraftImpl?: SendScheduledDraft;
+  /** Test seam for the wall-clock budget. Defaults to `Date.now`. */
+  clock?: () => number;
+}
+
+export interface ScheduledSendSummary {
+  /** Due rows observed at the start of the tick, capped at `limit`. */
+  considered: number;
+  /** Rows claimed and processed by this tick. */
+  attempted: number;
+  sent: number;
+  /** Transient failures put back on the queue with backoff. */
+  retried: number;
+  /** Definitive failures and missing drafts, dead-lettered immediately. */
+  failed: number;
+  /** Due rows left for the next tick because the budget or limit ran out. */
+  skipped: number;
+  durationMs: number;
+}
+
+function clamp(value: number, minimum: number, maximum: number): number {
+  return Math.min(Math.max(Math.trunc(value), minimum), maximum);
+}
+
+function failureOutcome(state: ScheduledEmailState): "retried" | "failed" {
+  return state === "failed" ? "failed" : "retried";
+}
+
+/**
+ * Sends one claimed row through the same idempotent pipeline as an immediate
+ * send. The row's own lease is separate from the draft claim inside
+ * `sendDraft`; together they make a reclaimed lease safe: a receipt short-
+ * circuits a replay before the provider is contacted again.
+ */
+async function processScheduledEmail(
+  row: ScheduledEmail,
+  options: {
+    now: Date;
+    db: DbExecutor;
+    maxAttempts: number;
+    sendDraftImpl: SendScheduledDraft;
+    sendOptions: Omit<SendDraftOptions, "now" | "db">;
+  },
+): Promise<"sent" | "retried" | "failed"> {
+  if (!row.draftId) {
+    // A successful send deletes the draft, which nulls `draft_id` through the
+    // FK. If the worker died before marking this row sent, the receipt for the
+    // row's key proves the message already left. Anything else is a discarded
+    // draft and must not send stale content.
+    const receipt = await findSendReceipt(row.idempotencyKey, options.db);
+    if (receipt) {
+      await markScheduledEmailSent(row.id, options.now, options.db);
+      return "sent";
+    }
+    await deadLetterScheduledEmail(row.id, MISSING_DRAFT_REASON, options.now, options.db);
+    return "failed";
+  }
+  if (row.draftVersion === null || row.draftVersion < 1) {
+    await deadLetterScheduledEmail(row.id, "invalid", options.now, options.db);
+    return "failed";
+  }
+
+  let result: SendDraftServiceResult;
+  try {
+    result = await options.sendDraftImpl(
+      row.draftId,
+      { version: row.draftVersion, idempotencyKey: row.idempotencyKey },
+      { now: options.now, db: options.db, ...options.sendOptions },
+    );
+  } catch {
+    // An unexpected throw is ambiguous by definition. Reuse the catch-all code
+    // and let the normal backoff decide when (or whether) to try again.
+    const updated = await markScheduledEmailFailed(
+      row.id,
+      "send-failed",
+      options.maxAttempts,
+      options.now,
+      options.db,
+    );
+    return failureOutcome(updated.state);
+  }
+
+  if (result.ok) {
+    await markScheduledEmailSent(row.id, options.now, options.db);
+    return "sent";
+  }
+
+  // Only stable codes are stored. Provider responses, addresses and
+  // attachment content never reach `last_error`.
+  const code = result.error;
+  if (TRANSIENT.has(code)) {
+    const updated = await markScheduledEmailFailed(
+      row.id,
+      code,
+      options.maxAttempts,
+      options.now,
+      options.db,
+    );
+    return failureOutcome(updated.state);
+  }
+
+  await deadLetterScheduledEmail(row.id, code, options.now, options.db);
+  return "failed";
+}
+
+/**
+ * One scheduled-send dispatcher tick.
+ *
+ * The tick is deliberately conservative: it reclaims a bounded number of
+ * expired leases, claims at most one row at a time, and stops before claiming
+ * another row once the time budget is spent. A row that is claimed but not
+ * processed therefore cannot sit leased until its expiry. `sendDraft` supplies
+ * the second safety net with the draft-level claim and idempotency receipt.
+ */
+export async function runScheduledSendTick(
+  options: RunScheduledSendOptions = {},
+): Promise<ScheduledSendSummary> {
+  const now = options.now ?? new Date();
+  const limit = clamp(options.limit ?? DEFAULT_SCHEDULED_SEND_BATCH, 1, 50);
+  const maxDurationMs = options.maxDurationMs ?? DEFAULT_SCHEDULED_SEND_BUDGET_MS;
+  const leaseSeconds = options.leaseSeconds ?? DEFAULT_SCHEDULED_SEND_LEASE_SECONDS;
+  const maxAttempts = options.maxAttempts ?? DEFAULT_SCHEDULED_SEND_MAX_ATTEMPTS;
+  const reclaimLimit = options.reclaimLimit ?? 100;
+  const db = options.db ?? getDb();
+  const clock = options.clock ?? Date.now;
+  const sendDraftImpl = options.sendDraftImpl ?? sendDraft;
+  const sendOptions = options.sendOptions ?? {};
+  const startedAt = clock();
+
+  await reclaimExpiredLeases(now, db, reclaimLimit);
+  const considered = await countDueScheduledEmails(now, limit, db);
+
+  let attempted = 0;
+  let sent = 0;
+  let retried = 0;
+  let failed = 0;
+
+  for (let index = 0; index < limit; index += 1) {
+    // The first row is always attempted, matching the sync tick: a zero budget
+    // still makes forward progress, and everything else is reported as skipped.
+    if (attempted > 0 && clock() - startedAt >= maxDurationMs) break;
+
+    const [row] = await claimDueScheduledEmails(1, now, leaseSeconds, db);
+    if (!row) break;
+    attempted += 1;
+
+    try {
+      const outcome = await processScheduledEmail(row, {
+        now,
+        db,
+        maxAttempts,
+        sendDraftImpl,
+        sendOptions,
+      });
+      if (outcome === "sent") sent += 1;
+      else if (outcome === "retried") retried += 1;
+      else failed += 1;
+    } catch {
+      // A database failure while recording the outcome must not abort the tick.
+      // Leaving the row leased is safe: it is reclaimed after the lease expires
+      // and the send pipeline's receipt prevents a duplicate delivery.
+      failed += 1;
+    }
+  }
+
+  return {
+    considered,
+    attempted,
+    sent,
+    retried,
+    failed,
+    skipped: Math.max(considered - attempted, 0),
+    durationMs: clock() - startedAt,
+  };
+}
