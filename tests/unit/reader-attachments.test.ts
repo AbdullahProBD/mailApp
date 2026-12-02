@@ -18,6 +18,7 @@ import {
   listAttachmentMetadata,
   upsertAttachmentMetadata,
 } from "@/server/repositories/attachments.repository";
+import { getReaderMessage } from "@/server/repositories/reader.repository";
 import {
   getReaderAttachment,
   listReaderAttachments,
@@ -171,6 +172,28 @@ describe("reader attachment metadata", () => {
     expect(calls.list).toBe(1);
   });
 
+  it("caches a scan that found no attachments", async () => {
+    const { messageId } = await seedMessage("attachment-empty@example.com");
+    const calls: ProviderCalls = { list: 0, bytes: 0 };
+    const provider = attachmentProvider(calls, { entries: [] });
+
+    expect(await listReaderAttachments(messageId, { db: database.db, now, provider })).toEqual([]);
+    expect(calls.list).toBe(1);
+
+    // A second open is served by the scan marker, not by a row count, so an
+    // empty result is not re-enumerated from the provider.
+    const cached = await listReaderAttachments(messageId, {
+      db: database.db,
+      now,
+      provider: attachmentProvider(calls, { listError: new Error("should not fetch") }),
+    });
+    expect(cached).toEqual([]);
+    expect(calls.list).toBe(1);
+
+    const message = await getReaderMessage(messageId, database.db);
+    expect(message?.attachmentsScannedAt).toBeInstanceOf(Date);
+  });
+
   it("reports a missing message and a provider that cannot enumerate", async () => {
     await expect(
       listReaderAttachments("00000000-0000-4000-8000-000000000000", { db: database.db }),
@@ -212,6 +235,10 @@ describe("reader attachment metadata", () => {
         ),
       }),
     ).rejects.toMatchObject({ code: "unavailable" });
+
+    // A failed enumeration must not claim the message was scanned.
+    const message = await getReaderMessage(messageId, database.db);
+    expect(message?.attachmentsScannedAt).toBeNull();
   });
 });
 

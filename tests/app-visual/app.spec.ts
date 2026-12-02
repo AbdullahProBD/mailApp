@@ -357,6 +357,11 @@ test("owner setup and authenticated screens", async ({ page }) => {
     DO UPDATE SET filename = excluded.filename, mime_type = excluded.mime_type,
       size_bytes = excluded.size_bytes
   `;
+  // The metadata is already cached; the marker keeps the reader from calling
+  // the credential-less provider on open.
+  await readerSql`
+    UPDATE messages SET attachments_scanned_at = now() WHERE id = ${String(replyMessage.id)}
+  `;
   await readerSql.end({ timeout: 5 });
 
   await page.goto(`/mail/${threadId}`);

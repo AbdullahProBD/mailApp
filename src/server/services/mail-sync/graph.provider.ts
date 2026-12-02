@@ -347,11 +347,36 @@ async function graphBinary(
     throw new SyncProviderError("This attachment is too large to download here.", "unknown");
   }
 
-  const bytes = Buffer.from(await response.arrayBuffer());
-  if (bytes.length > MAX_RECEIVED_ATTACHMENT_BYTES) {
-    throw new SyncProviderError("This attachment is too large to download here.", "unknown");
+  const body = response.body;
+  if (!body) return Buffer.alloc(0);
+
+  // Stream the body so a missing or lying content-length cannot make us buffer
+  // an unbounded response. The reader is cancelled as soon as the cap is hit.
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_RECEIVED_ATTACHMENT_BYTES) {
+        await reader.cancel().catch(() => undefined);
+        throw new SyncProviderError("This attachment is too large to download here.", "unknown");
+      }
+      chunks.push(value);
+    }
+  } catch (error) {
+    if (error instanceof SyncProviderError) throw error;
+    if (error instanceof Error && error.name === "TimeoutError") {
+      throw new SyncProviderError("Microsoft mail took too long to respond.", "timeout");
+    }
+    throw new SyncProviderError("Could not reach Microsoft mail. Try again shortly.", "network");
+  } finally {
+    reader.releaseLock();
   }
-  return bytes;
+
+  return Buffer.concat(chunks);
 }
 
 async function graphMutation<T>(

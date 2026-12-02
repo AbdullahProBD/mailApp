@@ -5,10 +5,18 @@
 -- download is served from the database while its one-hour TTL is valid. A row
 -- may never have bytes (metadata was listed but the file was not downloaded);
 -- `expires_at` is therefore nullable and only set together with ciphertext.
+--
+-- `messages.attachments_scanned_at` records that the provider was asked for a
+-- message's non-inline attachments, including when it reported none. Without
+-- it an image-only newsletter (inline parts only) would be re-enumerated on
+-- every open because there are no metadata rows to act as a cache marker.
 ALTER TABLE attachments
   ADD COLUMN content_encrypted text,
   ADD COLUMN cached_at timestamptz,
   ADD COLUMN expires_at timestamptz;
+
+ALTER TABLE messages
+  ADD COLUMN attachments_scanned_at timestamptz;
 
 ALTER TABLE attachments ENABLE ROW LEVEL SECURITY;
 

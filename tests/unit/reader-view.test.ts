@@ -46,6 +46,7 @@ function message(
     receivedAt: new Date(receivedAt),
     sizeBytes: 10,
     hasAttachments: false,
+    attachmentsScannedAt: null,
     isPhishing: false,
     spfResult: "pass",
     dkimResult: "pass",

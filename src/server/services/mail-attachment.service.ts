@@ -86,8 +86,13 @@ export async function listReaderAttachments(
     throw new ReaderAttachmentError("This message no longer exists.", "not-found");
   }
 
-  const cached = await listAttachmentMetadata(message.id, db);
-  if (cached.length > 0) return cached;
+  // The scan marker, not the row count, is the cache key: a provider may
+  // legitimately report zero non-inline attachments (for example an image-only
+  // newsletter with inline parts), and that result must not be re-fetched on
+  // every open.
+  if (message.attachmentsScannedAt !== null) {
+    return listAttachmentMetadata(message.id, db);
+  }
 
   const provider = await providerForMessage(message, options, db);
   if (!provider.fetchAttachments) {

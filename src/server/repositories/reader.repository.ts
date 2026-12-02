@@ -59,6 +59,8 @@ export interface ReaderMessage {
   receivedAt: Date;
   sizeBytes: number | null;
   hasAttachments: boolean;
+  /** Null until the provider has enumerated attachments, including none. */
+  attachmentsScannedAt: Date | null;
   isPhishing: boolean;
   spfResult: string | null;
   dkimResult: string | null;
@@ -81,6 +83,7 @@ const readerMessageSelection = {
   receivedAt: messages.receivedAt,
   sizeBytes: messages.sizeBytes,
   hasAttachments: messages.hasAttachments,
+  attachmentsScannedAt: messages.attachmentsScannedAt,
   isPhishing: messages.isPhishing,
   spfResult: messages.spfResult,
   dkimResult: messages.dkimResult,
@@ -103,6 +106,8 @@ function toReaderMessage(row: {
   receivedAt: Date;
   sizeBytes: number | null;
   hasAttachments: boolean;
+  /** Null until the provider has enumerated attachments, including none. */
+  attachmentsScannedAt: Date | null;
   isPhishing: boolean;
   spfResult: string | null;
   dkimResult: string | null;
@@ -124,6 +129,7 @@ function toReaderMessage(row: {
     receivedAt: row.receivedAt,
     sizeBytes: row.sizeBytes,
     hasAttachments: row.hasAttachments,
+    attachmentsScannedAt: row.attachmentsScannedAt,
     isPhishing: row.isPhishing,
     spfResult: row.spfResult,
     dkimResult: row.dkimResult,

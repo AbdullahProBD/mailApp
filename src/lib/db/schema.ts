@@ -343,6 +343,8 @@ export const messages = pgTable(
     isStarred: boolean("is_starred").notNull().default(false),
     isFlagged: boolean("is_flagged").notNull().default(false),
     hasAttachments: boolean("has_attachments").notNull().default(false),
+    /** When the provider was last asked for non-inline attachments (even none). */
+    attachmentsScannedAt: timestamp("attachments_scanned_at", { withTimezone: true }),
     isDraft: boolean("is_draft").notNull().default(false),
     isPhishing: boolean("is_phishing").notNull().default(false),
     spfResult: text("spf_result"),

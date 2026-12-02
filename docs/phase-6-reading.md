@@ -111,8 +111,10 @@ were removed after the run so the suite stays credential-free.
   served as a forced download with a normalized `content-type`, an ASCII and
   RFC 5987 filename, `nosniff`, a sandboxing CSP and `private, no-store`.
 - **Encrypted cache.** Migration `0027` adds `content_encrypted`, `cached_at`
-  and `expires_at` to `attachments`. Files are cached for one hour with
-  row-bound AAD; the scheduler clears expired bytes while keeping metadata.
+  and `expires_at` to `attachments`, plus `messages.attachments_scanned_at` as
+  the per-message scan marker (so an empty result is cached too). Files are
+  cached for one hour with row-bound AAD; the scheduler clears expired bytes
+  while keeping metadata.
 - No inline preview, CID/image handling, virus scanning or type allow-list is
   implemented. Full details are in `docs/phase-6-reader-attachments.md`.
 

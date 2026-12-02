@@ -18,16 +18,19 @@ service reports `unsupported` instead of inventing a list. Provider failures use
 the existing `SyncProviderError` codes and messages written by the adapter. Raw
 API text, URLs and credentials never reach a response.
 
-| Provider        | Metadata                                                                                                                              | Bytes                                                                                           |
-| --------------- | ------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| Gmail           | `messages/{id}?format=full`; walk MIME parts; keep parts with a filename and `attachmentId` unless `Content-Disposition` is `inline`. | `messages/{id}/attachments/{attachmentId}`; reject the declared size before decoding base64url. |
-| Microsoft Graph | `me/messages/{id}/attachments?$select=id,name,contentType,size,isInline`; drop `isInline`, follow `@odata.nextLink` up to 10 pages.   | `me/messages/{id}/attachments/{id}/$value` as binary; check `content-length` and the body.      |
-| IMAP            | Fetch `BODYSTRUCTURE`; walk parts; keep non-inline parts with a filename and use the IMAP part id (`2`, `1.2`) as the provider id.    | `client.download(uid, part, { maxBytes })`; part ids are validated before the command.          |
+| Provider        | Metadata                                                                                                                              | Bytes                                                                                                                        |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| Gmail           | `messages/{id}?format=full`; walk MIME parts; keep parts with a filename and `attachmentId` unless `Content-Disposition` is `inline`. | `messages/{id}/attachments/{attachmentId}`; reject the declared size before decoding base64url.                              |
+| Microsoft Graph | `me/messages/{id}/attachments?$select=id,name,contentType,size,isInline`; drop `isInline`, follow `@odata.nextLink` up to 10 pages.   | `me/messages/{id}/attachments/{id}/$value` streamed; `content-length` is pre-checked and the stream is cancelled at the cap. |
+| IMAP            | Fetch `BODYSTRUCTURE`; walk parts; keep non-inline parts with a filename and use the IMAP part id (`2`, `1.2`) as the provider id.    | `client.download(uid, part, { maxBytes })`; part ids are validated before the command.                                       |
 
 Providers enforce the same hard 25 MiB cap as the service, so an oversized
-attachment is rejected before it is fully buffered or decoded. IMAP reports the
-transfer-encoded part size, so its metadata can be slightly larger than the
-decoded file; the cap is enforced again on the decoded stream.
+attachment is rejected before it is fully buffered or decoded. Graph reads
+`$value` with a stream reader and cancels as soon as the running total exceeds
+the cap, so a missing or lying `content-length` cannot force an unbounded
+buffer. IMAP reports the transfer-encoded part size, so its metadata can be
+slightly larger than the decoded file; the cap is enforced again on the decoded
+stream.
 
 ## Lazy metadata and encrypted cache
 
@@ -45,6 +48,12 @@ Migration `0027_attachment_bodies.sql` extends the existing, previously unused
 A unique index on `(message_id, provider_attachment_id)` makes re-listing a
 message an upsert, and `attachments_expires_idx` supports cleanup. Deleting a
 message or account cascades to its rows.
+
+`messages.attachments_scanned_at` is the scan marker. It is set inside the same
+transaction as the metadata upsert, including when the provider reports zero
+non-inline attachments, so an image-only newsletter (inline parts only) is not
+re-enumerated on every open. It is left null when enumeration fails and is never
+part of a client payload.
 
 `src/server/repositories/attachments.repository.ts` is the only writer. Bytes
 use the existing AES-256-GCM envelope with AAD
@@ -74,9 +83,11 @@ Both routes are owner-only and UUID-validated, and return `no-store`, `nosniff`,
 }
 ```
 
-Cached metadata rows are returned directly. Otherwise the provider is asked
-once, the rows are upserted, and the result is returned in deterministic
-filename order. A message with no attachments is a valid empty list.
+If `attachments_scanned_at` is set, the cached rows are returned directly
+(possibly an empty list). Otherwise the provider is asked once, the rows and the
+scan marker are written in one transaction, and the result is returned in
+deterministic filename order. A message with no non-inline attachments is a
+valid empty list and is cached too.
 
 ### `GET /api/mail/messages/[id]/attachments/[attachmentId]`
 
@@ -132,19 +143,19 @@ the list is keyboard operable and does not block the body or the page.
 ## Verified by tests
 
 - `tests/unit/reader-attachments.test.ts`: metadata mapping, deterministic
-  order, cache hit/miss, encrypted round-trip (ciphertext differs from
-  plaintext), TTL expiry and cleanup, declared/actual size limits, owner message
-  scoping, tampered-cache recovery, provider error mapping and filename/header
-  sanitization.
+  order, cache hit/miss (including a zero-attachment scan that is not repeated),
+  encrypted round-trip (ciphertext differs from plaintext), TTL expiry and
+  cleanup, declared/actual size limits, owner message scoping, tampered-cache
+  recovery, provider error mapping and filename/header sanitization.
 - `tests/unit/reader-attachments-route.test.ts`: owner auth, UUID checks,
   stable status codes, metadata-only list payloads and download headers
   (including RFC 5987 names and a normalized unsafe MIME type).
 - `tests/unit/mail-sync-attachments.test.ts`: Gmail part walking and base64url
-  decoding, Graph inline filtering and binary download, IMAP part ids and size
-  caps, plus provider size/auth failures.
-- `tests/app-visual/app.spec.ts` seeds an attachment metadata row for the
-  existing reply-target message and asserts the filename, size and Download
-  control appear without clicking download.
+  decoding, Graph inline filtering, binary and chunked streaming downloads, IMAP
+  part ids and size caps, plus provider size/auth failures.
+- `tests/app-visual/app.spec.ts` seeds attachment metadata and the scan marker
+  for the existing reply-target message and asserts the filename, size and
+  Download control appear without clicking download.
 
 ## Deferred
 

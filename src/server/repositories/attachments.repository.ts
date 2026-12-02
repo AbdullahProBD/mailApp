@@ -3,8 +3,8 @@ import "server-only";
 import { and, asc, eq, gt, isNotNull, lt } from "drizzle-orm";
 
 import { decryptBytes, encryptBytes } from "@/lib/crypto";
-import { getDb, type DbExecutor } from "@/lib/db/client";
-import { attachments } from "@/lib/db/schema";
+import { getDb, withTransaction, type DbExecutor } from "@/lib/db/client";
+import { attachments, messages } from "@/lib/db/schema";
 import {
   MAX_RECEIVED_ATTACHMENT_BYTES,
   normalizeAttachmentMimeType,
@@ -62,47 +62,54 @@ export async function listAttachmentMetadata(
 }
 
 /**
- * Upserts the non-inline attachment metadata enumerated from a provider.
- * Existing byte caches are left untouched, so opening a message again never
- * discards a file that is still inside its TTL.
+ * Upserts the non-inline attachment metadata enumerated from a provider and
+ * marks the message as scanned, including when the provider returned no files.
+ * The metadata writes and the marker commit together, so a partial insert can
+ * never leave rows without a cache marker. Existing byte caches are left
+ * untouched, so opening a message again never discards a file inside its TTL.
  */
 export async function upsertAttachmentMetadata(
   messageId: string,
   entries: readonly SyncAttachment[],
   db: DbExecutor = getDb(),
 ): Promise<ReceivedAttachment[]> {
-  if (entries.length === 0) return [];
+  return withTransaction(db, async (tx) => {
+    const now = new Date();
+    for (const entry of entries) {
+      const providerAttachmentId = entry.providerAttachmentId.trim();
+      if (providerAttachmentId.length === 0) continue;
+      const filename = sanitizeReceivedAttachmentFilename(entry.filename);
+      const sizeBytes = storedSize(entry.sizeBytes);
 
-  const now = new Date();
-  for (const entry of entries) {
-    const providerAttachmentId = entry.providerAttachmentId.trim();
-    if (providerAttachmentId.length === 0) continue;
-    const filename = sanitizeReceivedAttachmentFilename(entry.filename);
-    const sizeBytes = storedSize(entry.sizeBytes);
-
-    await db
-      .insert(attachments)
-      .values({
-        messageId,
-        providerAttachmentId,
-        filename,
-        mimeType: normalizeAttachmentMimeType(entry.mimeType),
-        sizeBytes,
-        isInline: false,
-        updatedAt: now,
-      })
-      .onConflictDoUpdate({
-        target: [attachments.messageId, attachments.providerAttachmentId],
-        set: {
+      await tx
+        .insert(attachments)
+        .values({
+          messageId,
+          providerAttachmentId,
           filename,
           mimeType: normalizeAttachmentMimeType(entry.mimeType),
           sizeBytes,
+          isInline: false,
           updatedAt: now,
-        },
-      });
-  }
+        })
+        .onConflictDoUpdate({
+          target: [attachments.messageId, attachments.providerAttachmentId],
+          set: {
+            filename,
+            mimeType: normalizeAttachmentMimeType(entry.mimeType),
+            sizeBytes,
+            updatedAt: now,
+          },
+        });
+    }
 
-  return listAttachmentMetadata(messageId, db);
+    await tx
+      .update(messages)
+      .set({ attachmentsScannedAt: now, updatedAt: now })
+      .where(eq(messages.id, messageId));
+
+    return listAttachmentMetadata(messageId, tx);
+  });
 }
 
 /** Resolves one attachment only when it belongs to the given message. */

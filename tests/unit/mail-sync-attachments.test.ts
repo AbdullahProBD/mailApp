@@ -223,6 +223,43 @@ describe("Microsoft Graph attachments", () => {
       ),
     ).rejects.toMatchObject({ name: "SyncProviderError", code: "unknown" });
   });
+
+  it("stops a chunked response at the byte cap", async () => {
+    let cancelled = false;
+    let pulls = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulls += 1;
+        if (pulls === 1) {
+          controller.enqueue(new Uint8Array(MAX_RECEIVED_ATTACHMENT_BYTES));
+        } else if (pulls >= 100) {
+          // Only reached if the implementation keeps reading past the cap.
+          controller.close();
+        } else {
+          controller.enqueue(new Uint8Array([1]));
+        }
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const provider = createGraphProvider(
+      { address: "graph@example.com", accessToken: "token" },
+      {
+        fetchImpl: () =>
+          Promise.resolve(new Response(stream, { headers: { "content-type": "application/pdf" } })),
+      },
+    );
+
+    await expect(
+      provider.fetchAttachment?.(
+        { providerMessageId: "graph-message", folderProviderId: "inbox" },
+        { providerAttachmentId: "graph-attachment" },
+      ),
+    ).rejects.toMatchObject({ name: "SyncProviderError", code: "unknown" });
+    expect(cancelled).toBe(true);
+    expect(pulls).toBeLessThan(100);
+  });
 });
 
 class AttachmentImapClient {
