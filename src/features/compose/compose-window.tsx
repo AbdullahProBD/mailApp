@@ -14,12 +14,16 @@ import {
 
 import { Icon } from "@/components/icons/icon";
 import { Button } from "@/components/ui/button";
+import { DateTimePicker } from "@/components/ui/datetime-picker";
 import { Dialog } from "@/components/ui/dialog";
 import { IconButton } from "@/components/ui/icon-button";
 import { Popover } from "@/components/ui/popover";
 import { Select } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
 import { useToast } from "@/components/ui/toast";
+import { formatDateTime } from "@/lib/datetime/format";
+import { resolveDateTimePreset } from "@/lib/datetime/presets";
+import { dateKeyInZone, dateTimePartsInZone, type DateTimeValue } from "@/lib/datetime/timezone";
 import { attachmentLimitError, formatFileSize, type DraftAttachment } from "@/lib/mail/attachments";
 import {
   DRAFT_AUTOSAVE_DELAY_MS,
@@ -31,6 +35,7 @@ import {
   type DraftFields,
   type DraftRecord,
 } from "@/lib/mail/compose";
+import { MAX_SCHEDULE_AHEAD_MS, scheduleBoundsError } from "@/lib/mail/schedule";
 import { isDefinitiveSendFailure } from "@/lib/mail/send";
 import { checkSend, LARGE_RECIPIENT_THRESHOLD, type SendWarningKey } from "@/lib/mail/send-checks";
 import { cn } from "@/lib/utils/cn";
@@ -54,6 +59,7 @@ interface ComposeWindowProps {
   onDiscard: () => Promise<void>;
   onSaved: (draft: DraftRecord) => void;
   onSent: () => void;
+  onScheduled: () => void;
 }
 
 const SEND_ERRORS: Record<string, string> = {
@@ -74,6 +80,22 @@ const SEND_ERRORS: Record<string, string> = {
   "send-in-progress": "A previous attempt is still being confirmed. Try again in a moment.",
   "send-unknown": "We could not confirm this send. Check Sent before trying again.",
 };
+
+const SEND_LATER_ERRORS: Record<string, string> = {
+  invalid: "Choose a time at least a minute from now, within the next year.",
+  conflict: "This draft changed or is already scheduled. Resolve the conflict and try again.",
+  "not-found": "This draft no longer exists.",
+  "account-unavailable": "This account is no longer available for sending.",
+  unauthorized: "Your session expired. Reload the page and try again.",
+};
+
+const DEFINITIVE_SCHEDULE_ERRORS = new Set([
+  "invalid",
+  "conflict",
+  "not-found",
+  "account-unavailable",
+  "unauthorized",
+]);
 
 const ATTACHMENT_ERRORS: Record<string, string> = {
   "too-large": "That file is too large. Attach up to 10 MB per file and 20 MB total.",
@@ -103,6 +125,23 @@ function fieldsOf(draft: DraftRecord): DraftFields {
     bodyText: draft.bodyText,
     fromAliasId: draft.fromAliasId,
   };
+}
+
+function pad2(value: number): string {
+  return String(value).padStart(2, "0");
+}
+
+/** The strict wall-clock body the schedule route accepts for a chosen instant. */
+function scheduleRequestParts(value: DateTimeValue): { localDate: string; localTime: string } {
+  const parts = dateTimePartsInZone(value.instant, value.timeZone);
+  return {
+    localDate: dateKeyInZone(value.instant, value.timeZone),
+    localTime: `${pad2(parts.hour)}:${pad2(parts.minute)}`,
+  };
+}
+
+function initialScheduleValue(timeZone: string, now: Date): DateTimeValue {
+  return resolveDateTimePreset("later-today", timeZone, now);
 }
 
 function readRecovery(draft: DraftRecord): RecoverySnapshot | null {
@@ -151,6 +190,7 @@ export function ComposeWindow({
   onDiscard,
   onSaved,
   onSent,
+  onScheduled,
 }: ComposeWindowProps) {
   const { toast } = useToast();
   const [draft, setDraft] = useState(initialDraft);
@@ -169,6 +209,13 @@ export function ComposeWindow({
   const [fullscreen, setFullscreen] = useState(false);
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
+  const [scheduleOpen, setScheduleOpen] = useState(false);
+  const [scheduleNow, setScheduleNow] = useState(() => new Date());
+  const [scheduleValue, setScheduleValue] = useState<DateTimeValue>(() =>
+    initialScheduleValue(bootstrap.timeZone, new Date()),
+  );
+  const [scheduleError, setScheduleError] = useState<string | null>(null);
+  const [scheduling, setScheduling] = useState(false);
   const [pendingWarnings, setPendingWarnings] = useState<SendWarningKey[] | null>(null);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [discarding, setDiscarding] = useState(false);
@@ -180,6 +227,7 @@ export function ComposeWindow({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const sendKeyRef = useRef<string | null>(null);
   const sendApprovedRef = useRef(false);
+  const scheduleKeyRef = useRef<string | null>(null);
   const uploadingRef = useRef(false);
   const dragDepthRef = useRef(0);
   const editSeqRef = useRef(0);
@@ -359,7 +407,9 @@ export function ComposeWindow({
   }
 
   function attachmentsBusy(): boolean {
-    return uploadingRef.current || uploading || sending || removingAttachmentId !== null;
+    return (
+      uploadingRef.current || uploading || sending || scheduling || removingAttachmentId !== null
+    );
   }
 
   /**
@@ -606,7 +656,114 @@ export function ComposeWindow({
     }
   }
 
+  function openScheduleDialog(): void {
+    if (sending || scheduling) return;
+    const now = new Date();
+    setScheduleNow(now);
+    setScheduleValue(initialScheduleValue(bootstrap.timeZone, now));
+    setScheduleError(null);
+    setScheduleOpen(true);
+  }
+
+  /**
+   * Saves the current draft, then queues that exact version. The idempotency
+   * key is kept across a retry, so a lost response cannot create two sends.
+   * Cmd/Ctrl+Enter is intentionally not wired to this path.
+   */
+  async function handleSchedule(): Promise<void> {
+    if (scheduling || sending) return;
+    setScheduleError(null);
+
+    const bounds = scheduleBoundsError(scheduleValue.instant, new Date());
+    if (bounds === "too-soon") {
+      setScheduleError("Choose a time at least a minute from now.");
+      return;
+    }
+    if (bounds === "too-far") {
+      setScheduleError("Choose a date within the next year.");
+      return;
+    }
+
+    if (status === "conflict") {
+      setScheduleError(SEND_LATER_ERRORS.conflict ?? "Resolve the conflict first.");
+      return;
+    }
+
+    setScheduling(true);
+    try {
+      const startSequence = editSeqRef.current;
+      const saved = await saveNow();
+      if (!saved) {
+        setScheduleError("Wait for the draft to save before scheduling.");
+        return;
+      }
+      if (editSeqRef.current !== startSequence) {
+        // A keystroke landed while the save was in flight; queue the latest
+        // version instead of the earlier snapshot.
+        const latest = await saveNow();
+        if (!latest) {
+          setScheduleError("Wait for the draft to save before scheduling.");
+          return;
+        }
+      }
+
+      const idempotencyKey = scheduleKeyRef.current ?? crypto.randomUUID();
+      scheduleKeyRef.current = idempotencyKey;
+      const { localDate, localTime } = scheduleRequestParts(scheduleValue);
+      const response = await fetch(`/api/mail/drafts/${draftRef.current.id}/schedule`, {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json" },
+        body: JSON.stringify({
+          version: draftRef.current.version,
+          idempotencyKey,
+          timeZone: scheduleValue.timeZone,
+          localDate,
+          localTime,
+        }),
+      });
+      const payload = (await response.json().catch(() => null)) as {
+        ok: boolean;
+        scheduledEmailId?: string;
+        sendAtUtc?: string;
+        error?: string;
+      } | null;
+
+      if (!response.ok || !payload?.ok || !payload.sendAtUtc) {
+        const code = payload?.error ?? "invalid";
+        // Only forget the key when the server proved no row exists. Network
+        // and unknown outcomes keep it so a retry cannot queue a second send.
+        if (DEFINITIVE_SCHEDULE_ERRORS.has(code)) scheduleKeyRef.current = null;
+        setScheduleError(
+          SEND_LATER_ERRORS[code] ?? SEND_LATER_ERRORS.invalid ?? "Scheduling failed.",
+        );
+        return;
+      }
+
+      scheduleKeyRef.current = null;
+      clearRecovery(draftRef.current.id);
+      setScheduleOpen(false);
+      toast({
+        title: `Scheduled for ${formatDateTime(new Date(payload.sendAtUtc), {
+          timeZone: scheduleValue.timeZone,
+          hourCycle: bootstrap.hourCycle,
+          locale: bootstrap.locale,
+        })}`,
+        tone: "success",
+      });
+      onScheduled();
+    } catch {
+      setScheduleError(
+        "Could not reach the server. Your draft is saved and the schedule was not confirmed.",
+      );
+    } finally {
+      setScheduling(false);
+    }
+  }
+
   function onKeyDown(event: KeyboardEvent<HTMLDivElement>): void {
+    // The schedule dialog owns its keys. In particular, Cmd/Ctrl+Enter must
+    // send now only from the composer, never from the scheduling flow.
+    if (scheduleOpen) return;
     if (event.nativeEvent.isComposing) return;
     if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
       event.preventDefault();
@@ -666,6 +823,17 @@ export function ComposeWindow({
           : status === "conflict"
             ? "Conflict"
             : "Saved";
+
+  const scheduleMinDate = dateKeyInZone(scheduleNow, scheduleValue.timeZone);
+  const scheduleMaxDate = dateKeyInZone(
+    new Date(scheduleNow.getTime() + MAX_SCHEDULE_AHEAD_MS),
+    scheduleValue.timeZone,
+  );
+  const scheduleSummary = formatDateTime(scheduleValue.instant, {
+    timeZone: scheduleValue.timeZone,
+    hourCycle: bootstrap.hourCycle,
+    locale: bootstrap.locale,
+  });
 
   return (
     <div
@@ -1117,10 +1285,21 @@ export function ComposeWindow({
         </div>
 
         <Button
+          variant="secondary"
+          size="sm"
+          loading={scheduling}
+          disabled={sending || uploading || removingAttachmentId !== null}
+          onClick={openScheduleDialog}
+          leadingIcon={<Icon name="clock" size={14} />}
+        >
+          Send later
+        </Button>
+
+        <Button
           variant="primary"
           size="sm"
           loading={sending}
-          disabled={uploading || removingAttachmentId !== null}
+          disabled={scheduling || uploading || removingAttachmentId !== null}
           onClick={() => {
             void handleSend();
           }}
@@ -1168,6 +1347,63 @@ export function ComposeWindow({
             </li>
           ))}
         </ul>
+      </Dialog>
+
+      <Dialog
+        open={scheduleOpen}
+        onOpenChange={(open) => {
+          if (!open && !scheduling) {
+            setScheduleOpen(false);
+            setScheduleError(null);
+          }
+        }}
+        title="Send later"
+        description="Choose when this message should be delivered. Times use the selected time zone."
+        dismissible={!scheduling}
+        footer={
+          <>
+            <Button
+              variant="secondary"
+              disabled={scheduling}
+              onClick={() => {
+                setScheduleOpen(false);
+              }}
+            >
+              Cancel
+            </Button>
+            <Button
+              variant="primary"
+              loading={scheduling}
+              onClick={() => {
+                void handleSchedule();
+              }}
+            >
+              Schedule send
+            </Button>
+          </>
+        }
+      >
+        <DateTimePicker
+          value={scheduleValue}
+          onChange={(next) => {
+            setScheduleValue(next);
+            setScheduleError(null);
+          }}
+          hour12={bootstrap.hourCycle === 12}
+          minuteStep={5}
+          minDate={scheduleMinDate}
+          maxDate={scheduleMaxDate}
+          now={scheduleNow}
+        />
+        <p aria-live="polite" className="mt-4 text-sm text-muted-foreground">
+          Scheduled for <span className="font-medium text-foreground">{scheduleSummary}</span> (
+          {scheduleValue.timeZone})
+        </p>
+        {scheduleError ? (
+          <p role="alert" className="mt-2 text-sm text-danger">
+            {scheduleError}
+          </p>
+        ) : null}
       </Dialog>
 
       <Dialog
