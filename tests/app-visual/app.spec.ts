@@ -362,6 +362,39 @@ test("owner setup and authenticated screens", async ({ page }) => {
   await expect(reviewDialog).toBeHidden();
   await expect(page.getByText("Add SMTP settings for this account before sending.")).toBeVisible();
 
+  // Send later saves the draft first, queues it on the server and closes the
+  // composer without deleting it. No provider is contacted by this flow.
+  await page.getByRole("button", { name: "Send later", exact: true }).click();
+  const scheduleDialog = page.getByRole("dialog", { name: "Send later" });
+  await expect(scheduleDialog).toBeVisible();
+  await expect(scheduleDialog.getByText(/Scheduled for/)).toBeVisible();
+  await scheduleDialog.getByRole("button", { name: "Tomorrow morning" }).click();
+  await expect(scheduleDialog.getByText(/Scheduled for/)).not.toContainText(/\d{2}:\d{2}:\d{2}/);
+  await scheduleDialog.getByRole("button", { name: "Schedule send" }).click();
+  await expect(page.getByRole("status").filter({ hasText: "Scheduled for" })).toBeVisible();
+  await expect(scheduleDialog).toBeHidden();
+  await expect(page.getByRole("dialog", { name: /A saved draft/ })).toBeHidden();
+
+  const scheduleSql = postgres(
+    process.env.DATABASE_URL ?? "postgresql://e2e:e2e@127.0.0.1:5434/mailapp",
+    { prepare: false, max: 1 },
+  );
+  const [queued] = await scheduleSql`
+    SELECT s.state, d.subject
+    FROM scheduled_emails s
+    JOIN drafts d ON d.id = s.draft_id
+    WHERE d.subject = 'A saved draft'
+    ORDER BY s.created_at DESC
+    LIMIT 1
+  `;
+  expect(queued?.state).toBe("scheduled");
+  await scheduleSql.end({ timeout: 5 });
+
+  // The queued draft is hidden from the local Drafts list but still exists.
+  await page.getByRole("button", { name: "Drafts", exact: true }).click();
+  await expect(page.getByText(/Drafts on this device/)).toBeHidden();
+  await expect(page.getByRole("button", { name: /To ada@example.com/ })).toBeHidden();
+
   // Seed a received message so the reader reply path has a real parent. The
   // sender has no credentials, so this also proves the header-only quote
   // fallback when the original body cannot be fetched.

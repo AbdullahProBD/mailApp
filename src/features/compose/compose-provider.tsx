@@ -258,6 +258,12 @@ export function ComposeProvider({
             closeWindow(draft.id);
             void refreshDrafts();
           }}
+          onScheduled={() => {
+            // The draft stays on the server for the dispatcher; only this
+            // browser window goes away. Refreshing removes it from Drafts.
+            closeWindow(draft.id);
+            void refreshDrafts();
+          }}
         />
       ))}
       {minimised.length > 0 ? (

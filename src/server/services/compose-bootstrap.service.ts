@@ -1,9 +1,11 @@
 import "server-only";
 
 import type { DbExecutor } from "@/lib/db/client";
+import { isSupportedTimeZone } from "@/lib/datetime/timezone";
 import type { ComposeBootstrap } from "@/lib/mail/compose";
 import { listAllAliases } from "@/server/repositories/mail-account-aliases.repository";
 import { listMailAccounts } from "@/server/repositories/mail-accounts.repository";
+import { getOwnerProfile } from "@/server/repositories/owner-profile.repository";
 import { listSignatures } from "@/server/repositories/signatures.repository";
 import { listTemplates } from "@/server/repositories/templates.repository";
 
@@ -12,14 +14,18 @@ import { listTemplates } from "@/server/repositories/templates.repository";
  * cursor state and raw tokens never cross this boundary.
  */
 export async function getComposeBootstrap(db?: DbExecutor): Promise<ComposeBootstrap> {
-  const [accounts, aliases, signatures, templates] = await Promise.all([
+  const [accounts, aliases, signatures, templates, owner] = await Promise.all([
     listMailAccounts(db),
     listAllAliases(db),
     listSignatures(db),
     listTemplates(db),
+    getOwnerProfile(db),
   ]);
 
   return {
+    timeZone: owner && isSupportedTimeZone(owner.timezone) ? owner.timezone : "UTC",
+    locale: owner?.locale ?? "en-GB",
+    hourCycle: owner?.hourCycle ?? 24,
     accounts: accounts
       .filter((account) => account.status !== "disconnected")
       .map((account) => ({

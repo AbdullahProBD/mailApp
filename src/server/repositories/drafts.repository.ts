@@ -1,10 +1,10 @@
 import "server-only";
 
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, inArray, notExists } from "drizzle-orm";
 import type { z } from "zod";
 
 import { getDb, type DbExecutor } from "@/lib/db/client";
-import { drafts, mailAccountAliases, mailAccounts } from "@/lib/db/schema";
+import { drafts, mailAccountAliases, mailAccounts, scheduledEmails } from "@/lib/db/schema";
 import type { DraftAttachment } from "@/lib/mail/attachments";
 import {
   createDraftSchema,
@@ -76,7 +76,25 @@ export async function listDrafts(
     })
     .from(drafts)
     .innerJoin(mailAccounts, eq(mailAccounts.id, drafts.accountId))
-    .where(options.accountId ? eq(drafts.accountId, options.accountId) : undefined)
+    .where(
+      and(
+        options.accountId ? eq(drafts.accountId, options.accountId) : undefined,
+        // A draft that is actively queued for delivery is not "a draft" to the
+        // owner any more. Failed and cancelled rows make it reappear so it can
+        // be fixed and scheduled again.
+        notExists(
+          db
+            .select({ id: scheduledEmails.id })
+            .from(scheduledEmails)
+            .where(
+              and(
+                eq(scheduledEmails.draftId, drafts.id),
+                inArray(scheduledEmails.state, ["scheduled", "sending"]),
+              ),
+            ),
+        ),
+      ),
+    )
     .orderBy(desc(drafts.updatedAt))
     .limit(100);
 
