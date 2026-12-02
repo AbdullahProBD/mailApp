@@ -1,6 +1,6 @@
 import "server-only";
 
-import { and, asc, eq, inArray, lte, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import { z } from "zod";
 
 import { getDb, type DbExecutor } from "@/lib/db/client";
@@ -18,6 +18,8 @@ export type ScheduledEmailState = (typeof SCHEDULED_EMAIL_STATES)[number];
 export interface ScheduledEmail {
   id: string;
   accountId: string;
+  draftId: string | null;
+  draftVersion: number | null;
   draftPayload: Record<string, unknown>;
   sendAtUtc: Date;
   timeZone: string;
@@ -33,6 +35,8 @@ export interface ScheduledEmail {
 
 const enqueueSchema = z.object({
   accountId: z.uuid(),
+  draftId: z.uuid(),
+  draftVersion: z.int().min(1),
   draftPayload: z.record(z.string(), z.unknown()),
   sendAtUtc: z.date(),
   timeZone: z.string().min(1).max(64),
@@ -46,6 +50,8 @@ function toScheduledEmail(row: typeof scheduledEmails.$inferSelect): ScheduledEm
   return {
     id: row.id,
     accountId: row.accountId,
+    draftId: row.draftId ?? null,
+    draftVersion: row.draftVersion ?? null,
     draftPayload: row.draftPayload as Record<string, unknown>,
     sendAtUtc: row.sendAtUtc,
     timeZone: row.timeZone,
@@ -74,6 +80,8 @@ export async function enqueueScheduledEmail(
     .insert(scheduledEmails)
     .values({
       accountId: email.accountId,
+      draftId: email.draftId,
+      draftVersion: email.draftVersion,
       draftPayload: email.draftPayload,
       sendAtUtc: email.sendAtUtc,
       timeZone: email.timeZone,
@@ -114,11 +122,39 @@ export async function listScheduledEmails(
 }
 
 /**
+ * Counts how many rows are due, capped at `limit`.
+ *
+ * The dispatcher uses this for the `considered` and `skipped` counts without
+ * claiming rows it will not process before its time budget runs out.
+ */
+export async function countDueScheduledEmails(
+  now: Date = new Date(),
+  limit = 100,
+  db: DbExecutor = getDb(),
+): Promise<number> {
+  const safeLimit = Math.min(Math.max(Math.trunc(limit), 1), 100);
+  const due = await db
+    .select({ id: scheduledEmails.id })
+    .from(scheduledEmails)
+    .where(
+      and(
+        eq(scheduledEmails.state, "scheduled"),
+        lte(scheduledEmails.sendAtUtc, now),
+        or(isNull(scheduledEmails.nextAttemptAt), lte(scheduledEmails.nextAttemptAt, now)),
+      ),
+    )
+    .orderBy(asc(scheduledEmails.sendAtUtc))
+    .limit(safeLimit);
+  return due.length;
+}
+
+/**
  * Claims due rows for one dispatcher tick.
  *
  * `FOR UPDATE SKIP LOCKED` lets several dispatchers run concurrently without
  * sending the same message twice: each row is visible to exactly one claimer.
  * The lease timestamp lets a crashed worker's row be reclaimed after timeout.
+ * `next_attempt_at` honours the exponential backoff written by a failure.
  */
 export async function claimDueScheduledEmails(
   limit = 10,
@@ -133,7 +169,13 @@ export async function claimDueScheduledEmails(
     const due = await tx
       .select({ id: scheduledEmails.id })
       .from(scheduledEmails)
-      .where(and(eq(scheduledEmails.state, "scheduled"), lte(scheduledEmails.sendAtUtc, now)))
+      .where(
+        and(
+          eq(scheduledEmails.state, "scheduled"),
+          lte(scheduledEmails.sendAtUtc, now),
+          or(isNull(scheduledEmails.nextAttemptAt), lte(scheduledEmails.nextAttemptAt, now)),
+        ),
+      )
       .orderBy(asc(scheduledEmails.sendAtUtc))
       .limit(safeLimit)
       .for("update", { skipLocked: true });
@@ -158,15 +200,40 @@ export async function claimDueScheduledEmails(
   });
 }
 
-/** Reclaims rows whose worker died before finishing (lease expired). */
+/**
+ * Reclaims rows whose worker died before finishing (lease expired).
+ *
+ * The number of rows handled in one tick is bounded so a large backlog cannot
+ * turn maintenance into an unbounded table rewrite.
+ */
 export async function reclaimExpiredLeases(
   now: Date = new Date(),
   db: DbExecutor = getDb(),
+  limit = 100,
 ): Promise<number> {
+  const safeLimit = Math.min(Math.max(Math.trunc(limit), 1), 1000);
+  const expired = await db
+    .select({ id: scheduledEmails.id })
+    .from(scheduledEmails)
+    .where(and(eq(scheduledEmails.state, "sending"), lte(scheduledEmails.leaseExpiresAt, now)))
+    .orderBy(asc(scheduledEmails.leaseExpiresAt))
+    .limit(safeLimit);
+
+  if (expired.length === 0) return 0;
+
   const rows = await db
     .update(scheduledEmails)
     .set({ state: "scheduled", leaseExpiresAt: null, nextAttemptAt: now })
-    .where(and(eq(scheduledEmails.state, "sending"), lte(scheduledEmails.leaseExpiresAt, now)))
+    .where(
+      and(
+        inArray(
+          scheduledEmails.id,
+          expired.map((row) => row.id),
+        ),
+        eq(scheduledEmails.state, "sending"),
+        lte(scheduledEmails.leaseExpiresAt, now),
+      ),
+    )
     .returning({ id: scheduledEmails.id });
   return rows.length;
 }
@@ -215,6 +282,28 @@ export async function markScheduledEmailFailed(
     .where(eq(scheduledEmails.id, emailId));
 
   return { state: exhausted ? "failed" : "scheduled", nextAttemptAt };
+}
+
+/**
+ * Moves a row straight to `failed` without scheduling another attempt. Used
+ * for definitive failures and for a row whose draft no longer exists.
+ */
+export async function deadLetterScheduledEmail(
+  emailId: string,
+  reason: string,
+  now: Date = new Date(),
+  db: DbExecutor = getDb(),
+): Promise<void> {
+  await db
+    .update(scheduledEmails)
+    .set({
+      state: "failed",
+      lastError: reason.slice(0, 2000),
+      leaseExpiresAt: null,
+      nextAttemptAt: null,
+      updatedAt: now,
+    })
+    .where(eq(scheduledEmails.id, emailId));
 }
 
 export async function cancelScheduledEmail(

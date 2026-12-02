@@ -545,6 +545,10 @@ export const scheduledEmails = pgTable(
       .references(() => mailAccounts.id, { onDelete: "cascade" }),
     batchId: uuid("batch_id").references(() => scheduleBatches.id, { onDelete: "set null" }),
     batchPosition: integer("batch_position"),
+    /** The draft to deliver; null after the draft was discarded. */
+    draftId: uuid("draft_id").references(() => drafts.id, { onDelete: "set null" }),
+    /** The exact draft version captured at enqueue time. */
+    draftVersion: integer("draft_version"),
     draftPayload: jsonb("draft_payload").notNull(),
     sendAtUtc: timestamp("send_at_utc", { withTimezone: true }).notNull(),
     timeZone: text("time_zone").notNull(),
