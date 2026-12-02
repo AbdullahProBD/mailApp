@@ -330,21 +330,41 @@ test("owner setup and authenticated screens", async ({ page }) => {
   `;
   if (!thread) throw new Error("Reply thread seed failed");
   const threadId = String(thread.id);
-  await readerSql`
+  const [replyMessage] = await readerSql`
     INSERT INTO messages
       (account_id, thread_id, folder_id, provider_message_id, message_id_header,
-       from_address, from_name, to_addresses, subject, snippet, received_at, is_read)
+       from_address, from_name, to_addresses, subject, snippet, received_at, is_read,
+       has_attachments)
     VALUES
       (${replyAccountId}, ${threadId}, ${inboxId}, 'reply-target-message',
        '<reply-target@example.com>', 'ada@example.com', 'Ada Lovelace',
        ${readerSql.json([{ address: "composer@example.com", name: "Composer Test" }])},
-       'Reply target', 'Please reply', now(), true)
-    ON CONFLICT (account_id, provider_message_id) DO NOTHING
+       'Reply target', 'Please reply', now(), true, true)
+    ON CONFLICT (account_id, provider_message_id)
+    DO UPDATE SET has_attachments = true
+    RETURNING id
+  `;
+  if (!replyMessage) throw new Error("Reply message seed failed");
+  // Attachment metadata only: the seeded account has no provider credentials,
+  // so the reader must render this from the cache without calling a provider.
+  await readerSql`
+    INSERT INTO attachments
+      (message_id, provider_attachment_id, filename, mime_type, size_bytes, is_inline)
+    VALUES
+      (${String(replyMessage.id)}, 'app-visual-attachment', 'quarterly-report.pdf',
+       'application/pdf', 48213, false)
+    ON CONFLICT (message_id, provider_attachment_id)
+    DO UPDATE SET filename = excluded.filename, mime_type = excluded.mime_type,
+      size_bytes = excluded.size_bytes
   `;
   await readerSql.end({ timeout: 5 });
 
   await page.goto(`/mail/${threadId}`);
   await expect(page.getByRole("heading", { name: "Reply target" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Attachments" })).toBeVisible();
+  await expect(page.getByText("quarterly-report.pdf")).toBeVisible();
+  await expect(page.getByText("47.1 KB")).toBeVisible();
+  await expect(page.getByRole("link", { name: "Download quarterly-report.pdf" })).toBeVisible();
   await page.getByRole("button", { name: "Reply", exact: true }).click();
   const replyComposer = page.getByRole("dialog", { name: /Re: Reply target/ });
   await expect(replyComposer).toBeVisible();

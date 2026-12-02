@@ -23,6 +23,19 @@ export interface ReaderBodyErrorResponse {
   message?: string;
 }
 
+/** Metadata only: attachment bytes are never part of a reader payload. */
+export interface ReaderAttachmentView {
+  id: string;
+  filename: string;
+  mimeType: string;
+  sizeBytes: number;
+}
+
+export interface ReaderAttachmentsResponse {
+  ok: true;
+  attachments: ReaderAttachmentView[];
+}
+
 export interface ReaderMessageView {
   id: string;
   senderName: string;
