@@ -7,46 +7,54 @@ import { Button } from "@/components/ui/button";
 import { useToast } from "@/components/ui/toast";
 import { useCompose } from "@/features/compose/compose-provider";
 
-type ReplyMode = "reply" | "reply-all";
+type ComposeMode = "reply" | "reply-all" | "forward";
 
 const ERROR_MESSAGES: Record<string, string> = {
   "not-found": "This conversation no longer exists.",
-  "account-unavailable": "This account is not available for replying.",
+  "account-unavailable": "This account is not available for this action.",
   unsupported: "This account cannot load the original message.",
-  "body-unavailable": "The original message could not be quoted, but you can still reply.",
-  invalid: "Could not work out a recipient for this reply.",
+  "body-unavailable": "The original message could not be quoted, but you can still continue.",
+  invalid: "Could not prepare this message.",
 };
 
-interface ReplyResponse {
+interface DraftResponse {
   ok: boolean;
   draftId?: string;
   error?: string;
 }
 
-/** Reader header actions that create a reply draft and open the composer. */
+async function createDraft(messageId: string, mode: ComposeMode): Promise<string> {
+  const endpoint = mode === "forward" ? "forward" : "reply";
+  const response = await fetch(`/api/mail/messages/${messageId}/${endpoint}`, {
+    method: "POST",
+    headers: {
+      accept: "application/json",
+      ...(mode === "forward" ? {} : { "content-type": "application/json" }),
+    },
+    ...(mode === "forward" ? {} : { body: JSON.stringify({ mode }) }),
+  });
+  const payload = (await response.json().catch(() => null)) as DraftResponse | null;
+  if (!response.ok || !payload?.ok || !payload.draftId) {
+    throw new Error(payload?.error ?? "request-failed");
+  }
+  return payload.draftId;
+}
+
+/** Reader header actions that create a reply, reply-all or forward draft. */
 export function ReaderReplyActions({ messageId }: { messageId: string }) {
   const { canCompose, openDraft } = useCompose();
   const { toast } = useToast();
-  const [busy, setBusy] = useState<ReplyMode | null>(null);
+  const [busy, setBusy] = useState<ComposeMode | null>(null);
 
-  async function startReply(mode: ReplyMode): Promise<void> {
+  async function start(mode: ComposeMode): Promise<void> {
     if (busy) return;
     setBusy(mode);
     try {
-      const response = await fetch(`/api/mail/messages/${messageId}/reply`, {
-        method: "POST",
-        headers: { "content-type": "application/json", accept: "application/json" },
-        body: JSON.stringify({ mode }),
-      });
-      const payload = (await response.json().catch(() => null)) as ReplyResponse | null;
-      if (!response.ok || !payload?.ok || !payload.draftId) {
-        throw new Error(payload?.error ?? "request-failed");
-      }
-      await openDraft(payload.draftId);
+      await openDraft(await createDraft(messageId, mode));
     } catch (error) {
       const code = error instanceof Error ? error.message : "request-failed";
       toast({
-        title: "Could not start a reply",
+        title: mode === "forward" ? "Could not start a forward" : "Could not start a reply",
         description: ERROR_MESSAGES[code] ?? "Check your connection and try again.",
         tone: "danger",
       });
@@ -56,7 +64,7 @@ export function ReaderReplyActions({ messageId }: { messageId: string }) {
   }
 
   return (
-    <div role="group" aria-label="Reply actions" className="flex flex-wrap items-center gap-2">
+    <div role="group" aria-label="Message actions" className="flex flex-wrap items-center gap-2">
       <Button
         size="sm"
         variant="secondary"
@@ -65,7 +73,7 @@ export function ReaderReplyActions({ messageId }: { messageId: string }) {
         title={canCompose ? "Reply to the latest message" : "Connect a mail account first"}
         leadingIcon={<Icon name="arrow-left" size={14} />}
         onClick={() => {
-          void startReply("reply");
+          void start("reply");
         }}
       >
         Reply
@@ -80,10 +88,23 @@ export function ReaderReplyActions({ messageId }: { messageId: string }) {
         }
         leadingIcon={<Icon name="mail" size={14} />}
         onClick={() => {
-          void startReply("reply-all");
+          void start("reply-all");
         }}
       >
         Reply all
+      </Button>
+      <Button
+        size="sm"
+        variant="secondary"
+        loading={busy === "forward"}
+        disabled={!canCompose || busy !== null}
+        title={canCompose ? "Forward the latest message" : "Connect a mail account first"}
+        leadingIcon={<Icon name="arrow-right" size={14} />}
+        onClick={() => {
+          void start("forward");
+        }}
+      >
+        Forward
       </Button>
     </div>
   );

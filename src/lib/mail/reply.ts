@@ -2,15 +2,15 @@ import "server-only";
 
 import { z } from "zod";
 
-import { formatDate, formatTime } from "@/lib/datetime/format";
-import { isSupportedTimeZone } from "@/lib/datetime/timezone";
+import { MAX_DRAFT_SUBJECT_CHARS, escapeHtml, type DraftRecipient } from "@/lib/mail/compose";
 import {
-  MAX_DRAFT_BODY_CHARS,
-  MAX_DRAFT_SUBJECT_CHARS,
-  MAX_RECIPIENT_NAME_CHARS,
-  escapeHtml,
-  type DraftRecipient,
-} from "@/lib/mail/compose";
+  cleanQuoteName,
+  fitQuotedHtml,
+  formatQuoteDate,
+  quoteAddressHtml,
+  quoteAddressText,
+  truncateQuoteText,
+} from "@/lib/mail/quote";
 import { htmlToPlainText, sanitizeOutboundHtml } from "@/lib/mail/sanitize";
 
 /**
@@ -62,15 +62,6 @@ function normaliseAddress(value: string): string | null {
   return address;
 }
 
-function cleanName(value: string | null | undefined): string | null {
-  if (!value) return null;
-  const name = value
-    .replace(/[\u0000-\u001f\u007f]+/gu, " ")
-    .trim()
-    .slice(0, MAX_RECIPIENT_NAME_CHARS);
-  return name.length > 0 ? name : null;
-}
-
 /**
  * Every address the owner can send from. A message whose From is one of these
  * was written by the owner, so a normal reply has to target somebody else.
@@ -107,7 +98,7 @@ export function deriveReplyRecipients(input: ReplyRecipientSource): ReplyRecipie
     const address = normaliseAddress(source.address);
     if (!address || owners.has(address) || seen.has(address)) return;
     seen.add(address);
-    target.push({ address, name: cleanName(source.name) });
+    target.push({ address, name: cleanQuoteName(source.name) });
   };
 
   const senderAddress = normaliseAddress(input.from.address);
@@ -137,7 +128,7 @@ export function deriveReplyRecipients(input: ReplyRecipientSource): ReplyRecipie
 export function replySubject(subject: string | null | undefined): string {
   const clean = (subject ?? "").replace(/[\u0000-\u001f\u007f]+/gu, " ").trim();
   const withPrefix = OWNER_SUBJECT_PREFIX.test(clean) ? clean : `Re: ${clean}`;
-  return truncateText(withPrefix.trimEnd(), MAX_DRAFT_SUBJECT_CHARS);
+  return truncateQuoteText(withPrefix.trimEnd(), MAX_DRAFT_SUBJECT_CHARS);
 }
 
 export interface ReplyQuoteInput {
@@ -161,96 +152,21 @@ const EMPTY_PARAGRAPH = "<p></p>";
 const QUOTE_OPEN = "<blockquote>";
 const QUOTE_CLOSE = "</blockquote>";
 
-function quoteTimeZone(input: ReplyQuoteInput): string {
-  return input.timeZone && isSupportedTimeZone(input.timeZone) ? input.timeZone : "UTC";
-}
-
-function quoteLocale(input: ReplyQuoteInput): string | undefined {
-  if (!input.locale) return undefined;
-  try {
-    new Intl.DateTimeFormat(input.locale);
-    return input.locale;
-  } catch {
-    return undefined;
-  }
-}
-
-function formatQuoteDate(input: ReplyQuoteInput): string {
-  const locale = quoteLocale(input);
-  const dateOptions = {
-    timeZone: quoteTimeZone(input),
-    dateStyle: "medium" as const,
-    ...(locale ? { locale } : {}),
-  };
-  const timeOptions = {
-    timeZone: quoteTimeZone(input),
-    hourCycle: input.hourCycle ?? 24,
-    ...(locale ? { locale } : {}),
-  };
-  return `${formatDate(input.receivedAt, dateOptions)} at ${formatTime(
-    input.receivedAt,
-    timeOptions,
-  )}`;
-}
-
-function senderForText(sender: ReplyAddress): string {
-  const address = sender.address.trim().slice(0, 320);
-  const name = cleanName(sender.name);
-  return name ? `${name} <${address}>` : address;
-}
-
-function senderForHtml(sender: ReplyAddress): string {
-  const address = escapeHtml(sender.address.trim().slice(0, 320));
-  const name = cleanName(sender.name);
-  return name ? `${escapeHtml(name)} &lt;${address}&gt;` : address;
+function quoteDate(input: ReplyQuoteInput): string {
+  return formatQuoteDate({
+    at: input.receivedAt,
+    timeZone: input.timeZone,
+    locale: input.locale,
+    hourCycle: input.hourCycle,
+  });
 }
 
 function quoteHeaderText(input: ReplyQuoteInput): string {
-  return `On ${formatQuoteDate(input)}, ${senderForText(input.sender)} wrote:`;
+  return `On ${quoteDate(input)}, ${quoteAddressText(input.sender)} wrote:`;
 }
 
 function quoteHeaderHtml(input: ReplyQuoteInput): string {
-  return `<p>On ${escapeHtml(formatQuoteDate(input))}, ${senderForHtml(input.sender)} wrote:</p>`;
-}
-
-function truncateText(value: string, max = MAX_DRAFT_BODY_CHARS): string {
-  if (value.length <= max) return value;
-  let end = max;
-  // Never split a surrogate pair at the cap.
-  const last = value.charCodeAt(end - 1);
-  if (last >= 0xd800 && last <= 0xdbff) end -= 1;
-  return value.slice(0, end);
-}
-
-function textToQuoteHtml(text: string): string {
-  return `<div>${escapeHtml(text).replaceAll("\n", "<br>")}</div>`;
-}
-
-function fitHtmlQuote(headerHtml: string, rawHtml: string, text: string | null): string {
-  const sanitized = sanitizeOutboundHtml(rawHtml);
-  const source = sanitized.trim().length > 0 ? sanitized : text ? textToQuoteHtml(text) : "";
-
-  const render = (body: string): string =>
-    `${EMPTY_PARAGRAPH}${QUOTE_OPEN}${headerHtml}${body}${QUOTE_CLOSE}`;
-
-  let candidate = render(source);
-  if (candidate.length <= MAX_DRAFT_BODY_CHARS) return candidate;
-
-  // Cutting sanitised HTML can leave an unclosed tag. Re-running the audited
-  // sanitiser closes or discards the fragment, so a truncated quote is still
-  // well-formed HTML and never contains partial markup.
-  let budget = Math.min(source.length, MAX_DRAFT_BODY_CHARS);
-  while (budget > 0) {
-    const repaired = sanitizeOutboundHtml(source.slice(0, budget));
-    candidate = render(repaired);
-    if (candidate.length <= MAX_DRAFT_BODY_CHARS) return candidate;
-    budget = Math.floor(budget * 0.8);
-  }
-  return render("");
-}
-
-function fitTextQuote(value: string): string {
-  return truncateText(value);
+  return `<p>On ${escapeHtml(quoteDate(input))}, ${quoteAddressHtml(input.sender)} wrote:</p>`;
 }
 
 /**
@@ -270,7 +186,11 @@ export function buildReplyQuote(input: ReplyQuoteInput): ReplyQuote {
       : "";
   const htmlSource = input.html?.trim() ? input.html : null;
 
-  const bodyHtml = fitHtmlQuote(headerHtml, htmlSource ?? "", input.text);
+  const bodyHtml = fitQuotedHtml({
+    render: (body) => `${EMPTY_PARAGRAPH}${QUOTE_OPEN}${headerHtml}${body}${QUOTE_CLOSE}`,
+    html: htmlSource,
+    text: input.text,
+  });
   const subjectLine = input.subject?.trim() ? `Subject: ${input.subject.trim()}\n` : "";
   const quotedText = textSource
     ? textSource
@@ -278,7 +198,7 @@ export function buildReplyQuote(input: ReplyQuoteInput): ReplyQuote {
         .map((line) => (line.length > 0 ? `> ${line}` : ">"))
         .join("\n")
     : "";
-  const bodyText = fitTextQuote(
+  const bodyText = truncateQuoteText(
     `\n\n${headerText}\n${quotedText ? `${subjectLine}${quotedText}` : subjectLine.trimEnd()}`,
   );
 

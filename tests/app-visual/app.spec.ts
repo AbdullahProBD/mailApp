@@ -330,6 +330,18 @@ test("owner setup and authenticated screens", async ({ page }) => {
   await expect(replyComposer.getByRole("button", { name: "Remove ada@example.com" })).toBeVisible();
   await expect(page.getByRole("textbox", { name: "Message body" })).toContainText("wrote:");
 
+  // Forwarding starts without recipients and embeds the original headers.
+  await replyComposer.getByRole("button", { name: "Close and save draft" }).click();
+  await expect(replyComposer).toBeHidden();
+  await page.getByRole("button", { name: "Forward", exact: true }).click();
+  const forwardComposer = page.getByRole("dialog", { name: /Fwd: Reply target/ });
+  await expect(forwardComposer).toBeVisible();
+  await expect(forwardComposer.getByLabel("To", { exact: true })).toHaveValue("");
+  await expect(page.getByRole("textbox", { name: "Message body" })).toContainText(
+    "Forwarded message",
+  );
+  await expect(page.getByRole("textbox", { name: "Message body" })).toContainText("Ada Lovelace");
+
   await page.goto("/");
   await expect(page.getByRole("heading", { name: "Your inbox" })).toBeVisible();
   await page.getByRole("button", { name: "Sign out", exact: true }).click();
