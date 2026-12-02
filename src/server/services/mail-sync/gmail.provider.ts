@@ -13,12 +13,14 @@ import {
   type SyncActionOutcome,
   type SyncActionTarget,
   type SyncAddress,
+  type SyncAttachment,
   type SyncBatch,
   type SyncFolder,
   type SyncInput,
   type SyncMailAction,
   type SyncMessage,
 } from "@/lib/mail/sync";
+import { MAX_RECEIVED_ATTACHMENT_BYTES, normalizeAttachmentMimeType } from "@/lib/mail/attachments";
 
 const GMAIL_API = "https://gmail.googleapis.com/gmail/v1/users/me";
 const MESSAGE_FETCH_CONCURRENCY = 8;
@@ -128,18 +130,34 @@ const historySchema = z.object({
 interface GmailPart {
   filename?: string | null | undefined;
   mimeType?: string | null | undefined;
+  contentId?: string | null | undefined;
+  headers?: { name: string; value: string }[] | undefined;
   body?:
-    | { attachmentId?: string | null | undefined; data?: string | null | undefined }
+    | {
+        attachmentId?: string | null | undefined;
+        data?: string | null | undefined;
+        size?: number | null | undefined;
+      }
     | null
     | undefined;
   parts?: GmailPart[] | undefined;
 }
 
+const headerPairSchema = z.object({ name: z.string(), value: z.string() });
+
 const partSchema: z.ZodType<GmailPart> = z.lazy(() =>
   z.object({
     filename: z.string().nullish(),
     mimeType: z.string().nullish(),
-    body: z.object({ attachmentId: z.string().nullish(), data: z.string().nullish() }).nullish(),
+    contentId: z.string().nullish(),
+    headers: z.array(headerPairSchema).optional(),
+    body: z
+      .object({
+        attachmentId: z.string().nullish(),
+        data: z.string().nullish(),
+        size: z.number().nullish(),
+      })
+      .nullish(),
     parts: z.array(partSchema).optional(),
   }),
 );
@@ -153,8 +171,16 @@ const messageSchema = z.object({
   payload: z
     .object({
       filename: z.string().nullish(),
-      body: z.object({ attachmentId: z.string().nullish(), data: z.string().nullish() }).nullish(),
-      headers: z.array(z.object({ name: z.string(), value: z.string() })).optional(),
+      mimeType: z.string().nullish(),
+      contentId: z.string().nullish(),
+      body: z
+        .object({
+          attachmentId: z.string().nullish(),
+          data: z.string().nullish(),
+          size: z.number().nullish(),
+        })
+        .nullish(),
+      headers: z.array(headerPairSchema).optional(),
       parts: z.array(partSchema).optional(),
     })
     .nullish(),
@@ -365,6 +391,46 @@ export function gmailBodyFromMessage(message: GmailMessage): {
   collectGmailBody(message.payload ?? undefined, result);
   return result;
 }
+
+function gmailPartIsInline(part: GmailPart): boolean {
+  const disposition = part.headers?.find(
+    (header) => header.name.toLowerCase() === "content-disposition",
+  )?.value;
+  return (disposition ?? "").trim().toLowerCase().startsWith("inline");
+}
+
+function collectGmailAttachments(
+  part: GmailPart | null | undefined,
+  result: SyncAttachment[],
+): void {
+  if (!part) return;
+  const filename = part.filename?.trim();
+  const attachmentId = part.body?.attachmentId?.trim();
+  if (filename && filename.length > 0 && attachmentId && attachmentId.length > 0) {
+    if (!gmailPartIsInline(part)) {
+      const size = part.body?.size;
+      result.push({
+        providerAttachmentId: attachmentId,
+        filename,
+        mimeType: normalizeAttachmentMimeType(part.mimeType),
+        sizeBytes: typeof size === "number" && size > 0 ? Math.floor(size) : 0,
+      });
+    }
+  }
+  for (const child of part.parts ?? []) collectGmailAttachments(child, result);
+}
+
+/** Exported for tests: non-inline parts with a filename and an attachment id. */
+export function gmailAttachmentsFromMessage(message: GmailMessage): SyncAttachment[] {
+  const result: SyncAttachment[] = [];
+  collectGmailAttachments(message.payload ?? undefined, result);
+  return result;
+}
+
+const attachmentDataSchema = z.object({
+  size: z.number().nullish(),
+  data: z.string().nullish(),
+});
 
 function gmailStatusError(status: number): never {
   if (status === 401 || status === 403) {
@@ -721,6 +787,47 @@ export function createGmailProvider(
       );
       return gmailBodyFromMessage(message);
     },
+    async fetchAttachments(target) {
+      const message = await gmailRequest(
+        `messages/${encodeURIComponent(target.providerMessageId)}`,
+        { format: "full" },
+        messageSchema,
+        account.accessToken,
+        fetchImpl,
+      );
+      return gmailAttachmentsFromMessage(message);
+    },
+    async fetchAttachment(target, attachment) {
+      const result = await gmailRequest(
+        `messages/${encodeURIComponent(target.providerMessageId)}/attachments/${encodeURIComponent(attachment.providerAttachmentId)}`,
+        undefined,
+        attachmentDataSchema,
+        account.accessToken,
+        fetchImpl,
+      );
+
+      // Gmail reports the decoded size, so an oversized file is rejected before
+      // the base64url payload is materialised.
+      if (typeof result.size === "number" && result.size > MAX_RECEIVED_ATTACHMENT_BYTES) {
+        throw new SyncProviderError("This attachment is too large to download here.", "unknown");
+      }
+      const data = result.data;
+      if (!data) {
+        throw new SyncProviderError("Gmail returned an unexpected response.", "unknown");
+      }
+      if (data.length > Math.ceil((MAX_RECEIVED_ATTACHMENT_BYTES * 4) / 3) + 8) {
+        throw new SyncProviderError("This attachment is too large to download here.", "unknown");
+      }
+      if (!/^[A-Za-z0-9_-]+={0,2}$/u.test(data)) {
+        throw new SyncProviderError("Gmail returned an unexpected response.", "unknown");
+      }
+
+      const bytes = Buffer.from(data, "base64url");
+      if (bytes.length > MAX_RECEIVED_ATTACHMENT_BYTES) {
+        throw new SyncProviderError("This attachment is too large to download here.", "unknown");
+      }
+      return bytes;
+    },
     async applyAction(
       target: SyncActionTarget,
       action: SyncMailAction,
@@ -746,5 +853,6 @@ export const __test = {
   splitReferences,
   foldersFromLabels,
   gmailBodyFromMessage,
+  gmailAttachmentsFromMessage,
   gmailLabelChanges,
 };

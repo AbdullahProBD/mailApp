@@ -5,6 +5,7 @@ import { simpleParser } from "mailparser";
 import { z } from "zod";
 
 import { getProviderPreset } from "@/lib/mail/providers";
+import { MAX_RECEIVED_ATTACHMENT_BYTES, normalizeAttachmentMimeType } from "@/lib/mail/attachments";
 import {
   INITIAL_SYNC_DAYS,
   MAX_BODY_CHARS,
@@ -15,6 +16,7 @@ import {
   type SyncActionOutcome,
   type SyncActionTarget,
   type SyncAddress,
+  type SyncAttachment,
   type SyncBatch,
   type SyncFolder,
   type SyncInput,
@@ -91,7 +93,12 @@ interface Envelope {
 
 interface BodyStructure {
   childNodes?: BodyStructure[];
+  part?: string | null;
+  type?: string | null;
+  parameters?: Record<string, string> | null;
   disposition?: string | null;
+  dispositionParameters?: Record<string, string> | null;
+  size?: number | null;
   filename?: string | null;
 }
 
@@ -155,6 +162,58 @@ function hasAttachment(structure: BodyStructure | null | undefined): boolean {
   if (!structure) return false;
   if (structure.disposition?.toLowerCase() === "attachment") return true;
   return (structure.childNodes ?? []).some(hasAttachment);
+}
+
+/** Only real body-part ids reach an IMAP FETCH command. */
+function imapPartId(value: string | null | undefined): string | null {
+  if (!value) return null;
+  const segments = value.split(".");
+  if (segments.length === 0 || segments.length > 10) return null;
+  return segments.every((segment) => /^\d{1,10}$/u.test(segment)) ? value : null;
+}
+
+function collectImapAttachments(structure: BodyStructure, result: SyncAttachment[]): void {
+  const disposition = structure.disposition?.toLowerCase() ?? null;
+  const filename = (
+    structure.dispositionParameters?.filename ??
+    structure.parameters?.name ??
+    structure.filename ??
+    ""
+  ).trim();
+  const part = imapPartId(structure.part);
+  if (part && filename.length > 0 && disposition !== "inline") {
+    const size = structure.size;
+    result.push({
+      providerAttachmentId: part,
+      filename,
+      mimeType: normalizeAttachmentMimeType(structure.type),
+      sizeBytes: typeof size === "number" && size > 0 ? Math.floor(size) : 0,
+    });
+  }
+  for (const child of structure.childNodes ?? []) collectImapAttachments(child, result);
+}
+
+/** Exported for tests: walks a parsed BODYSTRUCTURE and keeps attachment parts. */
+export function imapAttachmentsFromStructure(structure: BodyStructure): SyncAttachment[] {
+  const result: SyncAttachment[] = [];
+  collectImapAttachments(structure, result);
+  return result;
+}
+
+function requireImapCredentials(
+  account: ImapProviderAccount,
+  missingMessage: string,
+): { credentials: Record<string, unknown>; user: string; password: string } {
+  const credentials = account.credentials;
+  const password = typeof credentials?.password === "string" ? credentials.password : null;
+  const user =
+    typeof credentials?.user === "string" && credentials.user.length > 0
+      ? credentials.user
+      : account.address;
+  if (!credentials || !password) {
+    throw new SyncConfigurationError(missingMessage, "credentials-missing");
+  }
+  return { credentials, user, password };
 }
 
 /** Maps IMAP special-use flags and common folder names to app kinds. */
@@ -484,6 +543,94 @@ export function createImapProvider(
         await client.logout().catch(() => undefined);
       }
     },
+    async fetchAttachments(target) {
+      const { credentials, user, password } = requireImapCredentials(
+        account,
+        "This account needs an app password to list attachments.",
+      );
+      if (!target.folderProviderId) {
+        throw new SyncProviderError("This message's folder is no longer available.", "unknown");
+      }
+      const uid = messageUid(target.providerMessageId);
+      if (!uid) {
+        throw new SyncProviderError("This message's attachments cannot be listed.", "unknown");
+      }
+
+      const server = resolveServer(account, credentials);
+      const client = createClient(server, user, password);
+      try {
+        await client.connect();
+        await client.mailboxOpen(target.folderProviderId);
+        const message = await client.fetchOne(
+          String(uid),
+          { uid: true, bodyStructure: true },
+          { uid: true },
+        );
+        if (!message || !message.bodyStructure) {
+          throw new SyncProviderError(
+            "This message's attachments are no longer on the mail server.",
+            "unknown",
+          );
+        }
+        return imapAttachmentsFromStructure(message.bodyStructure as unknown as BodyStructure);
+      } finally {
+        await client.logout().catch(() => undefined);
+      }
+    },
+    async fetchAttachment(target, attachment) {
+      const { credentials, user, password } = requireImapCredentials(
+        account,
+        "This account needs an app password to download attachments.",
+      );
+      if (!target.folderProviderId) {
+        throw new SyncProviderError("This message's folder is no longer available.", "unknown");
+      }
+      const uid = messageUid(target.providerMessageId);
+      const part = imapPartId(attachment.providerAttachmentId);
+      if (!uid || !part) {
+        throw new SyncProviderError("This attachment cannot be downloaded.", "unknown");
+      }
+
+      const server = resolveServer(account, credentials);
+      const client = createClient(server, user, password);
+      try {
+        await client.connect();
+        await client.mailboxOpen(target.folderProviderId);
+        const download = await client.download(String(uid), part, {
+          uid: true,
+          maxBytes: MAX_RECEIVED_ATTACHMENT_BYTES + 1,
+        });
+        if (!download.content) {
+          throw new SyncProviderError(
+            "This attachment is no longer on the mail server.",
+            "unknown",
+          );
+        }
+        if (
+          typeof download.meta.expectedSize === "number" &&
+          download.meta.expectedSize > MAX_RECEIVED_ATTACHMENT_BYTES
+        ) {
+          throw new SyncProviderError("This attachment is too large to download here.", "unknown");
+        }
+
+        const chunks: Buffer[] = [];
+        let total = 0;
+        for await (const chunk of download.content) {
+          const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+          total += bytes.length;
+          if (total > MAX_RECEIVED_ATTACHMENT_BYTES) {
+            throw new SyncProviderError(
+              "This attachment is too large to download here.",
+              "unknown",
+            );
+          }
+          chunks.push(bytes);
+        }
+        return Buffer.concat(chunks);
+      } finally {
+        await client.logout().catch(() => undefined);
+      }
+    },
     async applyAction(
       target: SyncActionTarget,
       action: SyncMailAction,
@@ -557,6 +704,12 @@ export function createImapProvider(
 }
 
 /** Exported for tests without opening a socket. */
-export const __test = { mapMessage, hasAttachment, addressesOf, headerValue };
+export const __test = {
+  mapMessage,
+  hasAttachment,
+  addressesOf,
+  headerValue,
+  imapAttachmentsFromStructure,
+};
 
 export { MAX_SYNC_MESSAGES_PER_RUN };

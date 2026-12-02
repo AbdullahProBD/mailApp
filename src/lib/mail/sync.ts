@@ -122,6 +122,22 @@ export interface SyncMessageBody {
   text: string | null;
 }
 
+/**
+ * One non-inline received attachment. Client-safe: the provider id is opaque
+ * and never an address or credential.
+ */
+export interface SyncAttachment {
+  providerAttachmentId: string;
+  filename: string;
+  mimeType: string;
+  sizeBytes: number;
+}
+
+/** A previously enumerated attachment, used to fetch its bytes. */
+export interface SyncAttachmentRef {
+  providerAttachmentId: string;
+}
+
 export interface MailSyncProvider {
   /** Stable provider id used in errors, never an address or credential. */
   readonly providerId: string;
@@ -131,6 +147,17 @@ export interface MailSyncProvider {
    * sync headers only; the reader reports that instead of inventing content.
    */
   fetchBody?(target: SyncBodyTarget): Promise<SyncMessageBody>;
+  /**
+   * Lists the non-inline attachments of one message (metadata only). Optional
+   * because a provider may be able to sync headers only; the reader reports
+   * that instead of inventing filenames or sizes.
+   */
+  fetchAttachments?(target: SyncBodyTarget): Promise<SyncAttachment[]>;
+  /**
+   * Fetches the bytes of one previously enumerated attachment. Providers must
+   * enforce their own byte cap and never return a different attachment.
+   */
+  fetchAttachment?(target: SyncBodyTarget, attachment: SyncAttachmentRef): Promise<Buffer>;
   /**
    * Applies one read/star/archive/trash/spam/move action. Optional providers
    * expose a stable failure through SyncProviderError, never raw API text.

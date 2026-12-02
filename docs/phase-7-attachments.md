@@ -2,8 +2,8 @@
 
 Status: the composer can attach files to a local draft, store them encrypted,
 remove them, reopen them with the draft and send them through Gmail, Microsoft
-Graph and IMAP+SMTP. Received-attachment viewing and inline (CID) images remain
-out of scope.
+Graph and IMAP+SMTP. Received attachments are implemented separately in
+`docs/phase-6-reader-attachments.md`; inline (CID) images remain out of scope.
 
 ## Storage
 
@@ -154,8 +154,10 @@ SMTP can carry the full draft cap.
 
 ## Deferred
 
-- **Received attachments.** The reader still only names that a message has
-  attachments; downloading or previewing incoming files is not implemented.
+- **Received attachments.** Implemented in
+  `docs/phase-6-reader-attachments.md`: the reader lists and downloads non-inline
+  received files through an encrypted cache. Inline/CID rendering remains out of
+  scope for this phase.
 - **Inline images / CID.** Attachments are always `attachment`; content-id and
   inline rendering are not supported.
 - **Virus scanning and type allow-lists.** Files are validated by name, size and

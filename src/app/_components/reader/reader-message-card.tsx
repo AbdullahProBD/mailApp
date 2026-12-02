@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 
+import { ReaderAttachments } from "@/app/_components/reader/reader-attachments";
 import { ReaderBody } from "@/app/_components/reader/reader-body";
 import { Avatar } from "@/components/ui/avatar";
 import { Icon } from "@/components/icons/icon";
@@ -77,6 +78,7 @@ export function ReaderMessageCard({ message, defaultOpen, collapsible }: ReaderM
             receivedLabel={message.receivedLabel}
             autoLoad
           />
+          {message.hasAttachments ? <ReaderAttachments messageId={message.id} /> : null}
         </div>
       </article>
     );
@@ -111,6 +113,7 @@ export function ReaderMessageCard({ message, defaultOpen, collapsible }: ReaderM
             receivedLabel={message.receivedLabel}
             autoLoad
           />
+          {message.hasAttachments ? <ReaderAttachments messageId={message.id} /> : null}
         </div>
       ) : null}
     </details>

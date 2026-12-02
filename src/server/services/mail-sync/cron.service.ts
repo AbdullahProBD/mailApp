@@ -1,6 +1,7 @@
 import "server-only";
 
 import type { DbExecutor } from "@/lib/db/client";
+import { deleteExpiredAttachmentBodies } from "@/server/repositories/attachments.repository";
 import { deleteExpiredActionUndos } from "@/server/repositories/mail-actions.repository";
 import { listAccountsDueForSync } from "@/server/repositories/mail-accounts.repository";
 import { deleteExpiredMessageBodies } from "@/server/repositories/message-bodies.repository";
@@ -20,6 +21,8 @@ export interface ScheduledSyncSummary {
   skipped: number;
   /** Expired reader-body cache rows removed by this tick. */
   expiredBodies: number;
+  /** Expired attachment byte caches cleared by this tick. */
+  expiredAttachments: number;
   /** Expired action-undo records removed by this tick. */
   expiredUndos: number;
   durationMs: number;
@@ -54,9 +57,10 @@ export async function runScheduledMailSync(
       syncMailAccount(accountId, { now: tick, ...(options.db ? { db: options.db } : {}) }));
 
   const startedAt = Date.now();
-  const [expiredBodies, expiredUndos] = await Promise.all([
+  const [expiredBodies, expiredUndos, expiredAttachments] = await Promise.all([
     deleteExpiredMessageBodies(now, options.db),
     deleteExpiredActionUndos(now, options.db),
+    deleteExpiredAttachmentBodies(now, options.db),
   ]);
   const due = await listAccountsDueForSync(now, limit, options.db);
   let attempted = 0;
@@ -88,6 +92,7 @@ export async function runScheduledMailSync(
     skipped: due.length - attempted,
     expiredBodies,
     expiredUndos,
+    expiredAttachments,
     durationMs: Date.now() - startedAt,
   };
 }
