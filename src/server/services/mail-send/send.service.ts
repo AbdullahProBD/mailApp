@@ -2,7 +2,9 @@ import "server-only";
 
 import { z } from "zod";
 
+import { CryptoError, decryptBytes } from "@/lib/crypto";
 import { getDb, type DbExecutor } from "@/lib/db/client";
+import { MAX_DRAFT_ATTACHMENT_BYTES } from "@/lib/mail/attachments";
 import type { DraftRecord } from "@/lib/mail/compose";
 import { logger } from "@/lib/logger";
 import {
@@ -22,12 +24,13 @@ import {
   type MailAccount,
 } from "@/server/repositories/mail-accounts.repository";
 import { deleteDraftIfVersion, getDraft } from "@/server/repositories/drafts.repository";
+import { listDraftAttachmentCiphertexts } from "@/server/repositories/draft-attachments.repository";
 import { getReplySourceMessage } from "@/server/repositories/mail-send.repository";
 import { getFreshOAuthAccessToken } from "@/server/services/mail-oauth-tokens.service";
 import type { ImapClientFactory } from "@/server/services/mail-sync/imap.provider";
 import { sendGmailRaw } from "./gmail.provider";
 import { sendGraphMessage } from "./graph.provider";
-import { buildOutboundMessage, type OutboundMessage } from "./message";
+import { buildOutboundMessage, type OutboundAttachment, type OutboundMessage } from "./message";
 import {
   sendSmtpMessage,
   SmtpConfigurationError,
@@ -195,6 +198,27 @@ export async function sendDraft(
   // send. It only means the message loses threading headers.
   const threading = replyHeaders(parent && parent.accountId === draft.accountId ? parent : null);
 
+  // Attachment ciphertext is decrypted only here, immediately before message
+  // construction. A tampered row fails as a safe validation error and the
+  // draft is retained.
+  let attachments: OutboundAttachment[];
+  try {
+    const stored = await listDraftAttachmentCiphertexts(draftId, db);
+    let totalBytes = 0;
+    attachments = stored.map((attachment) => {
+      const content = decryptBytes(attachment.contentEncrypted, {
+        table: "draft_attachments",
+        rowId: attachment.id,
+      });
+      if (content.length !== attachment.sizeBytes) throw new CryptoError();
+      totalBytes += content.length;
+      return { filename: attachment.filename, mimeType: attachment.mimeType, content };
+    });
+    if (totalBytes > MAX_DRAFT_ATTACHMENT_BYTES) return failure("invalid");
+  } catch (error) {
+    return failure(error instanceof CryptoError ? "invalid" : "send-failed");
+  }
+
   let message: OutboundMessage;
   try {
     message = await buildOutboundMessage({
@@ -207,6 +231,7 @@ export async function sendDraft(
       bodyText: draft.bodyText,
       inReplyTo: threading.inReplyTo,
       references: threading.references,
+      attachments,
       now,
     });
   } catch (error) {
