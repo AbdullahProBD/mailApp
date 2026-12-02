@@ -1,8 +1,9 @@
 # Phase 7 — Outgoing draft attachments
 
-Status: the composer can attach files to a local draft, store them encrypted,
-remove them, reopen them with the draft and send them through Gmail, Microsoft
-Graph and IMAP+SMTP. Received attachments are implemented separately in
+Status: the composer can attach files to a local draft (file picker, OS
+drag-and-drop or clipboard), store them encrypted, remove them, reopen them with
+the draft and send them through Gmail, Microsoft Graph and IMAP+SMTP. Received
+attachments are implemented separately in
 `docs/phase-6-reader-attachments.md`; inline (CID) images remain out of scope.
 
 ## Storage
@@ -111,6 +112,24 @@ row has a **Remove &lt;filename&gt;** button. Upload and removal disable the
 relevant controls and surface safe inline errors for the count, size, filename
 and auth cases. The floating, minimised and full-screen layouts are unchanged.
 
+### Drag, drop and paste
+
+The composer draft surface accepts files dragged from the OS. A dashed,
+backdrop-blurred **Drop files to attach** overlay appears over the whole window
+while a file drag is inside it. Enter/leave events are counted, so moving across
+child elements does not flicker the overlay. `dragover` and `drop` call
+`preventDefault()`, so the browser never navigates to the dropped file.
+
+File-bearing pastes are captured before TipTap sees them and attach through the
+same path; ordinary text and rich-text paste still reach the editor untouched.
+Drops and file pastes are ignored while a send, removal or upload is in flight.
+The hidden file input and its accessible label remain the keyboard path.
+
+All three entry points call one `uploadFiles()` function. It pre-checks the
+existing limits (8 files, 10 MiB per file, 20 MiB total) with the same safe
+error copy, uploads sequentially and keeps the existing busy/disabled states.
+The server still validates every file and remains authoritative.
+
 Draft load (`GET /api/mail/drafts/[id]`) now includes `attachments` metadata.
 Autosave (`PATCH`) never touches the attachment table, so editing a draft keeps
 its files. The attachment list survives reopening a draft or a cold reload.
@@ -188,4 +207,6 @@ version wins.
 
 `tests/app-visual/app.spec.ts` uploads a fixture with `setInputFiles`, checks
 the chip, removes it, uploads again, reloads the draft and confirms the chip is
-restored before the safe send-error path.
+restored. It also dispatches a real `DataTransfer` drag/drop, checks the drop
+overlay across a child enter/leave pair and the resulting chip, and covers the
+combined attachment-confirmation warning before the safe send-error path.

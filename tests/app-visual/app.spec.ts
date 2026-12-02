@@ -294,9 +294,72 @@ test("owner setup and authenticated screens", async ({ page }) => {
     "This draft autosaves in the composer.",
   );
   await expect(page.getByRole("list", { name: "Attachments" })).toContainText("again.txt");
-  // The seeded sender has no SMTP credentials, so this exercises the real send
+
+  // Files can also be dropped anywhere on the composer. Playwright dispatches a
+  // real DataTransfer, so this exercises the same upload route as the input.
+  const composer = page.getByRole("dialog", { name: /A saved draft/ });
+  const dropOverlay = page.getByText("Drop files to attach", { exact: true });
+  const dropTransfer = await page.evaluateHandle(() => {
+    const transfer = new DataTransfer();
+    transfer.items.add(new File(["drop fixture"], "dropped.txt", { type: "text/plain" }));
+    return transfer;
+  });
+  await composer.dispatchEvent("dragenter", { dataTransfer: dropTransfer });
+  await expect(dropOverlay).toBeVisible();
+  // Crossing a child element must not flicker: the parent enter counter stays
+  // above zero after the child's matching leave.
+  await page.getByRole("textbox", { name: "Message body" }).dispatchEvent("dragenter", {
+    dataTransfer: dropTransfer,
+  });
+  await page.getByRole("textbox", { name: "Message body" }).dispatchEvent("dragleave", {
+    dataTransfer: dropTransfer,
+  });
+  await expect(dropOverlay).toBeVisible();
+  await composer.dispatchEvent("dragover", { dataTransfer: dropTransfer });
+  await composer.dispatchEvent("drop", { dataTransfer: dropTransfer });
+  await dropTransfer.dispose();
+  await expect(dropOverlay).toBeHidden();
+  await expect(page.getByRole("list", { name: "Attachments" })).toContainText("dropped.txt");
+  await page.getByRole("button", { name: "Remove dropped.txt" }).click();
+  await expect(page.getByRole("button", { name: "Remove dropped.txt" })).toBeHidden();
+  // No file remains, so the attachment mention must now warn.
+  await page.getByRole("button", { name: "Remove again.txt" }).click();
+  await expect(page.getByRole("list", { name: "Attachments" })).toBeHidden();
+
+  // The seeded sender has no SMTP credentials, so sending exercises the real
   // endpoint and the safe error path without network delivery.
+  const composerBody = page.getByRole("textbox", { name: "Message body" });
+  await composerBody.click();
+  await page.keyboard.press("Control+a");
+  await page.keyboard.type("Please find the attached file");
   await page.getByRole("button", { name: "Send", exact: true }).click();
+  const reviewDialog = page.getByRole("dialog", { name: "Review before sending" });
+  await expect(reviewDialog).toBeVisible();
+  await expect(
+    reviewDialog.getByText("The message mentions an attachment, but no file is attached."),
+  ).toBeVisible();
+  await reviewDialog.getByRole("button", { name: "Go back" }).click();
+  await expect(reviewDialog).toBeHidden();
+  await expect(composerBody).toContainText("Please find the attached file");
+
+  // Removing the phrase clears the warning and reaches the same send error.
+  await composerBody.click();
+  await page.keyboard.press("Control+a");
+  await page.keyboard.type("This draft autosaves in the composer.");
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await expect(page.getByText("Add SMTP settings for this account before sending.")).toBeVisible();
+
+  // Confirming the warning is remembered for this exact content: a retry after
+  // the safe send error does not prompt again.
+  await composerBody.click();
+  await page.keyboard.press("Control+a");
+  await page.keyboard.type("Please find the attached file");
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await expect(reviewDialog).toBeVisible();
+  await reviewDialog.getByRole("button", { name: "Send anyway" }).click();
+  await expect(page.getByText("Add SMTP settings for this account before sending.")).toBeVisible();
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await expect(reviewDialog).toBeHidden();
   await expect(page.getByText("Add SMTP settings for this account before sending.")).toBeVisible();
 
   // Seed a received message so the reader reply path has a real parent. The
