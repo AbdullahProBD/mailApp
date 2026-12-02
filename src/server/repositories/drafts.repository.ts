@@ -5,6 +5,7 @@ import type { z } from "zod";
 
 import { getDb, type DbExecutor } from "@/lib/db/client";
 import { drafts, mailAccountAliases, mailAccounts } from "@/lib/db/schema";
+import type { DraftAttachment } from "@/lib/mail/attachments";
 import {
   createDraftSchema,
   draftFieldsSchema,
@@ -17,8 +18,12 @@ import {
   type DraftSummary,
   type UpdateDraftInput,
 } from "@/lib/mail/compose";
+import { listDraftAttachmentMetadata } from "./draft-attachments.repository";
 
-function toDraftRecord(row: typeof drafts.$inferSelect): DraftRecord {
+function toDraftRecord(
+  row: typeof drafts.$inferSelect,
+  attachments: DraftAttachment[] = [],
+): DraftRecord {
   return {
     id: row.id,
     accountId: row.accountId,
@@ -31,9 +36,18 @@ function toDraftRecord(row: typeof drafts.$inferSelect): DraftRecord {
     subject: row.subject ?? "",
     bodyHtml: row.bodyHtml ?? "",
     bodyText: row.bodyText ?? "",
+    attachments,
     version: row.version,
     updatedAt: row.updatedAt.toISOString(),
   };
+}
+
+/** Loads the current attachment metadata for a draft row. */
+async function loadDraftRecord(
+  row: typeof drafts.$inferSelect,
+  db: DbExecutor,
+): Promise<DraftRecord> {
+  return toDraftRecord(row, await listDraftAttachmentMetadata(row.id, db));
 }
 
 async function aliasBelongsToAccount(
@@ -90,7 +104,7 @@ export async function getDraft(
 ): Promise<DraftRecord | null> {
   const rows = await db.select().from(drafts).where(eq(drafts.id, draftId)).limit(1);
   const row = rows[0];
-  return row ? toDraftRecord(row) : null;
+  return row ? await loadDraftRecord(row, db) : null;
 }
 
 export type CreateDraftResult =
@@ -267,10 +281,10 @@ export async function updateDraft(
     return {
       ok: false,
       error: "conflict",
-      ...(latest[0] ? { current: toDraftRecord(latest[0]) } : {}),
+      ...(latest[0] ? { current: await loadDraftRecord(latest[0], db) } : {}),
     };
   }
-  return { ok: true, draft: toDraftRecord(row) };
+  return { ok: true, draft: await loadDraftRecord(row, db) };
 }
 
 export async function deleteDraft(draftId: string, db: DbExecutor = getDb()): Promise<boolean> {

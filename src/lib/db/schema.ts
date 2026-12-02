@@ -451,6 +451,23 @@ export const drafts = pgTable(
   (table) => [uniqueIndex("drafts_provider_unique").on(table.accountId, table.providerDraftId)],
 );
 
+export const draftAttachments = pgTable(
+  "draft_attachments",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    draftId: uuid("draft_id")
+      .notNull()
+      .references(() => drafts.id, { onDelete: "cascade" }),
+    filename: text("filename").notNull(),
+    mimeType: text("mime_type").notNull(),
+    sizeBytes: integer("size_bytes").notNull(),
+    /** AES-256-GCM envelope produced by `encryptBytes`; never plaintext. */
+    contentEncrypted: text("content_encrypted").notNull(),
+    ...timestamps,
+  },
+  (table) => [index("draft_attachments_draft_idx").on(table.draftId, table.createdAt, table.id)],
+);
+
 export const scheduleBatches = pgTable(
   "schedule_batches",
   {

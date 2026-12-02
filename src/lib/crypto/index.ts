@@ -2,7 +2,9 @@ import "server-only";
 
 export {
   CryptoError,
+  decryptBytes,
   decryptString,
+  encryptBytes,
   encryptString,
   isEncryptedPayload,
   rotateString,

@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+import type { DraftAttachment } from "./attachments";
+
 /**
  * Composer types and validation shared by the browser, API routes and the
  * send pipeline. Nothing here imports server-only modules.
@@ -76,6 +78,7 @@ export interface DraftRecord extends DraftBody {
   accountId: string;
   kind: DraftKind;
   inReplyToMessageId: string | null;
+  attachments: DraftAttachment[];
   version: number;
   updatedAt: string;
 }
