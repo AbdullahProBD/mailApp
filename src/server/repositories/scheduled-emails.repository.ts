@@ -4,7 +4,9 @@ import { and, asc, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import { z } from "zod";
 
 import { getDb, type DbExecutor } from "@/lib/db/client";
-import { scheduledEmails } from "@/lib/db/schema";
+import { drafts, mailAccounts, scheduledEmails } from "@/lib/db/schema";
+import { recipientListSchema } from "@/lib/mail/compose";
+import type { ActiveScheduledState, ScheduledSendItem } from "@/lib/mail/scheduled";
 
 export const SCHEDULED_EMAIL_STATES = [
   "scheduled",
@@ -158,6 +160,108 @@ export async function listScheduledEmails(
     .where(eq(scheduledEmails.accountId, accountId))
     .orderBy(asc(scheduledEmails.sendAtUtc));
   return rows.map(toScheduledEmail);
+}
+
+/** All To/Cc/Bcc addresses for one draft row, deduplicated in order. */
+function draftRecipientAddresses(row: {
+  toAddresses: unknown;
+  ccAddresses: unknown;
+  bccAddresses: unknown;
+}): string[] {
+  const to = recipientListSchema.parse(row.toAddresses);
+  const cc = recipientListSchema.parse(row.ccAddresses);
+  const bcc = recipientListSchema.parse(row.bccAddresses);
+  return [...new Set([...to, ...cc, ...bcc].map((recipient) => recipient.address))];
+}
+
+/**
+ * Active rows for the owner's `/scheduled` page.
+ *
+ * A missing draft is omitted, not invented: the queue row can outlive its draft
+ * (`ON DELETE SET NULL`), and there is nothing safe to show to the owner. The
+ * dispatcher handles that case as a dead letter. Every account belongs to the
+ * single owner, so rows are scoped by authentication at the route boundary.
+ */
+export async function listActiveScheduledEmails(
+  db: DbExecutor = getDb(),
+  limit = 100,
+): Promise<ScheduledSendItem[]> {
+  const safeLimit = Math.min(Math.max(Math.trunc(limit), 1), 100);
+  const rows = await db
+    .select({
+      id: scheduledEmails.id,
+      state: scheduledEmails.state,
+      sendAtUtc: scheduledEmails.sendAtUtc,
+      timeZone: scheduledEmails.timeZone,
+      subject: drafts.subject,
+      toAddresses: drafts.toAddresses,
+      ccAddresses: drafts.ccAddresses,
+      bccAddresses: drafts.bccAddresses,
+      accountName: mailAccounts.displayName,
+      accountAddress: mailAccounts.address,
+      accountColor: mailAccounts.iconColor,
+    })
+    .from(scheduledEmails)
+    .innerJoin(drafts, eq(drafts.id, scheduledEmails.draftId))
+    .innerJoin(mailAccounts, eq(mailAccounts.id, scheduledEmails.accountId))
+    .where(inArray(scheduledEmails.state, ["scheduled", "sending"]))
+    .orderBy(
+      asc(scheduledEmails.sendAtUtc),
+      asc(scheduledEmails.batchPosition),
+      asc(scheduledEmails.id),
+    )
+    .limit(safeLimit);
+
+  return rows.map((row) => ({
+    id: row.id,
+    state: (row.state === "sending" ? "sending" : "scheduled") satisfies ActiveScheduledState,
+    sendAtUtc: row.sendAtUtc.toISOString(),
+    timeZone: row.timeZone,
+    subject: row.subject ?? "",
+    recipients: draftRecipientAddresses(row),
+    accountName: row.accountName,
+    accountAddress: row.accountAddress,
+    accountColor: row.accountColor ?? null,
+  }));
+}
+
+/** Loads a queue row by id, used to distinguish not-found from conflict. */
+export async function findScheduledEmailById(
+  emailId: string,
+  db: DbExecutor = getDb(),
+): Promise<ScheduledEmail | null> {
+  const rows = await db
+    .select()
+    .from(scheduledEmails)
+    .where(eq(scheduledEmails.id, emailId))
+    .limit(1);
+  const row = rows[0];
+  return row ? toScheduledEmail(row) : null;
+}
+
+/**
+ * Makes a scheduled row due immediately without sending it in the request.
+ *
+ * The dispatcher still owns delivery; this only moves the due time and clears
+ * any backoff and worker lease. Only a `scheduled` row may move, so a concurrent
+ * send cannot be accelerated after it was claimed.
+ */
+export async function markScheduledEmailSendNow(
+  emailId: string,
+  now: Date = new Date(),
+  db: DbExecutor = getDb(),
+): Promise<boolean> {
+  const rows = await db
+    .update(scheduledEmails)
+    .set({
+      sendAtUtc: now,
+      nextAttemptAt: null,
+      leaseExpiresAt: null,
+      updatedAt: now,
+    })
+    .where(and(eq(scheduledEmails.id, emailId), eq(scheduledEmails.state, "scheduled")))
+    .returning({ id: scheduledEmails.id });
+  return rows.length === 1;
 }
 
 /**
