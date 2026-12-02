@@ -12,12 +12,14 @@ import {
   type SyncActionOutcome,
   type SyncActionTarget,
   type SyncAddress,
+  type SyncAttachment,
   type SyncBatch,
   type SyncFolder,
   type SyncInput,
   type SyncMailAction,
   type SyncMessage,
 } from "@/lib/mail/sync";
+import { MAX_RECEIVED_ATTACHMENT_BYTES, normalizeAttachmentMimeType } from "@/lib/mail/attachments";
 
 const GRAPH_API = "https://graph.microsoft.com/v1.0";
 const OVERLAP_MS = 15 * 60_000;
@@ -132,9 +134,24 @@ const messageBodySchema = z.object({
   }),
 });
 
+const graphAttachmentSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().nullish(),
+  contentType: z.string().nullish(),
+  size: z.number().nullish(),
+  isInline: z.boolean().nullish(),
+});
+
+const attachmentPageSchema = z.object({
+  value: z.array(graphAttachmentSchema),
+  "@odata.nextLink": z.url().optional(),
+});
+
 type GraphFolder = z.infer<typeof folderSchema>;
 type GraphMessage = z.infer<typeof graphMessageSchema>;
 type MessagePage = z.infer<typeof messagePageSchema>;
+type GraphAttachment = z.infer<typeof graphAttachmentSchema>;
+type AttachmentPage = z.infer<typeof attachmentPageSchema>;
 type GraphPhase = "backfill" | "catchup" | "incremental";
 
 interface GraphCursor {
@@ -301,6 +318,40 @@ async function graphRequest<T>(
     throw new SyncProviderError("Microsoft returned an unexpected response.", "unknown");
   }
   return parsed.data;
+}
+
+async function graphBinary(
+  path: string,
+  accessToken: string,
+  fetchImpl: typeof fetch,
+): Promise<Buffer> {
+  let response: Response;
+  try {
+    response = await fetchImpl(`${GRAPH_API}${path}`, {
+      headers: { authorization: `Bearer ${accessToken}`, accept: "application/octet-stream" },
+      cache: "no-store",
+      signal: AbortSignal.timeout(30_000),
+    });
+  } catch (error) {
+    if (error instanceof Error && error.name === "TimeoutError") {
+      throw new SyncProviderError("Microsoft mail took too long to respond.", "timeout");
+    }
+    throw new SyncProviderError("Could not reach Microsoft mail. Try again shortly.", "network");
+  }
+
+  if (!response.ok) graphStatusError(response.status);
+
+  const declared = Number(response.headers.get("content-length") ?? "0");
+  if (Number.isFinite(declared) && declared > MAX_RECEIVED_ATTACHMENT_BYTES) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new SyncProviderError("This attachment is too large to download here.", "unknown");
+  }
+
+  const bytes = Buffer.from(await response.arrayBuffer());
+  if (bytes.length > MAX_RECEIVED_ATTACHMENT_BYTES) {
+    throw new SyncProviderError("This attachment is too large to download here.", "unknown");
+  }
+  return bytes;
 }
 
 async function graphMutation<T>(
@@ -482,6 +533,50 @@ function deltaPath(folderId: string, since: string, limit: number): string {
 
 function messagePath(providerMessageId: string): string {
   return `/me/messages/${encodeURIComponent(providerMessageId)}?$select=${MESSAGE_SELECT}`;
+}
+
+/** Keeps non-inline attachments with a usable name; metadata is never invented. */
+export function mapGraphAttachments(items: readonly GraphAttachment[]): SyncAttachment[] {
+  return items.flatMap((item) => {
+    const filename = item.name?.trim() ?? "";
+    if (item.isInline === true || filename.length === 0) return [];
+    return [
+      {
+        providerAttachmentId: item.id,
+        filename,
+        mimeType: normalizeAttachmentMimeType(item.contentType),
+        sizeBytes: typeof item.size === "number" && item.size > 0 ? Math.floor(item.size) : 0,
+      },
+    ];
+  });
+}
+
+const ATTACHMENT_PAGE_LIMIT = 10;
+
+async function listAttachments(
+  providerMessageId: string,
+  accessToken: string,
+  fetchImpl: typeof fetch,
+): Promise<SyncAttachment[]> {
+  const result: SyncAttachment[] = [];
+  let next: string | undefined = `/me/messages/${encodeURIComponent(
+    providerMessageId,
+  )}/attachments?$select=id,name,contentType,size,isInline`;
+  let requests = 0;
+
+  while (next && requests < ATTACHMENT_PAGE_LIMIT) {
+    const page: AttachmentPage = await graphRequest(
+      next,
+      attachmentPageSchema,
+      accessToken,
+      fetchImpl,
+    );
+    result.push(...mapGraphAttachments(page.value));
+    next = page["@odata.nextLink"];
+    requests += 1;
+  }
+
+  return result;
 }
 
 /**
@@ -798,6 +893,18 @@ export function createGraphProvider(
       if (type === "text") return { html: null, text: content };
       return { html: null, text: null };
     },
+    async fetchAttachments(target) {
+      return listAttachments(target.providerMessageId, account.accessToken, fetchImpl);
+    },
+    async fetchAttachment(target, attachment) {
+      return graphBinary(
+        `/me/messages/${encodeURIComponent(target.providerMessageId)}/attachments/${encodeURIComponent(
+          attachment.providerAttachmentId,
+        )}/$value`,
+        account.accessToken,
+        fetchImpl,
+      );
+    },
     async applyAction(
       target: SyncActionTarget,
       action: SyncMailAction,
@@ -848,4 +955,10 @@ export function createGraphProvider(
 }
 
 /** Exported for tests without network access. */
-export const __test = { mapMessage, recipients, splitReferences, graphFolderKind };
+export const __test = {
+  mapMessage,
+  recipients,
+  splitReferences,
+  graphFolderKind,
+  mapGraphAttachments,
+};

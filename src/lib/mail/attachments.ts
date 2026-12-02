@@ -12,6 +12,16 @@ export const MAX_DRAFT_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 export const MAX_ATTACHMENT_FILENAME_CHARS = 180;
 
 /**
+ * Hard cap for one received attachment download, regardless of what the
+ * provider metadata claims. A larger file is reported as `too-large` before
+ * any bytes are buffered or decoded.
+ */
+export const MAX_RECEIVED_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+
+/** Shown when a provider filename cannot be made safe for a header or path. */
+export const FALLBACK_ATTACHMENT_FILENAME = "attachment";
+
+/**
  * Allows one multipart envelope plus the largest permitted file. The real file
  * size is checked again before encryption, so this only rejects obvious
  * oversized requests before the body is buffered.
@@ -50,6 +60,65 @@ export function sanitizeAttachmentFilename(raw: string): string | null {
 export function normalizeAttachmentMimeType(value: string | null | undefined): string {
   const trimmed = (value ?? "").trim().toLowerCase();
   return MIME_TYPE_PATTERN.test(trimmed) ? trimmed : "application/octet-stream";
+}
+
+/**
+ * Makes a filename received from a provider safe to store, display and put in a
+ * `Content-Disposition` header. Unlike the draft validator this never rejects a
+ * download: an unusable name becomes a generic one.
+ */
+export function sanitizeReceivedAttachmentFilename(raw: string | null | undefined): string {
+  const trimmed = (raw ?? "").trim();
+  if (trimmed.length === 0) return FALLBACK_ATTACHMENT_FILENAME;
+
+  // A provider may send a full path; keep only the final segment so `..` cannot
+  // escape and path separators never reach a header.
+  const base = (trimmed.split(/[/\\]/u).at(-1) ?? "").trim();
+  if (
+    base.length === 0 ||
+    base.length > MAX_ATTACHMENT_FILENAME_CHARS ||
+    base === "." ||
+    base === ".." ||
+    base.includes("..") ||
+    hasHeaderControlChars(base)
+  ) {
+    return FALLBACK_ATTACHMENT_FILENAME;
+  }
+  return base;
+}
+
+/**
+ * ASCII fallback for clients that do not understand RFC 5987. Accents are
+ * stripped where possible; anything still outside printable ASCII becomes `_`.
+ */
+function asciiAttachmentFilename(filename: string): string {
+  const ascii = filename
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/gu, "")
+    .replace(/[^\x20-\x7e]/gu, "_")
+    .replace(/["\\]/gu, "_")
+    .replace(/[\u0000-\u001f\u007f]/gu, "_")
+    .trim()
+    .slice(0, MAX_ATTACHMENT_FILENAME_CHARS);
+  return ascii.length > 0 ? ascii : FALLBACK_ATTACHMENT_FILENAME;
+}
+
+/** RFC 5987 percent-encoding; `'()*` are not valid `attr-char`, so encode them. */
+function encodeRfc5987(value: string): string {
+  return encodeURIComponent(value).replace(
+    /['()*]/gu,
+    (character) => `%${character.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+}
+
+/**
+ * A forced-download disposition carrying both an ASCII fallback and the real
+ * Unicode name. The filename is sanitized first, so a header cannot be split or
+ * a path smuggled through.
+ */
+export function attachmentContentDisposition(filename: string): string {
+  const safe = sanitizeReceivedAttachmentFilename(filename);
+  return `attachment; filename="${asciiAttachmentFilename(safe)}"; filename*=UTF-8''${encodeRfc5987(safe)}`;
 }
 
 /** Human-readable size for the composer's attachment chip. */
