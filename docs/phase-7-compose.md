@@ -6,9 +6,11 @@ outgoing draft attachments (including OS drag-and-drop and clipboard files),
 pre-send confirmation checks, idempotent send with a client key and an explicit
 unknown-outcome guard, reader reply/reply-all/forward buttons, sanitized
 multipart MIME and provider delivery for Gmail, Microsoft Graph and IMAP+SMTP
-are implemented. Received-attachment viewing, inline images, the background
-Outbox, edit-as-new, a manual address book, bulk send and scheduled send remain
-deferred.
+are implemented. The composer can also **Send later**: it saves the draft,
+queues it with a server-resolved wall time and hides it from Drafts until the
+Phase 8 dispatcher handles it. Received-attachment viewing, inline images, the
+background Outbox, edit-as-new, a manual address book, bulk send and the
+scheduled list/actions remain deferred.
 
 ## Composer workspace
 
@@ -450,6 +452,9 @@ the route's auth, origin, UUID and status contract.
   receipts are implemented in `docs/phase-7-idempotency.md`, but there is no
   background retry queue, no exactly-once claim and no manual “I checked Sent,
   allow a resend” control.
+- **Scheduled list and actions.** The composer's Send later creation flow is
+  implemented in `docs/phase-8-scheduled-send.md`; `/scheduled`, reschedule,
+  cancel and send-now remain deferred.
 - **Edit-as-new.** Replying and forwarding are implemented; editing a sent
   message into a new draft is not.
 - **Provider Drafts-folder sync.** Drafts are local; `provider_draft_id` is

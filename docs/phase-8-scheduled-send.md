@@ -1,10 +1,11 @@
 # Phase 8 — Scheduled-send dispatcher foundation
 
-Status: the queue consumer is implemented. A row already in `scheduled_emails`
-can be claimed, sent through the existing idempotent `sendDraft` pipeline, and
-marked sent, retried or dead-lettered. This slice deliberately contains **no
-composer UI, no schedule route and no scheduled list**; tests enqueue directly.
-Those surfaces are the next slice.
+Status: the queue consumer and the composer's **Send later** creation flow are
+implemented. A saved draft can be queued from the composer with a strict
+wall-clock date/time and IANA zone, the server resolves the instant and bounds
+it to the next year, and an actively queued draft disappears from the Drafts
+list. Sending, retries and dead-lettering still happen only in the dispatcher.
+There is **no scheduled list and no edit/reschedule/cancel/send-now UI** yet.
 
 ## Scope
 
@@ -19,12 +20,17 @@ Implemented:
   retry/dead-letter classification, a wall-clock budget and safe counts.
 - `POST`/`GET /api/cron/send` with constant-time bearer auth and no-store
   responses.
+- `POST /api/mail/drafts/[draftId]/schedule` for creating one schedule from a
+  saved draft, with server-side wall-clock resolution and future bounds.
+- The composer **Send later** dialog, presets, time-zone selection and a
+  seconds-free confirmation toast.
+- Drafts-list hiding for drafts in `scheduled` or `sending` state.
 - Unit coverage against PGlite, including concurrent claims and a reclaimed
   lease replay.
 
-Not implemented: the "Send later" split button, `/scheduled`, edit/reschedule/
-cancel/send-now actions, drip batches, per-account quotas and pacing, time-zone
-selection UI, notifications and an outbox entry. See **Deferred**.
+Not implemented: the `/scheduled` list, edit/reschedule/cancel/send-now
+actions, drip batches, per-account quotas and pacing, notifications and an
+outbox entry. See **Deferred**.
 
 ## Schema
 
@@ -73,19 +79,98 @@ The insert still uses `ON CONFLICT DO NOTHING` on `idempotency_key` and then
 returns the existing row. A repeated enqueue therefore returns the original
 schedule instead of creating a second send.
 
-### Future creation API (not built here)
+### Creation API
 
-The composer slice will expose something equivalent to:
+`POST /api/mail/drafts/[draftId]/schedule`
 
-```http
-POST /api/mail/scheduled
-{ "draftId": "<uuid>", "draftVersion": 4, "sendAtUtc": "...", "timeZone": "Europe/London", "localSendTime": "2026-11-17T09:00:00", "idempotencyKey": "<uuid>" }
+```json
+{
+  "version": 4,
+  "idempotencyKey": "<uuid>",
+  "timeZone": "Asia/Karachi",
+  "localDate": "2026-03-10",
+  "localTime": "17:30"
+}
 ```
 
-The route must resolve the account from the draft (not from the client), verify
-ownership, reject a past instant, validate the IANA zone with
-`src/lib/datetime/timezone.ts`, and pass the version the owner confirmed. No
-current caller may create rows from a request body.
+The route uses the same hardening as the send route: same-origin check, owner
+authentication, UUID validation, a strict JSON body of at most 4 KB, and
+`cache-control: no-store`, `nosniff`, `DENY` framing, a deny-all CSP and
+`referrer-policy: no-referrer`.
+
+The request carries wall-clock fields, never an instant. The server:
+
+1. validates `timeZone` with `isSupportedTimeZone`;
+2. parses `YYYY-MM-DD` and `HH:mm` exactly and rejects impossible calendar
+   dates (`2026-02-30`, `2025-02-29`);
+3. resolves the instant with `zonedTimeToUtc`;
+4. requires the instant to be at least **1 minute** and at most **366 days**
+   ahead of the server's clock;
+5. loads the draft, requires `draft.version` to match, and loads its account;
+6. rejects a missing or disconnected account (`account-unavailable`);
+7. enqueues in one transaction with `enqueueScheduledEmail`, reusing the
+   client's idempotency key. The draft content is not modified or deleted.
+
+Success returns only the queue row id and instant; addresses, subject, body
+and provider data are never in the response:
+
+```json
+{ "ok": true, "scheduledEmailId": "<uuid>", "sendAtUtc": "2026-03-10T12:30:00.000Z" }
+```
+
+`sendAtUtc` exists for the composer's seconds-free toast. Failure uses a stable
+code:
+
+| Code                  | HTTP | Meaning                                                           |
+| --------------------- | ---- | ----------------------------------------------------------------- |
+| `invalid`             | 422  | Bad body, zone, calendar date, or outside the time bound          |
+| `not-found`           | 404  | Draft missing or malformed draft id                               |
+| `conflict`            | 409  | Version changed, active schedule exists, or key belongs elsewhere |
+| `account-unavailable` | 409  | Account missing or disconnected                                   |
+| `unauthorized`        | 401  | No owner session                                                  |
+
+The idempotency check runs before the version check: a retry after a lost
+response returns the original row even if the draft was autosaved since. A
+different key while the draft already has a `scheduled` or `sending` row is
+rejected with `conflict`, so a direct API call cannot queue a second copy.
+
+### DST and wall-clock policy
+
+`src/lib/mail/schedule.ts` documents and enforces the same policy as the
+shared `zonedTimeToUtc` helper:
+
+- a normal wall time resolves to its single instant;
+- a fall-back overlap resolves to the **earlier** occurrence;
+- a spring-forward gap resolves **forward** to the first valid instant.
+
+The queue stores the IANA zone and `localSendTime` as the naive wall-clock
+timestamp, so a future scheduled list can display what the owner chose even if
+the zone's rules change. The dispatcher always uses `sendAtUtc`.
+
+### Hidden active drafts
+
+`listDrafts` excludes any draft with a `scheduled_emails` row in `scheduled`
+or `sending` state. This uses `NOT EXISTS` per draft; no draft column was
+added. A `failed` or `cancelled` row makes the draft visible again so the
+owner can fix and resend it. A successful send deletes the draft, so the queue
+row's `ON DELETE SET NULL` leaves nothing to show either way.
+
+### Composer flow
+
+**Send later** sits beside **Send**. The dialog uses the existing
+`DateTimePicker` (which embeds `TimezoneSelect`) with **Later today**,
+**Tomorrow morning** and **Next Monday** presets, plus a seconds-free summary
+of the resolved instant in the selected zone. `minDate`, `maxDate` and `now`
+come from the owner profile's zone and a snapshot of the open time.
+
+Confirming saves the draft through the same `saveNow` gate as Send, generates
+one idempotency key for the scheduling intent, posts the strict wall-clock
+body, closes the composer window **without discarding the draft**, and shows
+`Scheduled for <time>`. The draft disappears from Drafts because of the list
+rule above and remains on the server for the dispatcher. Network failures keep
+the key so a retry cannot queue a second send; stable errors use safe copy and
+never expose the request body or provider text. `Cmd/Ctrl+Enter` sends now; it
+never opens or confirms the scheduling flow.
 
 ## State machine
 
@@ -273,22 +358,38 @@ that need the owner to inspect the draft or account.
 secret, missing/malformed/wrong secrets, browser-initiated rejection, the
 no-store header and the bodyless `401`/`500` responses.
 
+`tests/unit/schedule.test.ts` covers strict body parsing, real-calendar-date
+rejection, zone validation, the 1-minute and 366-day bounds, and DST gap/
+overlap resolution across five zones.
+
+`tests/unit/schedule-route.test.ts` covers auth, origin, UUID, the strict 4 KB
+body, hardening headers, stable status mapping and the absence of addresses or
+wall-clock fields in failures.
+
+`tests/unit/schedule-service.test.ts` covers queue creation, unchanged draft
+content/version, idempotent repeat (including after an edit), version conflict,
+missing draft, disconnected account, invalid bounds, and the Drafts list hiding
+rules for `scheduled`/`sending` versus `failed`/`cancelled`.
+
+`tests/unit/schedule-integration.test.ts` schedules through the service, asserts
+the draft is hidden and the dispatcher sends and deletes it, and asserts a
+dead-lettered row makes the draft visible again.
+
 `tests/unit/repositories.test.ts` covers the new enqueue fields and the
 backoff-aware claim, and `tests/unit/migrations.test.ts` asserts the partial due
 index still exists.
 
 ## Deferred
 
-- **Composer "Send later" UI and creation route.** Presets, custom picker, zone
-  selector, DST gap/fold preview and blocking past times.
 - **Scheduled list (`/scheduled`).** Skeletons, countdown, grouping, calendar
   strip and per-row actions: edit, reschedule, send now, cancel, duplicate.
 - **Drip scheduling and batches.** Batch pacing, reorder, pause/resume/cancel,
   overdue re-pacing and the 30-email worked example.
 - **Per-account quotas and pacing.** `account_send_quota` exists but is not read
   or updated by this dispatcher.
-- **Time-zone UI and settings.** The queue stores the zone and local wall time;
-  no owner-facing zone picker or browser-zone mismatch prompt exists yet.
+- **Timezone settings for scheduling.** The creation dialog uses the owner
+  profile zone and the picker's selector, but there is no dedicated scheduling
+  settings page or browser-zone mismatch prompt.
 - **Backoff jitter and account pause semantics.** `account-needs-reauth`
   dead-letters today instead of pausing the account's other rows.
 - **Notifications and the Outbox entry.** Failed rows are visible only by
