@@ -1,10 +1,17 @@
 import "server-only";
 
-import { MailSendProviderError } from "@/lib/mail/send";
+import { MailSendProviderError, MailSendValidationError } from "@/lib/mail/send";
 import { SyncProviderError } from "@/lib/mail/sync";
-import type { OutboundMessage, OutboundRecipient } from "./message";
+import type { OutboundAttachment, OutboundMessage, OutboundRecipient } from "./message";
 
 const GRAPH_SEND_URL = "https://graph.microsoft.com/v1.0/me/sendMail";
+
+/**
+ * Graph's JSON `sendMail` accepts a small message envelope. Attachments are
+ * base64-inflated, so a draft that is fine for SMTP/Gmail can still exceed the
+ * JSON request limit. Fail with a validation error instead of a provider 413.
+ */
+export const MAX_GRAPH_JSON_BYTES = 3 * 1024 * 1024;
 
 export interface GraphSendOptions {
   fetchImpl?: typeof fetch;
@@ -28,6 +35,20 @@ function graphRecipients(
   recipients: readonly OutboundRecipient[],
 ): { emailAddress: GraphEmailAddress }[] {
   return recipients.map(graphAddress);
+}
+
+function graphAttachments(attachments: readonly OutboundAttachment[]): {
+  "@odata.type": string;
+  name: string;
+  contentType: string;
+  contentBytes: string;
+}[] {
+  return attachments.map((attachment) => ({
+    "@odata.type": "#microsoft.graph.fileAttachment",
+    name: attachment.filename,
+    contentType: attachment.mimeType,
+    contentBytes: attachment.content.toString("base64"),
+  }));
 }
 
 function graphStatusError(status: number): never {
@@ -72,7 +93,22 @@ export function buildGraphSendPayload(message: OutboundMessage): Record<string, 
     headers.push({ name: "References", value: message.references.join(" ") });
   }
 
-  return {
+  // Reject before building megabytes of base64 when the raw attachment bytes
+  // already cannot fit once encoded. Base64 is 4 bytes per 3 input bytes; the
+  // margin leaves room for the JSON envelope and body.
+  const attachmentBytes = message.attachments.reduce(
+    (total, attachment) => total + attachment.content.length,
+    0,
+  );
+  const estimatedBase64Bytes = Math.ceil(attachmentBytes / 3) * 4;
+  if (estimatedBase64Bytes > MAX_GRAPH_JSON_BYTES - 64 * 1024) {
+    throw new MailSendValidationError(
+      "Attachments are too large for Microsoft Graph. Remove some files or send through another account.",
+      "attachments",
+    );
+  }
+
+  const payload: Record<string, unknown> = {
     message: {
       subject: message.subject,
       body: message.html
@@ -82,10 +118,21 @@ export function buildGraphSendPayload(message: OutboundMessage): Record<string, 
       toRecipients: graphRecipients(message.to),
       ccRecipients: graphRecipients(message.cc),
       bccRecipients: graphRecipients(message.bcc),
+      ...(message.attachments.length > 0
+        ? { attachments: graphAttachments(message.attachments) }
+        : {}),
       ...(headers.length > 0 ? { internetMessageHeaders: headers } : {}),
     },
     saveToSentItems: true,
   };
+
+  if (Buffer.byteLength(JSON.stringify(payload), "utf8") > MAX_GRAPH_JSON_BYTES) {
+    throw new MailSendValidationError(
+      "Attachments are too large for Microsoft Graph. Remove some files or send through another account.",
+      "attachments",
+    );
+  }
+  return payload;
 }
 
 /** Sends one already-validated message through Microsoft Graph. */

@@ -6,6 +6,13 @@ import MailComposer from "nodemailer/lib/mail-composer";
 import { z } from "zod";
 
 import {
+  MAX_ATTACHMENT_BYTES,
+  MAX_DRAFT_ATTACHMENTS,
+  MAX_DRAFT_ATTACHMENT_BYTES,
+  normalizeAttachmentMimeType,
+  sanitizeAttachmentFilename,
+} from "@/lib/mail/attachments";
+import {
   MAX_DRAFT_SUBJECT_CHARS,
   MAX_RECIPIENT_NAME_CHARS,
   hasHeaderControlChars,
@@ -18,6 +25,13 @@ export interface OutboundRecipient {
   name: string | null;
 }
 
+/** Decrypted file bytes ready for MIME or Graph construction. */
+export interface OutboundAttachment {
+  filename: string;
+  mimeType: string;
+  content: Buffer;
+}
+
 export interface BuildOutboundMessageInput {
   from: OutboundRecipient;
   to: readonly OutboundRecipient[];
@@ -28,6 +42,7 @@ export interface BuildOutboundMessageInput {
   bodyText: string;
   inReplyTo: string | null;
   references: readonly string[];
+  attachments?: readonly OutboundAttachment[];
   now: Date;
 }
 
@@ -42,6 +57,7 @@ export interface OutboundMessage {
   messageId: string;
   inReplyTo: string | null;
   references: string[];
+  attachments: OutboundAttachment[];
   /** RFC 5322 bytes produced by nodemailer's MailComposer. */
   raw: Buffer;
   /** SMTP envelope; Bcc stays here and never in the visible headers. */
@@ -169,6 +185,34 @@ function replyValues(
   return { inReplyTo: threadParent, references: result };
 }
 
+function prepareAttachments(attachments: readonly OutboundAttachment[]): OutboundAttachment[] {
+  if (attachments.length > MAX_DRAFT_ATTACHMENTS) {
+    throw new MailSendValidationError("Too many attachments.", "attachments");
+  }
+
+  let totalBytes = 0;
+  const result: OutboundAttachment[] = [];
+  for (const attachment of attachments) {
+    const filename = sanitizeAttachmentFilename(attachment.filename);
+    if (!filename) {
+      throw new MailSendValidationError("An attachment name is not valid.", "attachments");
+    }
+    if (attachment.content.length === 0 || attachment.content.length > MAX_ATTACHMENT_BYTES) {
+      throw new MailSendValidationError("An attachment size is not valid.", "attachments");
+    }
+    totalBytes += attachment.content.length;
+    result.push({
+      filename,
+      mimeType: normalizeAttachmentMimeType(attachment.mimeType),
+      content: attachment.content,
+    });
+  }
+  if (totalBytes > MAX_DRAFT_ATTACHMENT_BYTES) {
+    throw new MailSendValidationError("Attachments are too large.", "attachments");
+  }
+  return result;
+}
+
 function buildBody(bodyHtml: string, bodyText: string): { html: string | null; text: string } {
   const html = sanitizeOutboundHtml(bodyHtml);
   let text = bodyText.trim().length > 0 ? bodyText : "";
@@ -206,6 +250,7 @@ export async function buildOutboundMessage(
   const subject = safeSubject(input.subject);
   const { inReplyTo, references } = replyValues(input.inReplyTo, input.references);
   const body = buildBody(input.bodyHtml, input.bodyText);
+  const attachments = prepareAttachments(input.attachments ?? []);
   const messageId = generateMessageId(from.address);
   const envelopeRecipients = [...to, ...cc, ...bcc].map((recipient) => recipient.address);
 
@@ -230,6 +275,16 @@ export async function buildOutboundMessage(
     date: input.now,
     ...(inReplyTo ? { inReplyTo } : {}),
     ...(references.length > 0 ? { references } : {}),
+    ...(attachments.length > 0
+      ? {
+          attachments: attachments.map((attachment) => ({
+            filename: attachment.filename,
+            content: attachment.content,
+            contentType: attachment.mimeType,
+            contentDisposition: "attachment" as const,
+          })),
+        }
+      : {}),
     envelope: { from: from.address, to: envelopeRecipients },
     disableFileAccess: true,
     disableUrlAccess: true,
@@ -251,6 +306,7 @@ export async function buildOutboundMessage(
     messageId,
     inReplyTo,
     references,
+    attachments,
     raw,
     envelope: { from: from.address, to: envelopeRecipients },
   };

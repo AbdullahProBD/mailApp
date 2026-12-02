@@ -134,6 +134,32 @@ export function decryptString(
 }
 
 /**
+ * Encrypts binary content by carrying it through the UTF-8 string envelope as
+ * base64. File bytes are never stored in plaintext.
+ */
+export function encryptBytes(
+  value: Buffer,
+  context: AadContext,
+  keyring: EncryptionKeyring = getKeyring(),
+): string {
+  return encryptString(value.toString("base64"), context, keyring);
+}
+
+/** Decrypts a value produced by `encryptBytes`, rejecting malformed base64. */
+export function decryptBytes(
+  payload: string,
+  context: AadContext,
+  keyring: EncryptionKeyring = getKeyring(),
+): Buffer {
+  const encoded = decryptString(payload, context, keyring);
+  const decoded = Buffer.from(encoded, "base64");
+  if (decoded.length === 0 || decoded.toString("base64") !== encoded) {
+    throw new CryptoError("Malformed encrypted payload");
+  }
+  return decoded;
+}
+
+/**
  * Re-encrypts a value with the active key.
  *
  * Decryption always runs first, so tampered rows fail the rotation job instead

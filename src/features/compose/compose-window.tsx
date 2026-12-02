@@ -1,6 +1,14 @@
 "use client";
 
-import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type KeyboardEvent,
+} from "react";
 
 import { Icon } from "@/components/icons/icon";
 import { Button } from "@/components/ui/button";
@@ -10,6 +18,7 @@ import { Popover } from "@/components/ui/popover";
 import { Select } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
 import { useToast } from "@/components/ui/toast";
+import { formatFileSize, type DraftAttachment } from "@/lib/mail/attachments";
 import {
   DRAFT_AUTOSAVE_DELAY_MS,
   DRAFT_RECOVERY_PREFIX,
@@ -54,10 +63,18 @@ const SEND_ERRORS: Record<string, string> = {
   "provider-timeout": "The mail provider took too long to respond. Try again.",
   "provider-rejected": "The mail provider rejected this message. Check the recipients.",
   "rate-limited": "Too many sends right now. Wait a moment and try again.",
-  invalid: "Check the recipients, subject and message body.",
+  invalid: "Check the recipients, subject, message body and attachments.",
   conflict: "This draft changed elsewhere. Resolve the conflict and try again.",
   "not-found": "This draft no longer exists.",
   "send-failed": "The message could not be sent. Your draft is still here.",
+};
+
+const ATTACHMENT_ERRORS: Record<string, string> = {
+  "too-large": "That file is too large. Attach up to 10 MB per file and 20 MB total.",
+  "too-many": "You can attach up to 8 files to one draft.",
+  invalid: "That file cannot be attached. Check the filename and try again.",
+  unauthorized: "Your session expired. Reload the page and try again.",
+  "not-found": "This draft no longer exists.",
 };
 
 function fieldsOf(draft: DraftRecord): DraftFields {
@@ -139,7 +156,11 @@ export function ComposeWindow({
   const [confirmNoSubject, setConfirmNoSubject] = useState(false);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [discarding, setDiscarding] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [removingAttachmentId, setRemovingAttachmentId] = useState<string | null>(null);
+  const [attachmentError, setAttachmentError] = useState<string | null>(null);
   const editorRef = useRef<ComposeEditorHandle>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const editSeqRef = useRef(0);
   const savePromiseRef = useRef<Promise<DraftRecord | null> | null>(null);
   const titleId = useId();
@@ -311,6 +332,75 @@ export function ComposeWindow({
         tone: "danger",
       });
       setDiscarding(false);
+    }
+  }
+
+  async function handleFiles(event: ChangeEvent<HTMLInputElement>): Promise<void> {
+    const files = Array.from(event.currentTarget.files ?? []);
+    event.currentTarget.value = "";
+    if (files.length === 0 || uploading) return;
+
+    setAttachmentError(null);
+    setUploading(true);
+    try {
+      for (const file of files) {
+        const form = new FormData();
+        form.append("file", file);
+        const response = await fetch(`/api/mail/drafts/${draft.id}/attachments`, {
+          method: "POST",
+          headers: { accept: "application/json" },
+          body: form,
+        });
+        const payload = (await response.json().catch(() => null)) as {
+          ok: boolean;
+          attachment?: DraftAttachment;
+          error?: string;
+        } | null;
+
+        if (!response.ok || !payload?.ok || !payload.attachment) {
+          const code = payload?.error ?? "invalid";
+          setAttachmentError(ATTACHMENT_ERRORS[code] ?? ATTACHMENT_ERRORS.invalid ?? null);
+          break;
+        }
+
+        const next = {
+          ...draftRef.current,
+          attachments: [...draftRef.current.attachments, payload.attachment],
+        };
+        draftRef.current = next;
+        setDraft(next);
+      }
+    } catch {
+      setAttachmentError("Could not upload that file. Check your connection and try again.");
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  async function removeAttachment(attachment: DraftAttachment): Promise<void> {
+    setAttachmentError(null);
+    setRemovingAttachmentId(attachment.id);
+    try {
+      const response = await fetch(`/api/mail/drafts/${draft.id}/attachments/${attachment.id}`, {
+        method: "DELETE",
+        headers: { accept: "application/json" },
+      });
+      if (!response.ok && response.status !== 404) {
+        setAttachmentError("Could not remove that attachment. Try again.");
+        return;
+      }
+      const next = {
+        ...draftRef.current,
+        attachments: draftRef.current.attachments.filter(
+          (candidate) => candidate.id !== attachment.id,
+        ),
+      };
+      draftRef.current = next;
+      setDraft(next);
+    } catch {
+      setAttachmentError("Could not remove that attachment. Try again.");
+    } finally {
+      setRemovingAttachmentId(null);
     }
   }
 
@@ -697,6 +787,39 @@ export function ComposeWindow({
           ) : null}
         </div>
 
+        {draft.attachments.length > 0 ? (
+          <ul aria-label="Attachments" className="space-y-1 border-b border-border px-5 py-2">
+            {draft.attachments.map((attachment) => (
+              <li
+                key={attachment.id}
+                className="flex items-center gap-2 rounded-md bg-surface-2 px-2 py-1.5 text-xs"
+              >
+                <Icon name="paperclip" size={13} className="shrink-0 text-muted-foreground" />
+                <span
+                  className="min-w-0 flex-1 truncate text-foreground"
+                  title={attachment.filename}
+                >
+                  {attachment.filename}
+                </span>
+                <span className="shrink-0 text-2xs tabular-nums text-muted-foreground">
+                  {formatFileSize(attachment.sizeBytes)}
+                </span>
+                <IconButton
+                  label={`Remove ${attachment.filename}`}
+                  size="sm"
+                  loading={removingAttachmentId === attachment.id}
+                  disabled={removingAttachmentId !== null}
+                  onClick={() => {
+                    void removeAttachment(attachment);
+                  }}
+                >
+                  <Icon name="x" size={13} />
+                </IconButton>
+              </li>
+            ))}
+          </ul>
+        ) : null}
+
         <ComposeEditor
           key={editorKey}
           ref={editorRef}
@@ -713,6 +836,15 @@ export function ComposeWindow({
           }}
         />
       </div>
+
+      {attachmentError ? (
+        <p
+          role="alert"
+          className="border-t border-danger/30 bg-danger-soft px-4 py-2 text-xs text-danger"
+        >
+          {attachmentError}
+        </p>
+      ) : null}
 
       {saveError ? (
         <p
@@ -743,6 +875,29 @@ export function ComposeWindow({
 
       <footer className="flex flex-wrap items-center gap-2 border-t border-border bg-surface-2 px-3 py-2">
         <div className="me-auto flex flex-wrap items-center gap-1">
+          <button
+            type="button"
+            disabled={uploading}
+            aria-busy={uploading || undefined}
+            onClick={() => {
+              fileInputRef.current?.click();
+            }}
+            className="inline-flex h-8 items-center gap-1 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-surface-3 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)] disabled:cursor-not-allowed disabled:opacity-55"
+          >
+            {uploading ? <Spinner className="size-3.5" /> : <Icon name="paperclip" size={14} />}
+            Attach files
+          </button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            aria-label="Choose files to attach"
+            className="sr-only"
+            onChange={(event) => {
+              void handleFiles(event);
+            }}
+          />
+
           <Popover
             trigger={
               <span className="inline-flex items-center gap-1 text-xs font-medium text-muted-foreground">
@@ -817,6 +972,7 @@ export function ComposeWindow({
           variant="primary"
           size="sm"
           loading={sending}
+          disabled={uploading || removingAttachmentId !== null}
           onClick={() => {
             void handleSend();
           }}

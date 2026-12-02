@@ -37,7 +37,7 @@ export type SendDraftResponse =
 export class MailSendValidationError extends Error {
   constructor(
     message: string,
-    readonly field: "sender" | "recipients" | "subject" | "reply",
+    readonly field: "sender" | "recipients" | "subject" | "reply" | "attachments",
   ) {
     super(message);
     this.name = "MailSendValidationError";
