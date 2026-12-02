@@ -7,6 +7,8 @@ import {
   useRef,
   useState,
   type ChangeEvent,
+  type ClipboardEvent,
+  type DragEvent,
   type KeyboardEvent,
 } from "react";
 
@@ -18,7 +20,7 @@ import { Popover } from "@/components/ui/popover";
 import { Select } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
 import { useToast } from "@/components/ui/toast";
-import { formatFileSize, type DraftAttachment } from "@/lib/mail/attachments";
+import { attachmentLimitError, formatFileSize, type DraftAttachment } from "@/lib/mail/attachments";
 import {
   DRAFT_AUTOSAVE_DELAY_MS,
   DRAFT_RECOVERY_PREFIX,
@@ -30,6 +32,7 @@ import {
   type DraftRecord,
 } from "@/lib/mail/compose";
 import { isDefinitiveSendFailure } from "@/lib/mail/send";
+import { checkSend, LARGE_RECIPIENT_THRESHOLD, type SendWarningKey } from "@/lib/mail/send-checks";
 import { cn } from "@/lib/utils/cn";
 import { ComposeEditor, type ComposeEditorHandle } from "./compose-editor";
 import { RecipientField } from "./compose-recipient-field";
@@ -78,6 +81,16 @@ const ATTACHMENT_ERRORS: Record<string, string> = {
   invalid: "That file cannot be attached. Check the filename and try again.",
   unauthorized: "Your session expired. Reload the page and try again.",
   "not-found": "This draft no longer exists.",
+};
+
+const SEND_WARNING_COPY: Record<SendWarningKey, string> = {
+  "missing-subject": "This message has no subject line.",
+  "attachment-mentioned":
+    "The message mentions an attachment, but no file is attached. Attach the file or remove the mention.",
+  "empty-body": "The message body is empty.",
+  "large-recipient-list": `This message goes to more than ${String(
+    LARGE_RECIPIENT_THRESHOLD,
+  )} recipients. Check that everyone should receive it.`,
 };
 
 function fieldsOf(draft: DraftRecord): DraftFields {
@@ -156,15 +169,19 @@ export function ComposeWindow({
   const [fullscreen, setFullscreen] = useState(false);
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
-  const [confirmNoSubject, setConfirmNoSubject] = useState(false);
+  const [pendingWarnings, setPendingWarnings] = useState<SendWarningKey[] | null>(null);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [discarding, setDiscarding] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [removingAttachmentId, setRemovingAttachmentId] = useState<string | null>(null);
   const [attachmentError, setAttachmentError] = useState<string | null>(null);
+  const [dragActive, setDragActive] = useState(false);
   const editorRef = useRef<ComposeEditorHandle>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const sendKeyRef = useRef<string | null>(null);
+  const sendApprovedRef = useRef(false);
+  const uploadingRef = useRef(false);
+  const dragDepthRef = useRef(0);
   const editSeqRef = useRef(0);
   const savePromiseRef = useRef<Promise<DraftRecord | null> | null>(null);
   const titleId = useId();
@@ -192,6 +209,7 @@ export function ComposeWindow({
 
   const applyFields = useCallback((fields: DraftFields, version?: number) => {
     editSeqRef.current += 1;
+    sendApprovedRef.current = false;
     const next: DraftRecord = {
       ...draftRef.current,
       ...fields,
@@ -296,6 +314,7 @@ export function ComposeWindow({
       const next = { ...draftRef.current, ...patch };
       draftRef.current = next;
       editSeqRef.current += 1;
+      sendApprovedRef.current = false;
       setDraft(next);
       if (status !== "conflict") setStatus("dirty");
       setSaveError(null);
@@ -339,18 +358,40 @@ export function ComposeWindow({
     }
   }
 
-  async function handleFiles(event: ChangeEvent<HTMLInputElement>): Promise<void> {
-    const files = Array.from(event.currentTarget.files ?? []);
-    event.currentTarget.value = "";
-    if (files.length === 0 || uploading) return;
+  function attachmentsBusy(): boolean {
+    return uploadingRef.current || uploading || sending || removingAttachmentId !== null;
+  }
 
+  /**
+   * The single upload path for the file input, OS drag-and-drop and clipboard
+   * files. Uploads stay sequential so the server's per-draft lock is not
+   * contended and the first safe error stops the batch.
+   */
+  async function uploadFiles(files: readonly File[]): Promise<void> {
+    if (files.length === 0 || attachmentsBusy()) return;
+
+    const existing = draftRef.current.attachments;
+    const limit = attachmentLimitError(
+      files.map((file) => file.size),
+      {
+        count: existing.length,
+        totalBytes: existing.reduce((total, attachment) => total + attachment.sizeBytes, 0),
+      },
+    );
+    if (limit) {
+      setAttachmentError(ATTACHMENT_ERRORS[limit] ?? ATTACHMENT_ERRORS.invalid ?? null);
+      return;
+    }
+
+    uploadingRef.current = true;
+    sendApprovedRef.current = false;
     setAttachmentError(null);
     setUploading(true);
     try {
       for (const file of files) {
         const form = new FormData();
         form.append("file", file);
-        const response = await fetch(`/api/mail/drafts/${draft.id}/attachments`, {
+        const response = await fetch(`/api/mail/drafts/${draftRef.current.id}/attachments`, {
           method: "POST",
           headers: { accept: "application/json" },
           body: form,
@@ -377,8 +418,76 @@ export function ComposeWindow({
     } catch {
       setAttachmentError("Could not upload that file. Check your connection and try again.");
     } finally {
+      uploadingRef.current = false;
       setUploading(false);
     }
+  }
+
+  async function handleFileInput(event: ChangeEvent<HTMLInputElement>): Promise<void> {
+    const files = Array.from(event.currentTarget.files ?? []);
+    event.currentTarget.value = "";
+    await uploadFiles(files);
+  }
+
+  function hasFileDrag(dataTransfer: DataTransfer | null): boolean {
+    if (!dataTransfer) return false;
+    return dataTransfer.types.includes("Files") || dataTransfer.files.length > 0;
+  }
+
+  function resetDrag(): void {
+    dragDepthRef.current = 0;
+    setDragActive(false);
+  }
+
+  function onDragEnter(event: DragEvent<HTMLDivElement>): void {
+    if (!hasFileDrag(event.dataTransfer)) return;
+    event.preventDefault();
+    // Count enter/leave pairs so moving across child elements does not flicker.
+    dragDepthRef.current += 1;
+    setDragActive(true);
+  }
+
+  function onDragOver(event: DragEvent<HTMLDivElement>): void {
+    if (!hasFileDrag(event.dataTransfer)) return;
+    // Without this the browser navigates to the dropped file.
+    event.preventDefault();
+    event.dataTransfer.dropEffect = attachmentsBusy() ? "none" : "copy";
+  }
+
+  function onDragLeave(): void {
+    if (dragDepthRef.current === 0) return;
+    dragDepthRef.current -= 1;
+    if (dragDepthRef.current === 0) setDragActive(false);
+  }
+
+  function onDrop(event: DragEvent<HTMLDivElement>): void {
+    if (!hasFileDrag(event.dataTransfer)) return;
+    event.preventDefault();
+    resetDrag();
+    if (attachmentsBusy()) return;
+    void uploadFiles(Array.from(event.dataTransfer.files));
+  }
+
+  function clipboardFiles(dataTransfer: DataTransfer | null): File[] {
+    if (!dataTransfer) return [];
+    if (dataTransfer.files.length > 0) return Array.from(dataTransfer.files);
+    const files: File[] = [];
+    for (const item of Array.from(dataTransfer.items)) {
+      if (item.kind !== "file") continue;
+      const file = item.getAsFile();
+      if (file) files.push(file);
+    }
+    return files;
+  }
+
+  function onPasteCapture(event: ClipboardEvent<HTMLDivElement>): void {
+    // Only file-bearing pastes are intercepted; text paste still reaches TipTap.
+    const files = clipboardFiles(event.clipboardData);
+    if (files.length === 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (attachmentsBusy()) return;
+    void uploadFiles(files);
   }
 
   async function removeAttachment(attachment: DraftAttachment): Promise<void> {
@@ -401,6 +510,7 @@ export function ComposeWindow({
       };
       draftRef.current = next;
       setDraft(next);
+      sendApprovedRef.current = false;
     } catch {
       setAttachmentError("Could not remove that attachment. Try again.");
     } finally {
@@ -408,22 +518,31 @@ export function ComposeWindow({
     }
   }
 
-  function recipientCount(): number {
-    return draft.to.length + draft.cc.length + draft.bcc.length;
-  }
-
-  async function handleSend(skipSubjectCheck = false): Promise<void> {
+  async function handleSend(): Promise<void> {
     if (sending) return;
     setSendError(null);
-    if (recipientCount() === 0) {
-      setSendError("Add at least one recipient before sending.");
+    const checks = checkSend({
+      subject: draftRef.current.subject,
+      bodyHtml: draftRef.current.bodyHtml,
+      bodyText: draftRef.current.bodyText,
+      to: draftRef.current.to,
+      cc: draftRef.current.cc,
+      bcc: draftRef.current.bcc,
+      attachmentCount: draftRef.current.attachments.length,
+    });
+    if (checks.hardError) {
+      setSendError(SEND_ERRORS[checks.hardError] ?? "Add at least one recipient before sending.");
       return;
     }
-    if (!skipSubjectCheck && !draftRef.current.subject.trim()) {
-      setConfirmNoSubject(true);
+    if (checks.warnings.length > 0 && !sendApprovedRef.current) {
+      setPendingWarnings(checks.warnings);
       return;
     }
-    setConfirmNoSubject(false);
+    setPendingWarnings(null);
+    // The owner has seen every warning for this exact content. A failed send
+    // may be retried with the same key without prompting again; any edit or
+    // attachment change clears this approval.
+    sendApprovedRef.current = true;
     setSending(true);
     try {
       if (status === "conflict") {
@@ -468,6 +587,7 @@ export function ComposeWindow({
         return;
       }
       sendKeyRef.current = null;
+      sendApprovedRef.current = false;
       clearRecovery(draft.id);
       toast({
         title: "Message sent",
@@ -554,6 +674,11 @@ export function ComposeWindow({
       aria-labelledby={titleId}
       onFocus={onActivate}
       onKeyDown={onKeyDown}
+      onDragEnter={onDragEnter}
+      onDragOver={onDragOver}
+      onDragLeave={onDragLeave}
+      onDrop={onDrop}
+      onPasteCapture={onPasteCapture}
       className={cn(
         "pointer-events-auto flex flex-col overflow-hidden border border-border bg-surface text-foreground shadow-xl",
         "animate-[dialog-in_var(--motion-base)_var(--ease-out)]",
@@ -563,6 +688,18 @@ export function ComposeWindow({
         !active && "hidden",
       )}
     >
+      {dragActive && !uploading && !sending && removingAttachmentId === null ? (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 border-2 border-dashed border-accent bg-surface/95 px-6 text-center backdrop-blur-sm"
+        >
+          <Icon name="paperclip" size={30} className="text-accent" />
+          <p className="text-sm font-semibold text-foreground">Drop files to attach</p>
+          <p className="text-xs text-muted-foreground">
+            Up to 8 files, 10 MB each and 20 MB total.
+          </p>
+        </div>
+      ) : null}
       <header className="flex items-center gap-2 border-b border-border bg-surface-2 px-3 py-2">
         <span
           aria-hidden="true"
@@ -905,7 +1042,7 @@ export function ComposeWindow({
             aria-label="Choose files to attach"
             className="sr-only"
             onChange={(event) => {
-              void handleFiles(event);
+              void handleFileInput(event);
             }}
           />
 
@@ -994,24 +1131,28 @@ export function ComposeWindow({
       </footer>
 
       <Dialog
-        open={confirmNoSubject}
-        onOpenChange={setConfirmNoSubject}
-        title="Send without a subject?"
-        description="The recipient will see a message with no subject line."
+        open={pendingWarnings !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingWarnings(null);
+        }}
+        title="Review before sending"
+        description="Fix anything that looks wrong, or send the message anyway."
         footer={
           <>
             <Button
               variant="secondary"
               onClick={() => {
-                setConfirmNoSubject(false);
+                setPendingWarnings(null);
               }}
             >
-              Keep editing
+              Go back
             </Button>
             <Button
               variant="primary"
               onClick={() => {
-                void handleSend(true);
+                sendApprovedRef.current = true;
+                setPendingWarnings(null);
+                void handleSend();
               }}
             >
               Send anyway
@@ -1019,11 +1160,14 @@ export function ComposeWindow({
           </>
         }
       >
-        <p className="text-sm text-muted-foreground">
-          {draft.to.length > 0
-            ? `This will send to ${draft.to.map((recipient) => recipient.address).join(", ")}.`
-            : "Add a subject or send anyway."}
-        </p>
+        <ul aria-label="Send warnings" className="space-y-2">
+          {(pendingWarnings ?? []).map((warning) => (
+            <li key={warning} className="flex items-start gap-2">
+              <Icon name="alert-circle" size={15} className="mt-0.5 shrink-0 text-warning" />
+              <span className="text-sm text-foreground">{SEND_WARNING_COPY[warning]}</span>
+            </li>
+          ))}
+        </ul>
       </Dialog>
 
       <Dialog

@@ -2,7 +2,8 @@
 
 Status: the composer workspace, TipTap body, recipient tokens with suggestions
 from past correspondence, autosaved local drafts, templates, signatures,
-outgoing draft attachments, idempotent send with a client key and an explicit
+outgoing draft attachments (including OS drag-and-drop and clipboard files),
+pre-send confirmation checks, idempotent send with a client key and an explicit
 unknown-outcome guard, reader reply/reply-all/forward buttons, sanitized
 multipart MIME and provider delivery for Gmail, Microsoft Graph and IMAP+SMTP
 are implemented. Received-attachment viewing, inline images, the background
@@ -15,7 +16,8 @@ deferred.
   open at once; only one is expanded, the rest wait in a bottom-left dock.
 - The window floats at the bottom-right on desktop, covers the viewport on
   mobile, and has a full-screen mode. `Escape` minimises unless focus is in a
-  text field, and `Cmd/Ctrl+Enter` sends. `Cmd/Ctrl+S` saves immediately.
+  text field, and `Cmd/Ctrl+Enter` runs the pre-send checks and sends.
+  `Cmd/Ctrl+S` saves immediately.
 - A single-account installation starts a draft directly. With multiple
   accounts, Compose lists the sender accounts first; the From row can still
   switch to any send-as alias that belongs to the chosen account.
@@ -32,6 +34,29 @@ deferred.
   fill an empty subject.
 - The local Drafts view lists server-backed drafts above the provider's synced
   Drafts folder and opens them back into the composer.
+
+### Pre-send checks
+
+`src/lib/mail/send-checks.ts` owns the deterministic checks and returns typed
+warning keys; the composer owns all user-facing copy. The Send button and
+`Cmd/Ctrl+Enter` go through the same path. One **Review before sending** dialog
+lists every warning at once, with **Send anyway** and **Go back**:
+
+- missing subject;
+- the body mentions an attachment but the draft has no file attached. Whole
+  words such as `attach`, `attached`, `attachment`, `enclosed` and `enclosing`
+  are matched case-insensitively. Lines that start with `>` and HTML
+  `<blockquote>` regions (including nested quotes) are ignored, so a quoted
+  reply cannot trigger the warning;
+- the body is empty in both plain text and HTML (whitespace-only markup,
+  `<br>`-only blocks and `&nbsp;` count as empty; an image-only body does not);
+- more than 10 total To+Cc+Bcc recipients, which also covers a large reply-all.
+
+Recipient presence stays a hard error and never opens the confirmation dialog;
+the server's `recipients-required` response is unchanged. Confirming a warning
+applies to that exact content: any edit, attachment change or conflict reload
+re-arms the checks, while retrying the same failed send with an unchanged draft
+does not prompt a second time.
 
 ### Autosave and recovery
 
@@ -347,7 +372,16 @@ code is returned.
 
 `tests/app-visual/app.spec.ts` completes setup, seeds one sender, composes a
 draft with recipient tokens, formatting and body text, waits for Saved, opens
-it from the local Drafts view and reopens it after a cold reload.
+it from the local Drafts view and reopens it after a cold reload. It also drops
+a file onto the composer with a real `DataTransfer`, verifies the drop overlay
+and the uploaded chip, and exercises the combined attachment-confirmation
+dialog (warning, Go back, Send anyway without a second prompt) before the safe
+`SMTP` error path.
+
+`tests/unit/send-checks.test.ts` covers every pre-send warning, warning order,
+case-insensitive attachment words, quoted-line suppression, false positives such
+as `detached`/`unattached`, empty plain text and HTML, the >10 recipient
+threshold and the `recipients-required` hard error.
 
 `tests/unit/compose.test.ts` covers recipient parsing, valid/invalid pasted
 lists, cross-field de-duplication, aliases that belong to another account, the
@@ -425,7 +459,8 @@ the route's auth, origin, UUID and status contract.
   books are not built. See `docs/phase-7-contacts.md`.
 - **Bulk personalized send and drip scheduling.**
 - **Send quotas, per-account daily caps, emergency stop and send-level rate
-  limiting.** These belong to the Phase 7/8 send-safety work; the route has
-  auth, origin checks and a small body limit today.
+  limiting.** The composer's advisory pre-send confirmations are implemented,
+  but these enforced limits belong to the Phase 7/8 send-safety work; the route
+  has auth, origin checks and a small body limit today.
 - **Graph MIME send.** The JSON `sendMail` path is implemented as specified;
   MIME delivery for reliable standard-header threading is a later slice.
