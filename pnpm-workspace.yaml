@@ -17,6 +17,10 @@ minimumReleaseAgeExclude:
   - nodemailer@10.6.0
 
 overrides:
+  # GHSA-qxr8-q827-836c (glob `ignore` patterns bypass the braceExpandMax limit)
+  # is fixed in 14.0.6. Storybook's docgen plugin is build-time only, and the
+  # patched version is already used elsewhere in the tree (@sentry/bundler-plugins).
+  glob@>=13.0.5 <14.0.6: 14.0.6
   # GHSA-cf2h-pxjq-68xw (minimatch quadratic compile time) is fixed in 11.0.7.
   # 11.0.9 matches the version already used by ESLint; this is build-time only.
   minimatch@>=7.0.0 <11.0.7: 11.0.9
