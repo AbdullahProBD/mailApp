@@ -136,6 +136,8 @@ describe("pre-send checks", () => {
       { bodyText: "", bodyHtml: "<p><br></p><p>&nbsp;</p>" },
       { bodyText: "", bodyHtml: "<p>&#160;</p><p>&#xA0;</p>" },
       { bodyText: "", bodyHtml: "<!-- comment --><div>   </div>" },
+      { bodyText: "", bodyHtml: "<br/><br />" },
+      { bodyText: "", bodyHtml: "<p></p><!-- unterminated" },
     ]) {
       expect(warningsFor(empty)).toContain("empty-body");
     }

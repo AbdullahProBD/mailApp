@@ -72,13 +72,27 @@ function withoutBlockquotes(html: string): string {
   return result;
 }
 
-/** A conservative, dependency-free HTML-to-text pass used only for emptiness. */
-function htmlAnalysisText(html: string): string {
-  return html
-    .replace(/<!--[\s\S]*?-->/gu, "")
-    .replace(/<br\s*\/?>/giu, "\n")
-    .replace(/<\/(?:p|div|li|tr|h[1-6]|blockquote|pre|table|ul|ol)\s*>/giu, "\n")
-    .replace(/<[^>]*>/gu, " ")
+const BLOCK_TAGS = new Set([
+  "p",
+  "div",
+  "li",
+  "tr",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "blockquote",
+  "pre",
+  "table",
+  "ul",
+  "ol",
+]);
+
+/** Decodes the entity subset that can make an otherwise empty body non-empty. */
+function decodeHtmlEntities(text: string): string {
+  return text
     .replace(/&#(\d+);/gu, (_match, code: string) => {
       const value = Number(code);
       return Number.isSafeInteger(value) && value >= 0 && value <= 0x10ffff
@@ -98,6 +112,46 @@ function htmlAnalysisText(html: string): string {
     .replace(/&#39;|&apos;/giu, "'")
     .replace(/&amp;/giu, "&")
     .replace(/\u00a0/gu, " ");
+}
+
+/**
+ * A conservative, dependency-free HTML-to-text pass used only for checks. It
+ * walks tags instead of regex-stripping HTML, so comments and untrusted markup
+ * can never leak into the analysis text as content.
+ */
+function htmlAnalysisText(html: string): string {
+  let text = "";
+  let index = 0;
+  while (index < html.length) {
+    const open = html.indexOf("<", index);
+    if (open === -1) {
+      text += html.slice(index);
+      break;
+    }
+    text += html.slice(index, open);
+    if (html.startsWith("<!--", open)) {
+      const close = html.indexOf("-->", open + 4);
+      if (close === -1) break;
+      index = close + 3;
+      continue;
+    }
+    const close = html.indexOf(">", open + 1);
+    if (close === -1) {
+      text += html.slice(open);
+      break;
+    }
+    const tag = html
+      .slice(open + 1, close)
+      .trim()
+      .toLowerCase();
+    const closing = tag.startsWith("/");
+    const name = tag.replace(/^\//u, "").split(/[\s/]/u)[0] ?? "";
+    if (!closing && name === "br") text += "\n";
+    else if (closing && BLOCK_TAGS.has(name)) text += "\n";
+    else text += " ";
+    index = close + 1;
+  }
+  return decodeHtmlEntities(text);
 }
 
 function bodyAnalysisText(input: SendCheckInput): string {
