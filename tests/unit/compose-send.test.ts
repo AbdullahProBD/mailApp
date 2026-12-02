@@ -1,8 +1,11 @@
+import { randomUUID } from "node:crypto";
+
 import type { ImapFlow } from "imapflow";
 import { eq } from "drizzle-orm";
 import { simpleParser, type AddressObject } from "mailparser";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
+import { setDatabaseForTesting } from "@/lib/db/client";
 import { drafts, messages } from "@/lib/db/schema";
 import type { DraftFields } from "@/lib/mail/compose";
 import { MailSendValidationError, replyHeaders } from "@/lib/mail/send";
@@ -47,9 +50,11 @@ const emptyFields: DraftFields = {
 
 beforeAll(async () => {
   database = await createTestDatabase();
+  setDatabaseForTesting(database.db);
 });
 
 afterAll(async () => {
+  setDatabaseForTesting(null);
   await database.close();
 });
 
@@ -401,7 +406,7 @@ describe("send draft service", () => {
 
     const result = await sendDraft(
       draft.id,
-      { version: draft.version },
+      { version: draft.version, idempotencyKey: randomUUID() },
       { db: database.db, now, fetchImpl },
     );
 
@@ -445,7 +450,7 @@ describe("send draft service", () => {
 
     const result = await sendDraft(
       draft.id,
-      { version: draft.version },
+      { version: draft.version, idempotencyKey: randomUUID() },
       { db: database.db, now, fetchImpl },
     );
 
@@ -468,7 +473,7 @@ describe("send draft service", () => {
 
     const result = await sendDraft(
       draft.id,
-      { version: draft.version },
+      { version: draft.version, idempotencyKey: randomUUID() },
       { db: database.db, now, fetchImpl },
     );
 
@@ -487,7 +492,7 @@ describe("send draft service", () => {
 
     const result = await sendDraft(
       draft.id,
-      { version: draft.version },
+      { version: draft.version, idempotencyKey: randomUUID() },
       { db: database.db, now, fetchImpl },
     );
 
@@ -546,7 +551,7 @@ describe("send draft service", () => {
 
     const result = await sendDraft(
       draft.id,
-      { version: draft.version },
+      { version: draft.version, idempotencyKey: randomUUID() },
       { db: database.db, now, smtpTransportFactory: transportFactory, imapClientFactory },
     );
 
@@ -612,7 +617,7 @@ describe("send draft service", () => {
 
     const result = await sendDraft(
       draft.id,
-      { version: draft.version },
+      { version: draft.version, idempotencyKey: randomUUID() },
       {
         db: database.db,
         now,
@@ -636,7 +641,7 @@ describe("send draft service", () => {
 
     const result = await sendDraft(
       draft.id,
-      { version: draft.version },
+      { version: draft.version, idempotencyKey: randomUUID() },
       { db: database.db, now, fetchImpl },
     );
 
@@ -652,7 +657,7 @@ describe("send draft service", () => {
 
     const result = await sendDraft(
       draft.id,
-      { version: draft.version },
+      { version: draft.version, idempotencyKey: randomUUID() },
       { db: database.db, now, fetchImpl },
     );
 
@@ -672,7 +677,7 @@ describe("send draft service", () => {
 
     const result = await sendDraft(
       draft.id,
-      { version: draft.version - 1 },
+      { version: draft.version - 1, idempotencyKey: randomUUID() },
       { db: database.db, now, fetchImpl },
     );
 
@@ -685,7 +690,11 @@ describe("send draft service", () => {
     const account = await seedAccount("gmail", "gmail-no-recipient@example.com");
     const draft = await seedDraft(account.id, { to: [], cc: [], bcc: [] });
 
-    const result = await sendDraft(draft.id, { version: draft.version }, { db: database.db, now });
+    const result = await sendDraft(
+      draft.id,
+      { version: draft.version, idempotencyKey: randomUUID() },
+      { db: database.db, now },
+    );
 
     expect(result).toEqual({ ok: false, error: "recipients-required", status: 422 });
     expect(await getDraft(draft.id, database.db)).not.toBeNull();
@@ -703,7 +712,7 @@ describe("send draft service", () => {
 
     const result = await sendDraft(
       draft.id,
-      { version: draft.version },
+      { version: draft.version, idempotencyKey: randomUUID() },
       { db: database.db, now, fetchImpl },
     );
 
@@ -724,7 +733,7 @@ describe("send draft service", () => {
 
     const result = await sendDraft(
       draft.id,
-      { version: draft.version },
+      { version: draft.version, idempotencyKey: randomUUID() },
       { db: database.db, now, fetchImpl },
     );
 
@@ -750,7 +759,7 @@ describe("send draft service", () => {
 
     const result = await sendDraft(
       draft.id,
-      { version: draft.version },
+      { version: draft.version, idempotencyKey: randomUUID() },
       { db: database.db, now, smtpTransportFactory: transportFactory },
     );
 
@@ -769,7 +778,11 @@ describe("send draft service", () => {
     });
     const draft = await seedDraft(account.id);
 
-    const result = await sendDraft(draft.id, { version: draft.version }, { db: database.db, now });
+    const result = await sendDraft(
+      draft.id,
+      { version: draft.version, idempotencyKey: randomUUID() },
+      { db: database.db, now },
+    );
 
     expect(result).toEqual({ ok: false, error: "smtp-credentials-missing", status: 422 });
     expect(await getDraft(draft.id, database.db)).not.toBeNull();
@@ -783,7 +796,11 @@ describe("send draft service", () => {
       .set({ toAddresses: [{ address: "ada@example.com\r\nBcc: evil@example.com", name: null }] })
       .where(eq(drafts.id, draft.id));
 
-    const result = await sendDraft(draft.id, { version: draft.version }, { db: database.db, now });
+    const result = await sendDraft(
+      draft.id,
+      { version: draft.version, idempotencyKey: randomUUID() },
+      { db: database.db, now },
+    );
 
     expect(result).toEqual({ ok: false, error: "invalid", status: 422 });
     const rows = await database.db.select().from(drafts).where(eq(drafts.id, draft.id));
@@ -795,7 +812,11 @@ describe("send draft service", () => {
     const draft = await seedDraft(account.id, {
       subject: "Hello\r\nBcc: evil@example.com",
     });
-    const result = await sendDraft(draft.id, { version: draft.version }, { db: database.db, now });
+    const result = await sendDraft(
+      draft.id,
+      { version: draft.version, idempotencyKey: randomUUID() },
+      { db: database.db, now },
+    );
 
     expect(result).toEqual({ ok: false, error: "invalid", status: 422 });
     expect(JSON.stringify(result)).not.toContain("@");

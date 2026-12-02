@@ -8,6 +8,7 @@ import { z } from "zod";
 export const sendDraftSchema = z
   .object({
     version: z.int().min(1),
+    idempotencyKey: z.uuid(),
   })
   .strict();
 
@@ -26,9 +27,34 @@ export const MAIL_SEND_ERROR_CODES = [
   "provider-rejected",
   "send-failed",
   "rate-limited",
+  "send-in-progress",
+  "send-unknown",
 ] as const;
 
 export type MailSendErrorCode = (typeof MAIL_SEND_ERROR_CODES)[number];
+
+const DEFINITIVE_SEND_FAILURES: ReadonlySet<string> = new Set<MailSendErrorCode>([
+  "invalid",
+  "not-found",
+  "conflict",
+  "recipients-required",
+  "account-unavailable",
+  "account-needs-reauth",
+  "smtp-not-configured",
+  "smtp-credentials-missing",
+  "provider-auth",
+  "provider-rejected",
+  "rate-limited",
+]);
+
+/**
+ * True when a failure proves the provider did not accept the message, so the
+ * claim can be released and the same key may retry. Network, timeout and
+ * catch-all failures may have reached the provider and must stay unknown.
+ */
+export function isDefinitiveSendFailure(error: string): boolean {
+  return DEFINITIVE_SEND_FAILURES.has(error);
+}
 
 export type SendDraftResponse =
   { ok: true; messageId: string } | { ok: false; error: MailSendErrorCode };

@@ -106,8 +106,14 @@ describe("database migrations", () => {
       }
 
       for (const [table, tableColumns] of byTable) {
-        if (table === "message_labels" || table === "account_send_quota") {
-          // Composite primary keys by design: neither row has its own identity.
+        if (
+          table === "message_labels" ||
+          table === "account_send_quota" ||
+          table === "draft_send_claims" ||
+          table === "send_receipts"
+        ) {
+          // Composite/natural primary keys by design, or an append-only receipt
+          // that only needs created_at. None of these rows has its own id.
           continue;
         }
         expect(tableColumns.get("id"), `${table}.id should be uuid`).toBe("uuid");
@@ -174,6 +180,8 @@ describe("database migrations", () => {
         "scheduled_emails_due_idx",
         "sessions_token_hash_idx",
         "audit_log_created_idx",
+        "draft_send_claims_lease_idx",
+        "send_receipts_draft_idx",
       ]) {
         expect(names.has(expected), `missing index ${expected}`).toBe(true);
       }
