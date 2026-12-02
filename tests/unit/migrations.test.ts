@@ -180,6 +180,8 @@ describe("database migrations", () => {
         "attachments_message_provider_unique",
         "attachments_expires_idx",
         "scheduled_emails_due_idx",
+        "scheduled_emails_draft_idx",
+        "scheduled_emails_active_draft_unique",
         "sessions_token_hash_idx",
         "audit_log_created_idx",
         "draft_send_claims_lease_idx",

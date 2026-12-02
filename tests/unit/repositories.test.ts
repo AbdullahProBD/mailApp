@@ -688,10 +688,12 @@ describe("scheduled email repository", () => {
 
   it("claims due rows with skip-locked semantics and marks them sent", async () => {
     const accountId = await seedAccount();
-    const draftId = await seedDraft(accountId);
-    await enqueue(accountId, draftId, -2000, "due-key-0001");
-    await enqueue(accountId, draftId, -1000, "due-key-0002");
-    await enqueue(accountId, draftId, 600_000, "future-key-0001");
+    const firstDraftId = await seedDraft(accountId);
+    const secondDraftId = await seedDraft(accountId);
+    const futureDraftId = await seedDraft(accountId);
+    await enqueue(accountId, firstDraftId, -2000, "due-key-0001");
+    await enqueue(accountId, secondDraftId, -1000, "due-key-0002");
+    await enqueue(accountId, futureDraftId, 600_000, "future-key-0001");
 
     const claimed = await claimDueScheduledEmails(1, new Date(), 60, database.db);
     expect(claimed).toHaveLength(1);
@@ -725,13 +727,14 @@ describe("scheduled email repository", () => {
 
   it("reclaims expired leases and cancels scheduled rows", async () => {
     const accountId = await seedAccount();
-    const draftId = await seedDraft(accountId);
-    const leased = await enqueue(accountId, draftId, -1000, "lease-key-0001");
+    const leasedDraftId = await seedDraft(accountId);
+    const cancellableDraftId = await seedDraft(accountId);
+    const leased = await enqueue(accountId, leasedDraftId, -1000, "lease-key-0001");
     await claimDueScheduledEmails(1, new Date(), -10, database.db);
 
     expect(await reclaimExpiredLeases(new Date(), database.db)).toBeGreaterThanOrEqual(1);
 
-    const cancellable = await enqueue(accountId, draftId, 600_000, "cancel-key-0001");
+    const cancellable = await enqueue(accountId, cancellableDraftId, 600_000, "cancel-key-0001");
     expect(await cancelScheduledEmail(cancellable.id, database.db)).toBe(true);
     expect(await cancelScheduledEmail(cancellable.id, database.db)).toBe(false);
     expect(leased.id).not.toBe(cancellable.id);

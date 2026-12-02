@@ -58,6 +58,19 @@ It is the requested due-dispatch index with `next_attempt_at` included, so the
 claim can honour backoff without a heap fetch. A partial
 `scheduled_emails_draft_idx` keeps `ON DELETE SET NULL` from scanning the queue.
 
+Migration `0029_scheduled_active_draft_unique.sql` adds the creation-time
+guard the service cannot make race-free on its own:
+
+```sql
+CREATE UNIQUE INDEX scheduled_emails_active_draft_unique ON scheduled_emails (draft_id)
+  WHERE state IN ('scheduled', 'sending') AND draft_id IS NOT NULL;
+```
+
+Failed, cancelled, sent and detached rows are outside the predicate, so a
+draft can be fixed and rescheduled after a dead letter. The application check
+stays in place for a fast, clear `conflict`; the index is the final arbiter for
+two concurrent transactions.
+
 ## Enqueue contract
 
 `enqueueScheduledEmail` now requires:
@@ -106,9 +119,12 @@ The request carries wall-clock fields, never an instant. The server:
 3. resolves the instant with `zonedTimeToUtc`;
 4. requires the instant to be at least **1 minute** and at most **366 days**
    ahead of the server's clock;
-5. loads the draft, requires `draft.version` to match, and loads its account;
-6. rejects a missing or disconnected account (`account-unavailable`);
-7. enqueues in one transaction with `enqueueScheduledEmail`, reusing the
+5. loads the draft and requires `draft.version` to match;
+6. requires at least one To/Cc/Bcc recipient (`recipients-required`), because
+   an active scheduled draft is hidden and cannot be fixed before dispatch;
+7. loads its account and rejects a missing or disconnected account
+   (`account-unavailable`);
+8. enqueues in one transaction with `enqueueScheduledEmail`, reusing the
    client's idempotency key. The draft content is not modified or deleted.
 
 Success returns only the queue row id and instant; addresses, subject, body
@@ -126,6 +142,7 @@ code:
 | `invalid`             | 422  | Bad body, zone, calendar date, or outside the time bound          |
 | `not-found`           | 404  | Draft missing or malformed draft id                               |
 | `conflict`            | 409  | Version changed, active schedule exists, or key belongs elsewhere |
+| `recipients-required` | 422  | Draft has no To/Cc/Bcc recipient                                  |
 | `account-unavailable` | 409  | Account missing or disconnected                                   |
 | `unauthorized`        | 401  | No owner session                                                  |
 
@@ -133,6 +150,9 @@ The idempotency check runs before the version check: a retry after a lost
 response returns the original row even if the draft was autosaved since. A
 different key while the draft already has a `scheduled` or `sending` row is
 rejected with `conflict`, so a direct API call cannot queue a second copy.
+The partial unique index makes that true under concurrency too: if both
+transactions pass the application check, the loser's insert raises SQLSTATE
+`23505` and is mapped to the same safe `conflict` response instead of a 500.
 
 ### DST and wall-clock policy
 
@@ -331,7 +351,7 @@ the receipt prevents a duplicate delivery.
 
 ## Operations
 
-Apply migrations through `0028` before enabling the endpoint. Configure the
+Apply migrations through `0029` before enabling the endpoint. Configure the
 scheduler as described in `docs/ops/scheduler.md`. A missing or wrong
 `CRON_SECRET` yields `401`; growing `retried` with stable codes usually means
 provider throttling or an unreachable provider; growing `failed` identifies rows
@@ -368,8 +388,10 @@ wall-clock fields in failures.
 
 `tests/unit/schedule-service.test.ts` covers queue creation, unchanged draft
 content/version, idempotent repeat (including after an edit), version conflict,
-missing draft, disconnected account, invalid bounds, and the Drafts list hiding
-rules for `scheduled`/`sending` versus `failed`/`cancelled`.
+a pre-existing active row with a different key, the partial unique index,
+missing recipients, missing draft, disconnected account, invalid bounds, and
+the Drafts list hiding rules for `scheduled`/`sending` versus
+`failed`/`cancelled`.
 
 `tests/unit/schedule-integration.test.ts` schedules through the service, asserts
 the draft is hidden and the dispatcher sends and deletes it, and asserts a

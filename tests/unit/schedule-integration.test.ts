@@ -46,14 +46,14 @@ const emptyFields: DraftFields = {
   fromAliasId: null,
 };
 
-async function seedAccount(withTokens: boolean): Promise<string> {
+async function seedAccount(kind: "gmail" | "imap"): Promise<string> {
   const address = `${randomUUID()}@example.com`;
   const account = await createMailAccount(
     {
-      providerType: "gmail",
+      providerType: kind,
       address,
       displayName: "Scheduled integration",
-      ...(withTokens
+      ...(kind === "gmail"
         ? {
             oauthTokens: {
               accessToken: "access-token",
@@ -61,7 +61,7 @@ async function seedAccount(withTokens: boolean): Promise<string> {
               expiresAt: "2099-01-01T00:00:00.000Z",
             },
           }
-        : {}),
+        : { credentials: { user: address, password: "secret" } }),
     },
     database.db,
   );
@@ -114,7 +114,7 @@ async function readRow(id: string): Promise<typeof scheduledEmails.$inferSelect 
 
 describe("send later integration", () => {
   it("hides the scheduled draft, then the dispatcher sends it and deletes it", async () => {
-    const accountId = await seedAccount(true);
+    const accountId = await seedAccount("gmail");
     const draftId = await seedDraft(accountId, "ada@example.com");
 
     const created = await scheduleDraft(draftId, input(), { now: NOW, db: database.db });
@@ -141,8 +141,8 @@ describe("send later integration", () => {
   });
 
   it("makes the draft visible again when the dispatcher dead-letters it", async () => {
-    const accountId = await seedAccount(false);
-    const draftId = await seedDraft(accountId, null);
+    const accountId = await seedAccount("imap");
+    const draftId = await seedDraft(accountId, "ada@example.com");
 
     const created = await scheduleDraft(draftId, input(), { now: NOW, db: database.db });
     expect(created.ok).toBe(true);
@@ -163,7 +163,7 @@ describe("send later integration", () => {
 
     expect(await readRow(created.scheduledEmailId)).toMatchObject({
       state: "failed",
-      lastError: "recipients-required",
+      lastError: "smtp-not-configured",
       nextAttemptAt: null,
     });
     const drafts = await listDrafts({ accountId }, database.db);

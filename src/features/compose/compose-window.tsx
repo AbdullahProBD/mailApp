@@ -85,6 +85,7 @@ const SEND_LATER_ERRORS: Record<string, string> = {
   invalid: "Choose a time at least a minute from now, within the next year.",
   conflict: "This draft changed or is already scheduled. Resolve the conflict and try again.",
   "not-found": "This draft no longer exists.",
+  "recipients-required": "Add at least one recipient before sending.",
   "account-unavailable": "This account is no longer available for sending.",
   unauthorized: "Your session expired. Reload the page and try again.",
 };
@@ -93,6 +94,7 @@ const DEFINITIVE_SCHEDULE_ERRORS = new Set([
   "invalid",
   "conflict",
   "not-found",
+  "recipients-required",
   "account-unavailable",
   "unauthorized",
 ]);

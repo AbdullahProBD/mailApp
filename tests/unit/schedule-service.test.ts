@@ -61,13 +61,17 @@ async function seedAccount(address = `${randomUUID()}@example.com`): Promise<str
   return account.id;
 }
 
-async function seedDraft(accountId: string, subject = "Scheduled draft"): Promise<string> {
+async function seedDraft(
+  accountId: string,
+  subject = "Scheduled draft",
+  recipient: string | null = "ada@example.com",
+): Promise<string> {
   const created = await createDraftWithFields(
     {
       accountId,
       kind: "new",
       ...emptyFields,
-      to: [{ address: "ada@example.com", name: "Ada" }],
+      to: recipient ? [{ address: recipient, name: "Ada" }] : [],
       subject,
       bodyHtml: `<p>${subject}</p>`,
       bodyText: subject,
@@ -156,20 +160,65 @@ describe("schedule draft service", () => {
     expect(rows).toHaveLength(1);
   });
 
-  it("rejects a second active schedule for the same draft", async () => {
+  it("returns conflict when an active row already exists for a different key", async () => {
     const accountId = await seedAccount();
     const draftId = await seedDraft(accountId);
-    const first = await scheduleDraft(draftId, input(1), { now: NOW, db: database.db });
-    expect(first.ok).toBe(true);
+    // Simulate the winner of a race: the row is already committed and visible.
+    await enqueueScheduledEmail(
+      {
+        accountId,
+        draftId,
+        draftVersion: 1,
+        draftPayload: {},
+        sendAtUtc: new Date(NOW.getTime() + 3_600_000),
+        timeZone: "UTC",
+        localSendTime: new Date(NOW.getTime() + 3_600_000),
+        idempotencyKey: randomUUID(),
+      },
+      database.db,
+    );
 
-    const second = await scheduleDraft(draftId, input(1), { now: NOW, db: database.db });
-    expect(second).toEqual({ ok: false, error: "conflict", status: 409 });
+    const result = await scheduleDraft(draftId, input(1), { now: NOW, db: database.db });
+    expect(result).toEqual({ ok: false, error: "conflict", status: 409 });
 
     const rows = await database.db
       .select()
       .from(scheduledEmails)
       .where(eq(scheduledEmails.draftId, draftId));
     expect(rows).toHaveLength(1);
+  });
+
+  it("enforces one active row per draft in the database", async () => {
+    const accountId = await seedAccount();
+    const draftId = await seedDraft(accountId);
+    const active = {
+      accountId,
+      draftId,
+      draftVersion: 1,
+      draftPayload: {},
+      sendAtUtc: new Date(NOW.getTime() + 3_600_000),
+      timeZone: "UTC",
+      localSendTime: new Date(NOW.getTime() + 3_600_000),
+    };
+
+    await enqueueScheduledEmail({ ...active, idempotencyKey: randomUUID() }, database.db);
+    await expect(
+      enqueueScheduledEmail({ ...active, idempotencyKey: randomUUID() }, database.db),
+    ).rejects.toMatchObject({ cause: { code: "23505" } });
+  });
+
+  it("rejects a draft without any recipient", async () => {
+    const accountId = await seedAccount();
+    const draftId = await seedDraft(accountId, "No recipients", null);
+
+    const result = await scheduleDraft(draftId, input(1), { now: NOW, db: database.db });
+    expect(result).toEqual({ ok: false, error: "recipients-required", status: 422 });
+
+    const rows = await database.db
+      .select()
+      .from(scheduledEmails)
+      .where(eq(scheduledEmails.draftId, draftId));
+    expect(rows).toHaveLength(0);
   });
 
   it("rejects a stale draft version with conflict and queues nothing", async () => {

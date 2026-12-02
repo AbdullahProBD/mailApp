@@ -137,6 +137,7 @@ describe("schedule route", () => {
       ["invalid", 422],
       ["not-found", 404],
       ["conflict", 409],
+      ["recipients-required", 422],
       ["account-unavailable", 409],
     ] as const) {
       state.result = { ok: false, error, status };
