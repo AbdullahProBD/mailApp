@@ -1,11 +1,13 @@
 # Phase 8 — Scheduled-send dispatcher foundation
 
-Status: the queue consumer and the composer's **Send later** creation flow are
-implemented. A saved draft can be queued from the composer with a strict
-wall-clock date/time and IANA zone, the server resolves the instant and bounds
-it to the next year, and an actively queued draft disappears from the Drafts
-list. Sending, retries and dead-lettering still happen only in the dispatcher.
-There is **no scheduled list and no edit/reschedule/cancel/send-now UI** yet.
+Status: the queue consumer, the composer's **Send later** creation flow and the
+**Scheduled** list with cancel/send-now are implemented. A saved draft can be
+queued from the composer with a strict wall-clock date/time and IANA zone, the
+server resolves the instant and bounds it to the next year, and an actively
+queued draft disappears from the Drafts list. The owner can inspect active rows,
+cancel one (which returns its draft to Drafts) or make one due now for the next
+dispatcher tick. Editing/rescheduling, duplication, drip batches and calendar
+grouping are not implemented yet.
 
 ## Scope
 
@@ -24,13 +26,17 @@ Implemented:
   saved draft, with server-side wall-clock resolution and future bounds.
 - The composer **Send later** dialog, presets, time-zone selection and a
   seconds-free confirmation toast.
+- The `/scheduled` page with server-rendered active rows, skeletons, an empty
+  state and an error/retry state.
+- `GET /api/mail/scheduled` plus `POST .../[id]/cancel` and
+  `POST .../[id]/send-now`.
 - Drafts-list hiding for drafts in `scheduled` or `sending` state.
 - Unit coverage against PGlite, including concurrent claims and a reclaimed
   lease replay.
 
-Not implemented: the `/scheduled` list, edit/reschedule/cancel/send-now
-actions, drip batches, per-account quotas and pacing, notifications and an
-outbox entry. See **Deferred**.
+Not implemented: editing/rescheduling, duplication, drip batches, per-account
+quotas and pacing, calendar grouping, notifications and an outbox entry. See
+**Deferred**.
 
 ## Schema
 
@@ -192,6 +198,91 @@ the key so a retry cannot queue a second send; stable errors use safe copy and
 never expose the request body or provider text. `Cmd/Ctrl+Enter` sends now; it
 never opens or confirms the scheduling flow.
 
+## Scheduled list and controls
+
+The owner opens **Scheduled** from the inbox header or the folder rail. The page
+is server-rendered through the same owner guard as the inbox and lists the
+active queue rows without a client round-trip. A client component owns only the
+per-row actions, the countdown tick and the retry path.
+
+Each row shows the account colour and name, a To/Cc/Bcc recipient summary, the
+subject, the send time in the owner's profile zone, and a seconds-free countdown
+(`due now`, `in 4 min`, `in 1 hr 20 min`). A `sending` row also shows a
+**Sending** badge and disables both actions. The shared
+`formatDateTime`/`formatCountdown` helpers are the only formatters; nothing on
+this screen can emit seconds.
+
+The page has a skeleton while the initial list hydrates or a retry is in flight,
+an empty state titled **Nothing scheduled**, and an error state with **Try
+again**. **Send now** and **Cancel** are disabled while any action is in flight
+and carry row-specific accessible labels. Cancelling removes the row and shows
+a toast; no confirmation dialog is used because the transition is reversible by
+scheduling the reappeared draft again.
+
+### List API
+
+`GET /api/mail/scheduled`
+
+Owner auth only. At most 100 rows in `scheduled` or `sending` state, joined to
+the draft and account, ordered by `send_at_utc`, then `batch_position`, then id.
+The response deliberately narrows the queue row:
+
+```json
+{
+  "ok": true,
+  "items": [
+    {
+      "id": "<uuid>",
+      "state": "scheduled",
+      "sendAtUtc": "2026-03-10T12:30:00.000Z",
+      "timeZone": "Asia/Karachi",
+      "subject": "Quarterly update",
+      "recipients": ["ada@example.com"],
+      "accountName": "Scheduler",
+      "accountAddress": "scheduled@example.com",
+      "accountColor": "#16a34a"
+    }
+  ]
+}
+```
+
+`recipients` is the deduplicated union of To, Cc and Bcc addresses. There is no
+body, attachment metadata/bytes, draft payload or provider data in the response.
+Rows whose draft is missing (`draft_id IS NULL` after `ON DELETE SET NULL`) are
+**omitted** from the list: there is no content to show safely, and the
+dispatcher already treats that state as a dead letter. The route returns
+`cache-control: no-store`, `nosniff`, `DENY` framing, a deny-all CSP and
+`referrer-policy: no-referrer`.
+
+### Actions and state transitions
+
+`POST /api/mail/scheduled/[id]/cancel`
+
+- Same-origin, owner auth, UUID path validation, the same hardening headers.
+- Only a `scheduled` row moves to `cancelled` and clears its lease.
+- `sending`, already-cancelled, sent and failed rows return `409 conflict`.
+- A missing or malformed id returns `404 not-found`.
+- Success returns `{ "ok": true }`. Because `listDrafts` excludes only active
+  rows, the draft is visible in Drafts on the next load.
+- Errors contain only the stable code; no address, subject or provider text.
+
+`POST /api/mail/scheduled/[id]/send-now`
+
+- Same guards and headers.
+- Only a `scheduled` row may move: `send_at_utc = now`, `next_attempt_at = null`,
+  the lease is cleared, and the row stays `scheduled` for the dispatcher.
+- It never sends inside the request. A `sending` row returns `409 conflict`; a
+  missing row returns `404 not-found`.
+- Success returns `{ "ok": true }`. The page moves the row to **due now**; the
+  row disappears only after a dispatcher tick sends it and the draft is deleted.
+
+```text
+scheduled -- cancel ----> cancelled        (draft visible in Drafts again)
+scheduled -- send now --> scheduled @ now  (dispatcher sends it next)
+sending   -- cancel ----> 409 conflict
+sending   -- send now --> 409 conflict
+```
+
 ## State machine
 
 ```
@@ -205,6 +296,7 @@ scheduled ───────────────────────�
                                                             ▼
                                                           failed
 scheduled ── cancel ─────────────────────────────────────► cancelled
+scheduled ── send now (send_at_utc = now) ────────────────► scheduled
 ```
 
 - `scheduled`: due when `send_at_utc <= now` **and**
@@ -397,16 +489,35 @@ the Drafts list hiding rules for `scheduled`/`sending` versus
 the draft is hidden and the dispatcher sends and deletes it, and asserts a
 dead-lettered row makes the draft visible again.
 
+`tests/unit/scheduled-list.test.ts` runs against PGlite: active-only filtering,
+ordering by send time/position, joined subject/recipients/account, missing-draft
+omission, cancel returning the draft to `listDrafts`, cancel conflicts for
+`sending`/terminal rows, send-now field changes and conflicts, and retained
+second precision in stored and listed instants.
+
+`tests/unit/scheduled-routes.test.ts` covers the list payload and hardening
+headers, owner-auth rejection, same-origin and UUID guards, stable
+conflict/not-found mapping, and the absence of addresses or subjects in errors.
+
+`tests/unit/scheduled-lib.test.ts` and `tests/unit/format.test.ts` cover the
+recipient summary and the seconds-free countdown rounding (`due now`,
+`in 4 min`, hours and days).
+
 `tests/unit/repositories.test.ts` covers the new enqueue fields and the
 backoff-aware claim, and `tests/unit/migrations.test.ts` asserts the partial due
 index still exists.
 
+The app-visual suite schedules a draft from the composer, asserts the row on
+`/scheduled` with no seconds, cancels it, asserts **Nothing scheduled**, and
+asserts the draft is back in Drafts.
+
 ## Deferred
 
-- **Scheduled list (`/scheduled`).** Skeletons, countdown, grouping, calendar
-  strip and per-row actions: edit, reschedule, send now, cancel, duplicate.
+- **Edit, reschedule and duplicate.** The row actions are send-now and cancel
+  only; editing still means cancelling and composing again.
 - **Drip scheduling and batches.** Batch pacing, reorder, pause/resume/cancel,
   overdue re-pacing and the 30-email worked example.
+- **Calendar grouping and a calendar strip.** Rows are a flat ordered list.
 - **Per-account quotas and pacing.** `account_send_quota` exists but is not read
   or updated by this dispatcher.
 - **Timezone settings for scheduling.** The creation dialog uses the owner
