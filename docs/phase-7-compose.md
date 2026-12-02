@@ -1,10 +1,11 @@
 # Phase 7 — Compose: workspace, drafts and the send pipeline
 
-Status: the composer workspace, TipTap body, recipient tokens, autosaved local
-drafts, templates, signatures, reader reply/reply-all/forward buttons, sanitized
-multipart MIME and provider delivery for Gmail, Microsoft Graph and IMAP+SMTP
-are implemented. Attachments, the Outbox/idempotency key, edit-as-new, contacts
-autocomplete, bulk send and scheduled send remain deferred.
+Status: the composer workspace, TipTap body, recipient tokens with suggestions
+from past correspondence, autosaved local drafts, templates, signatures, reader
+reply/reply-all/forward buttons, sanitized multipart MIME and provider delivery
+for Gmail, Microsoft Graph and IMAP+SMTP are implemented. Attachments, the
+Outbox/idempotency key, edit-as-new, a manual address book, bulk send and
+scheduled send remain deferred.
 
 ## Composer workspace
 
@@ -392,8 +393,9 @@ the route's auth, origin, UUID and status contract.
   message into a new draft is not.
 - **Provider Drafts-folder sync.** Drafts are local; `provider_draft_id` is
   unused.
-- **Contacts and recipient autocomplete.** Paste and manual tokens work; an
-  address book is not built yet.
+- **Address book and provider contacts.** Recipient suggestions come from
+  synced correspondence; manual contacts, groups and Google/Microsoft address
+  books are not built. See `docs/phase-7-contacts.md`.
 - **Bulk personalized send and drip scheduling.**
 - **Send quotas, per-account daily caps, emergency stop and send-level rate
   limiting.** These belong to the Phase 7/8 send-safety work; the route has

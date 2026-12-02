@@ -342,6 +342,18 @@ test("owner setup and authenticated screens", async ({ page }) => {
   );
   await expect(page.getByRole("textbox", { name: "Message body" })).toContainText("Ada Lovelace");
 
+  // Recipient suggestions come from synced correspondence, not a local list.
+  const forwardTo = forwardComposer.getByLabel("To", { exact: true });
+  await forwardTo.fill("ada");
+  await expect(page.getByRole("option", { name: /Ada Lovelace/ })).toBeVisible();
+  await page.getByRole("option", { name: /Ada Lovelace/ }).click();
+  await expect(
+    forwardComposer.getByRole("button", { name: "Remove ada@example.com" }),
+  ).toBeVisible();
+  await expect(forwardTo).toHaveValue("");
+  await forwardComposer.getByRole("button", { name: "Close and save draft" }).click();
+  await expect(forwardComposer).toBeHidden();
+
   await page.goto("/");
   await expect(page.getByRole("heading", { name: "Your inbox" })).toBeVisible();
   await page.getByRole("button", { name: "Sign out", exact: true }).click();
