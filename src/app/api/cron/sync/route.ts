@@ -31,6 +31,7 @@ async function run(request: Request): Promise<NextResponse> {
       skipped: summary.skipped,
       expiredBodies: summary.expiredBodies,
       expiredUndos: summary.expiredUndos,
+      expiredAttachments: summary.expiredAttachments,
       push: push
         ? {
             considered: push.considered,

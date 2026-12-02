@@ -27,6 +27,7 @@ vi.mock("@/server/services/mail-sync/cron.service", () => ({
       skipped: 1,
       expiredBodies: 2,
       expiredUndos: 1,
+      expiredAttachments: 3,
     }),
 }));
 
@@ -64,6 +65,7 @@ describe("cron sync route", () => {
       skipped: 1,
       expiredBodies: 2,
       expiredUndos: 1,
+      expiredAttachments: 3,
       push: {
         considered: 4,
         created: 2,

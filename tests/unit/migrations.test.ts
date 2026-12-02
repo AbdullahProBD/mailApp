@@ -177,6 +177,8 @@ describe("database migrations", () => {
         "threads_account_recent_idx",
         "folders_account_kind_idx",
         "message_bodies_expires_idx",
+        "attachments_message_provider_unique",
+        "attachments_expires_idx",
         "scheduled_emails_due_idx",
         "sessions_token_hash_idx",
         "audit_log_created_idx",

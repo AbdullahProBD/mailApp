@@ -1,6 +1,5 @@
 import "server-only";
 
-import { SyncProviderError } from "@/lib/mail/sync";
 import type { MailSyncProvider } from "@/lib/mail/sync";
 import {
   assessAuthentication,
@@ -31,7 +30,7 @@ import {
   isSenderImageAllowed,
   type ReaderMessage,
 } from "@/server/repositories/reader.repository";
-import { SyncConfigurationError } from "@/server/services/mail-sync/imap.provider";
+import { mapProviderFailure } from "@/server/services/mail-provider-error.service";
 import { createProviderForAccount } from "@/server/services/mail-sync/sync.service";
 
 export type ReaderBodyErrorCode =
@@ -62,20 +61,11 @@ const CACHE_TTL_SECONDS = 60 * 60;
 
 function mapProviderError(error: unknown): ReaderBodyError {
   if (error instanceof ReaderBodyError) return error;
-  if (error instanceof SyncConfigurationError) {
-    return new ReaderBodyError(error.message, "auth");
-  }
-  if (error instanceof SyncProviderError) {
-    if (error.code === "auth") return new ReaderBodyError(error.message, "auth");
-    if (error.message.toLowerCase().includes("too large")) {
-      return new ReaderBodyError(error.message, "too-large");
-    }
-    return new ReaderBodyError(error.message, "unavailable");
-  }
-  return new ReaderBodyError(
+  const mapped = mapProviderFailure(
+    error,
     "The message could not be loaded from the mail server. Try again.",
-    "unavailable",
   );
+  return new ReaderBodyError(mapped.message, mapped.code);
 }
 
 function summaryFor(message: ReaderMessage): AuthenticationSummary {

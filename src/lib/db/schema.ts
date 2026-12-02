@@ -418,9 +418,20 @@ export const attachments = pgTable(
     sizeBytes: integer("size_bytes").notNull(),
     contentId: text("content_id"),
     isInline: boolean("is_inline").notNull().default(false),
+    /** AES-256-GCM envelope for the downloaded bytes; null until downloaded. */
+    contentEncrypted: text("content_encrypted"),
+    cachedAt: timestamp("cached_at", { withTimezone: true }),
+    expiresAt: timestamp("expires_at", { withTimezone: true }),
     ...timestamps,
   },
-  (table) => [index("attachments_message_idx").on(table.messageId)],
+  (table) => [
+    index("attachments_message_idx").on(table.messageId),
+    uniqueIndex("attachments_message_provider_unique").on(
+      table.messageId,
+      table.providerAttachmentId,
+    ),
+    index("attachments_expires_idx").on(table.expiresAt),
+  ],
 );
 
 export const drafts = pgTable(
