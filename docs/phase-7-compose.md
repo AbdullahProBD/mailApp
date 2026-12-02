@@ -1,9 +1,9 @@
 # Phase 7 — Compose: workspace, drafts and the send pipeline
 
 Status: the composer workspace, TipTap body, recipient tokens, autosaved local
-drafts, templates, signatures, reader reply/reply-all buttons, sanitized
+drafts, templates, signatures, reader reply/reply-all/forward buttons, sanitized
 multipart MIME and provider delivery for Gmail, Microsoft Graph and IMAP+SMTP
-are implemented. Attachments, the Outbox/idempotency key, forward, contacts
+are implemented. Attachments, the Outbox/idempotency key, edit-as-new, contacts
 autocomplete, bulk send and scheduled send remain deferred.
 
 ## Composer workspace
@@ -147,6 +147,38 @@ The original body is read from the encrypted body cache. On a cache miss the
 same provider path as the reader fetches it, the existing one-hour TTL cache
 stores it, and the reply uses it. The created draft has `version: 1`; reply
 creation is a single insert, not an empty draft followed by an autosave.
+
+## Forward draft creation
+
+`POST /api/mail/messages/[id]/forward`
+
+The request carries no body. The route enforces same-origin, owner
+authentication and UUID validation, and returns the same hardening headers and
+id-only payload as the reply route. Failures use the same stable codes.
+
+`src/lib/mail/forward.ts` owns the deterministic rules:
+
+- The draft starts with no To, Cc or Bcc recipients; the owner chooses them in
+  the composer.
+- The trimmed original subject gets `Fwd:` once; an existing `Fwd:` or `Fw:`
+  prefix is kept case-insensitively and the value is capped at
+  `MAX_DRAFT_SUBJECT_CHARS`.
+- The draft stores `kind: "forward"` and `inReplyToMessageId: null`, so the
+  send pipeline emits no `In-Reply-To`/`References` headers.
+- The body begins with an empty `<p>` for the cursor, then
+  `---------- Forwarded message ----------` and the original `From`, `Date`,
+  `Subject`, `To` and (when present) `Cc` headers. Names, addresses, subjects
+  and dates are escaped.
+- Original HTML is sanitised with the same allow-list as replies; text-only
+  bodies are escaped and keep their line breaks. The plain-text alternative
+  mirrors the header block without quote markers.
+- A body that cannot be loaded degrades to a header-only forward. Only a
+  missing message or account aborts draft creation.
+
+Forward drafts use the account's default identity, start at `version: 1` and
+share the reply body cache. The conversation page shows **Forward** beside
+**Reply** and **Reply all**; all three open the returned draft in the existing
+composer.
 
 ## Send endpoint
 
@@ -344,6 +376,11 @@ scripted provider body:
 and strict-body validation, hardening headers, the id-only success payload and
 safe status mapping without address, body or provider leakage.
 
+`tests/unit/forward-compose.test.ts` and `tests/unit/forward-route.test.ts`
+cover the forward subject prefix, header block, sanitisation and text fallback,
+header-only degradation, body cache reuse, the unaddressed/unthreaded draft and
+the route's auth, origin, UUID and status contract.
+
 ## Deferred
 
 - **Attachments.** The draft row has an `attachments` JSON column, but this
@@ -351,8 +388,8 @@ safe status mapping without address, body or provider leakage.
   populates that column.
 - **Outbox and idempotency.** No retry queue, no idempotency key, no
   exactly-once claim; see above.
-- **Forward and edit-as-new.** Reply/reply-all is implemented; forwarding and
-  editing a sent message as a new draft are not.
+- **Edit-as-new.** Replying and forwarding are implemented; editing a sent
+  message into a new draft is not.
 - **Provider Drafts-folder sync.** Drafts are local; `provider_draft_id` is
   unused.
 - **Contacts and recipient autocomplete.** Paste and manual tokens work; an
