@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { and, asc, eq, sql } from "drizzle-orm";
 
 import { encryptBytes } from "@/lib/crypto";
-import { getDb, type DbExecutor } from "@/lib/db/client";
+import { getDb, withTransaction, type DbExecutor } from "@/lib/db/client";
 import { draftAttachments, drafts } from "@/lib/db/schema";
 import {
   attachmentLimitError,
@@ -78,50 +78,56 @@ export async function addDraftAttachment(
   input: AddDraftAttachmentInput,
   db: DbExecutor = getDb(),
 ): Promise<AddDraftAttachmentResult> {
-  const draftRows = await db
-    .select({ id: drafts.id })
-    .from(drafts)
-    .where(eq(drafts.id, input.draftId))
-    .limit(1);
-  if (!draftRows[0]) return { ok: false, error: "not-found" };
+  // Serialize uploads per draft: the row lock makes the count/total check and
+  // insert atomic, so two concurrent uploads cannot both pass the cap. When the
+  // caller already owns a transaction, `withTransaction` reuses it.
+  return withTransaction(db, async (tx) => {
+    const draftRows = await tx
+      .select({ id: drafts.id })
+      .from(drafts)
+      .where(eq(drafts.id, input.draftId))
+      .limit(1)
+      .for("update");
+    if (!draftRows[0]) return { ok: false, error: "not-found" };
 
-  const filename = sanitizeAttachmentFilename(input.filename);
-  if (!filename) return { ok: false, error: "invalid" };
-  if (input.content.length === 0) return { ok: false, error: "invalid" };
+    const filename = sanitizeAttachmentFilename(input.filename);
+    if (!filename) return { ok: false, error: "invalid" };
+    if (input.content.length === 0) return { ok: false, error: "invalid" };
 
-  const statsRows = await db
-    .select({
-      count: sql<number>`count(*)::int`,
-      totalBytes: sql<number>`coalesce(sum(${draftAttachments.sizeBytes}), 0)::int`,
-    })
-    .from(draftAttachments)
-    .where(eq(draftAttachments.draftId, input.draftId));
-  const stats = statsRows[0] ?? { count: 0, totalBytes: 0 };
+    const statsRows = await tx
+      .select({
+        count: sql<number>`count(*)::int`,
+        totalBytes: sql<number>`coalesce(sum(${draftAttachments.sizeBytes}), 0)::int`,
+      })
+      .from(draftAttachments)
+      .where(eq(draftAttachments.draftId, input.draftId));
+    const stats = statsRows[0] ?? { count: 0, totalBytes: 0 };
 
-  const limit = attachmentLimitError([input.content.length], stats);
-  if (limit) return { ok: false, error: limit };
+    const limit = attachmentLimitError([input.content.length], stats);
+    if (limit) return { ok: false, error: limit };
 
-  const id = randomUUID();
-  const contentEncrypted = encryptBytes(input.content, {
-    table: "draft_attachments",
-    rowId: id,
+    const id = randomUUID();
+    const contentEncrypted = encryptBytes(input.content, {
+      table: "draft_attachments",
+      rowId: id,
+    });
+
+    const rows = await tx
+      .insert(draftAttachments)
+      .values({
+        id,
+        draftId: input.draftId,
+        filename,
+        mimeType: normalizeAttachmentMimeType(input.mimeType),
+        sizeBytes: input.content.length,
+        contentEncrypted,
+      })
+      .returning();
+
+    const row = rows[0];
+    if (!row) throw new Error("Draft attachment insert did not return a row");
+    return { ok: true, attachment: toMetadata(row) };
   });
-
-  const rows = await db
-    .insert(draftAttachments)
-    .values({
-      id,
-      draftId: input.draftId,
-      filename,
-      mimeType: normalizeAttachmentMimeType(input.mimeType),
-      sizeBytes: input.content.length,
-      contentEncrypted,
-    })
-    .returning();
-
-  const row = rows[0];
-  if (!row) throw new Error("Draft attachment insert did not return a row");
-  return { ok: true, attachment: toMetadata(row) };
 }
 
 /** Removes one file that belongs to the given draft. */

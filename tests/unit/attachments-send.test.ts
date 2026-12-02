@@ -3,6 +3,7 @@ import { simpleParser } from "mailparser";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { draftAttachments } from "@/lib/db/schema";
+import { setDatabaseForTesting } from "@/lib/db/client";
 import {
   MAX_GRAPH_JSON_BYTES,
   buildGraphSendPayload,
@@ -39,9 +40,11 @@ const emptyFields: DraftFields = {
 
 beforeAll(async () => {
   database = await createTestDatabase();
+  setDatabaseForTesting(database.db);
 });
 
 afterAll(async () => {
+  setDatabaseForTesting(null);
   await database.close();
 });
 
@@ -227,6 +230,26 @@ describe("draft attachment delivery", () => {
       },
     ]);
     expect(await getDraft(draftId, database.db)).toBeNull();
+  });
+
+  it("measures the Graph payload in UTF-8 bytes, not UTF-16 code units", async () => {
+    // ~3.07M ASCII base64 characters plus 60k two-byte characters: the JSON
+    // string is under 3 MiB in UTF-16 code units but over it in UTF-8 bytes.
+    const message = await buildOutboundMessage(
+      buildInput({
+        bodyHtml: `<p>${"é".repeat(60_000)}</p>`,
+        bodyText: "body",
+        attachments: [
+          {
+            filename: "bytes.bin",
+            mimeType: "application/octet-stream",
+            content: Buffer.alloc(2_300_000, 65),
+          },
+        ],
+      }),
+    );
+
+    expect(() => buildGraphSendPayload(message)).toThrow(MailSendValidationError);
   });
 
   it("rejects a Graph payload that would exceed the JSON request limit", async () => {

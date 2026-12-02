@@ -61,6 +61,13 @@ before encryption. The repository repeats the per-file and draft-level checks
 so direct callers cannot bypass them. File types are not allow-listed; ordinary
 office, image, archive and text files are accepted.
 
+Uploads to the same draft are serialized. `addDraftAttachment` locks the draft
+row (`SELECT … FOR UPDATE`) inside a transaction before counting the existing
+files and inserting, so concurrent uploads cannot both pass the count or total
+cap. If the draft was deleted before or while the lock was acquired, the insert
+returns `not-found` instead of surfacing a foreign-key error. A caller that is
+already inside a transaction keeps using that transaction.
+
 ## API
 
 Both routes are owner-only, same-origin and UUID-validated, and return

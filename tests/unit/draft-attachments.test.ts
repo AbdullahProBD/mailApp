@@ -2,6 +2,7 @@ import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { CryptoError, decryptBytes } from "@/lib/crypto";
+import { setDatabaseForTesting } from "@/lib/db/client";
 import { draftAttachments, drafts, mailAccounts } from "@/lib/db/schema";
 import {
   MAX_ATTACHMENT_BYTES,
@@ -43,9 +44,13 @@ const emptyFields: DraftFields = {
 
 beforeAll(async () => {
   database = await createTestDatabase();
+  // Exercise the real transaction path: `withTransaction` recognizes the
+  // injected database as the app database and serializes uploads.
+  setDatabaseForTesting(database.db);
 });
 
 afterAll(async () => {
+  setDatabaseForTesting(null);
   await database.close();
 });
 
@@ -292,6 +297,29 @@ describe("draft attachment storage", () => {
     expect(await deleteDraftAttachment(firstDraft, first.attachment.id, database.db)).toBe(true);
     expect(await attachmentRows(firstDraft)).toHaveLength(0);
     expect(await attachmentRows(secondDraft)).toHaveLength(1);
+  });
+
+  it("returns not-found instead of an FK error for a deleted or missing draft", async () => {
+    const accountId = await seedAccount("missing-draft@example.com");
+    const draftId = await seedDraft(accountId);
+    expect(await deleteDraft(draftId, database.db)).toBe(true);
+
+    const deleted = await addDraftAttachment(
+      { draftId, filename: "late.txt", mimeType: "text/plain", content: Buffer.from("x") },
+      database.db,
+    );
+    expect(deleted).toEqual({ ok: false, error: "not-found" });
+
+    const missing = await addDraftAttachment(
+      {
+        draftId: "00000000-0000-4000-8000-000000000099",
+        filename: "missing.txt",
+        mimeType: "text/plain",
+        content: Buffer.from("x"),
+      },
+      database.db,
+    );
+    expect(missing).toEqual({ ok: false, error: "not-found" });
   });
 
   it("cascades attachments when a draft or account is deleted", async () => {
