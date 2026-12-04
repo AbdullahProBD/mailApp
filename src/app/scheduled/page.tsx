@@ -35,8 +35,8 @@ export default async function ScheduledPage() {
         <header className="mt-5 border-b border-border pb-6">
           <h1 className="text-2xl font-semibold tracking-tight">Scheduled</h1>
           <p className="mt-1 max-w-2xl text-sm leading-6 text-muted-foreground">
-            Messages waiting to go out. Times are shown in {owner.timezone}. You can send one now or
-            cancel it; cancelling puts the draft back in Drafts.
+            Messages waiting to go out. Times are shown in {owner.timezone}. You can reschedule a
+            message, send one now or cancel it; cancelling puts the draft back in Drafts.
           </p>
         </header>
 

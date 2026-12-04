@@ -1,10 +1,12 @@
 import "server-only";
 
 import { getDb, type DbExecutor } from "@/lib/db/client";
+import { rescheduleScheduledEmailSchema, resolveScheduledSend } from "@/lib/mail/schedule";
 import {
   cancelScheduledEmail,
   findScheduledEmailById,
   markScheduledEmailSendNow,
+  rescheduleScheduledEmail,
 } from "@/server/repositories/scheduled-emails.repository";
 
 export type ScheduledActionError = "not-found" | "conflict";
@@ -12,7 +14,19 @@ export type ScheduledActionError = "not-found" | "conflict";
 export type ScheduledActionResult =
   { ok: true } | { ok: false; error: ScheduledActionError; status: number };
 
+export type RescheduleScheduledSendError = "invalid" | ScheduledActionError;
+
+export type RescheduleScheduledSendResult =
+  | { ok: true; sendAtUtc: Date }
+  | { ok: false; error: RescheduleScheduledSendError; status: number };
+
 const ERROR_STATUS: Record<ScheduledActionError, number> = {
+  "not-found": 404,
+  conflict: 409,
+};
+
+const RESCHEDULE_ERROR_STATUS: Record<RescheduleScheduledSendError, number> = {
+  invalid: 422,
   "not-found": 404,
   conflict: 409,
 };
@@ -62,4 +76,46 @@ export async function sendScheduledSendNow(
 
   const row = await findScheduledEmailById(emailId, db);
   return failure(row ? "conflict" : "not-found");
+}
+
+/**
+ * Moves one active scheduled send to a new wall-clock time.
+ *
+ * The client sends only the IANA zone and `YYYY-MM-DD` / `HH:mm`; the server
+ * resolves the instant with the same DST and one-minute/366-day policy as
+ * creation. Only a `scheduled` row may move. A `sending` or terminal row is a
+ * stable `conflict`; a missing row is `not-found`.
+ */
+export async function rescheduleScheduledSend(
+  emailId: string,
+  input: unknown,
+  options: ScheduledActionOptions = {},
+): Promise<RescheduleScheduledSendResult> {
+  const parsed = rescheduleScheduledEmailSchema.safeParse(input);
+  if (!parsed.success) {
+    return { ok: false, error: "invalid", status: RESCHEDULE_ERROR_STATUS.invalid };
+  }
+
+  const now = options.now ?? new Date();
+  const resolved = resolveScheduledSend(parsed.data, now);
+  if (!resolved.ok) {
+    return { ok: false, error: "invalid", status: RESCHEDULE_ERROR_STATUS.invalid };
+  }
+
+  const db = options.db ?? getDb();
+  const sendAtUtc = await rescheduleScheduledEmail(
+    emailId,
+    {
+      sendAtUtc: resolved.sendAtUtc,
+      timeZone: parsed.data.timeZone,
+      localSendTime: resolved.localSendTime,
+    },
+    now,
+    db,
+  );
+  if (sendAtUtc) return { ok: true, sendAtUtc };
+
+  const row = await findScheduledEmailById(emailId, db);
+  const error: ScheduledActionError = row ? "conflict" : "not-found";
+  return { ok: false, error, status: RESCHEDULE_ERROR_STATUS[error] };
 }
