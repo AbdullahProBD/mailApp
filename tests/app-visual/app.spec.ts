@@ -2,6 +2,8 @@ import { expect, test, type Page } from "@playwright/test";
 import { Secret, TOTP } from "otpauth";
 import postgres from "postgres";
 
+import { SEND_MIN_INTERVAL_SECONDS_DEFAULT } from "../../src/lib/mail/send-quota";
+
 /**
  * Whole-screen snapshots against the production build.
  *
@@ -13,6 +15,8 @@ import postgres from "postgres";
 const OWNER_EMAIL = "owner@example.com";
 const SETUP_TOKEN = "app-visual-only-not-a-production-secret-000";
 const PASSWORD = "Xk7#pQ2m9Lw4Tz8vR3";
+/** A definitive send failure refunds its quota slot but keeps the pacing timestamp. */
+const SEND_PACING_WAIT_MS = SEND_MIN_INTERVAL_SECONDS_DEFAULT * 1_000 + 500;
 
 let totpSecret = "";
 let lastTotpStep = -1;
@@ -356,8 +360,12 @@ test("owner setup and authenticated screens", async ({ page }) => {
   await page.keyboard.type("Please find the attached file");
   await page.getByRole("button", { name: "Send", exact: true }).click();
   await expect(reviewDialog).toBeVisible();
+  // The previous definitive send error refunded its quota slot but kept the
+  // pacing timestamp, so wait out the default interval before retrying.
+  await page.waitForTimeout(SEND_PACING_WAIT_MS);
   await reviewDialog.getByRole("button", { name: "Send anyway" }).click();
   await expect(page.getByText("Add SMTP settings for this account before sending.")).toBeVisible();
+  await page.waitForTimeout(SEND_PACING_WAIT_MS);
   await page.getByRole("button", { name: "Send", exact: true }).click();
   await expect(reviewDialog).toBeHidden();
   await expect(page.getByText("Add SMTP settings for this account before sending.")).toBeVisible();
