@@ -67,7 +67,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ dra
     return NextResponse.json({ ok: false, error: "invalid" }, { status: 400, headers: HEADERS });
   }
 
-  const result = await scheduleDraft(draftId, parsed.data);
+  const result = await scheduleDraft(draftId, parsed.data, { actor: authenticated.owner.id });
   if (!result.ok) {
     return NextResponse.json(
       { ok: false, error: result.error },

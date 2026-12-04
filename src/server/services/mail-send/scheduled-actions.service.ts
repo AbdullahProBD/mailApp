@@ -8,6 +8,10 @@ import {
   markScheduledEmailSendNow,
   rescheduleScheduledEmail,
 } from "@/server/repositories/scheduled-emails.repository";
+import {
+  appendScheduleAudit,
+  type ScheduleAuditWriter,
+} from "@/server/services/mail-send/schedule-audit";
 
 export type ScheduledActionError = "not-found" | "conflict";
 
@@ -35,6 +39,10 @@ export interface ScheduledActionOptions {
   /** Fixed clock for deterministic tests. */
   now?: Date;
   db?: DbExecutor;
+  /** Authenticated owner recorded on the audit entry. */
+  actor?: string;
+  /** Test seam for the best-effort audit append. */
+  audit?: ScheduleAuditWriter;
 }
 
 function failure(error: ScheduledActionError): ScheduledActionResult {
@@ -51,10 +59,21 @@ function failure(error: ScheduledActionError): ScheduledActionResult {
  */
 export async function cancelScheduledSend(
   emailId: string,
-  options: Pick<ScheduledActionOptions, "db"> = {},
+  options: Pick<ScheduledActionOptions, "db" | "actor" | "audit"> = {},
 ): Promise<ScheduledActionResult> {
   const db = options.db ?? getDb();
-  if (await cancelScheduledEmail(emailId, db)) return { ok: true };
+  if (await cancelScheduledEmail(emailId, db)) {
+    await appendScheduleAudit(
+      {
+        action: "mail.schedule.cancel",
+        actor: options.actor ?? "owner",
+        scheduledEmailId: emailId,
+      },
+      db,
+      options.audit,
+    );
+    return { ok: true };
+  }
 
   const row = await findScheduledEmailById(emailId, db);
   return failure(row ? "conflict" : "not-found");
@@ -72,7 +91,18 @@ export async function sendScheduledSendNow(
 ): Promise<ScheduledActionResult> {
   const now = options.now ?? new Date();
   const db = options.db ?? getDb();
-  if (await markScheduledEmailSendNow(emailId, now, db)) return { ok: true };
+  if (await markScheduledEmailSendNow(emailId, now, db)) {
+    await appendScheduleAudit(
+      {
+        action: "mail.schedule.send_now",
+        actor: options.actor ?? "owner",
+        scheduledEmailId: emailId,
+      },
+      db,
+      options.audit,
+    );
+    return { ok: true };
+  }
 
   const row = await findScheduledEmailById(emailId, db);
   return failure(row ? "conflict" : "not-found");
@@ -113,7 +143,19 @@ export async function rescheduleScheduledSend(
     now,
     db,
   );
-  if (sendAtUtc) return { ok: true, sendAtUtc };
+  if (sendAtUtc) {
+    await appendScheduleAudit(
+      {
+        action: "mail.schedule.reschedule",
+        actor: options.actor ?? "owner",
+        scheduledEmailId: emailId,
+        timeZone: parsed.data.timeZone,
+      },
+      db,
+      options.audit,
+    );
+    return { ok: true, sendAtUtc };
+  }
 
   const row = await findScheduledEmailById(emailId, db);
   const error: ScheduledActionError = row ? "conflict" : "not-found";

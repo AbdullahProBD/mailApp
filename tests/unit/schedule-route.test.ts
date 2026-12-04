@@ -15,6 +15,7 @@ const state = vi.hoisted(() => ({
     localDate: string;
     localTime: string;
   } | null,
+  lastActor: null as string | null,
 }));
 
 vi.mock("@/server/services/auth.service", () => ({
@@ -34,9 +35,11 @@ vi.mock("@/server/services/mail-send/schedule.service", () => ({
       localDate: string;
       localTime: string;
     },
+    options?: { actor?: string },
   ) => {
     state.lastDraftId = draftId;
     state.lastInput = input;
+    state.lastActor = options?.actor ?? null;
     const result = state.result;
     if (!result) throw new Error("Schedule route test result was not set");
     return Promise.resolve(result);
@@ -85,6 +88,7 @@ beforeEach(() => {
   state.authenticated = true;
   state.lastDraftId = null;
   state.lastInput = null;
+  state.lastActor = null;
   state.result = { ok: true, scheduledEmailId: "scheduled-row", sendAtUtc: SEND_AT };
 });
 
@@ -100,6 +104,7 @@ describe("schedule route", () => {
     });
     expect(state.lastDraftId).toBe(DRAFT_ID);
     expect(state.lastInput).toEqual(BODY);
+    expect(state.lastActor).toBe("owner");
     expect(response.headers.get("cache-control")).toBe("no-store");
     expect(response.headers.get("x-content-type-options")).toBe("nosniff");
     expect(response.headers.get("x-frame-options")).toBe("DENY");

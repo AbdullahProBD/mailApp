@@ -13,6 +13,7 @@ const state = vi.hoisted(() => ({
   lastSendNowId: null as string | null,
   lastRescheduleId: null as string | null,
   lastRescheduleInput: null as Record<string, unknown> | null,
+  lastActor: null as string | null,
 }));
 
 vi.mock("@/server/services/auth.service", () => ({
@@ -27,19 +28,26 @@ vi.mock("@/server/repositories/scheduled-emails.repository", () => ({
 }));
 
 vi.mock("@/server/services/mail-send/scheduled-actions.service", () => ({
-  cancelScheduledSend: (id: string) => {
+  cancelScheduledSend: (id: string, options?: { actor?: string }) => {
     state.lastCancelId = id;
+    state.lastActor = options?.actor ?? null;
     if (!state.result) throw new Error("Scheduled action result was not set");
     return Promise.resolve(state.result);
   },
-  sendScheduledSendNow: (id: string) => {
+  sendScheduledSendNow: (id: string, options?: { actor?: string }) => {
     state.lastSendNowId = id;
+    state.lastActor = options?.actor ?? null;
     if (!state.result) throw new Error("Scheduled action result was not set");
     return Promise.resolve(state.result);
   },
-  rescheduleScheduledSend: (id: string, input: Record<string, unknown>) => {
+  rescheduleScheduledSend: (
+    id: string,
+    input: Record<string, unknown>,
+    options?: { actor?: string },
+  ) => {
     state.lastRescheduleId = id;
     state.lastRescheduleInput = input;
+    state.lastActor = options?.actor ?? null;
     if (!state.rescheduleResult) throw new Error("Reschedule result was not set");
     return Promise.resolve(state.rescheduleResult);
   },
@@ -62,6 +70,7 @@ const WALL_CLOCK = {
 const ITEM = {
   id: EMAIL_ID,
   state: "scheduled" as const,
+  draftId: "8f0a9d9d-7f8f-4e3f-9f7f-4a6a2f6f9c11",
   sendAtUtc: "2026-03-10T12:30:00.000Z",
   timeZone: "Asia/Karachi",
   subject: "Quarterly update",
@@ -104,6 +113,7 @@ beforeEach(() => {
   state.lastSendNowId = null;
   state.lastRescheduleId = null;
   state.lastRescheduleInput = null;
+  state.lastActor = null;
 });
 
 describe("GET /api/mail/scheduled", () => {
@@ -136,6 +146,7 @@ describe("POST /api/mail/scheduled/[id]/cancel", () => {
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ ok: true });
     expect(state.lastCancelId).toBe(EMAIL_ID);
+    expect(state.lastActor).toBe("owner");
     expect(response.headers.get("cache-control")).toBe("no-store");
     expect(response.headers.get("referrer-policy")).toBe("no-referrer");
   });
@@ -163,6 +174,7 @@ describe("POST /api/mail/scheduled/[id]/send-now", () => {
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ ok: true });
     expect(state.lastSendNowId).toBe(EMAIL_ID);
+    expect(state.lastActor).toBe("owner");
     expect(response.headers.get("x-frame-options")).toBe("DENY");
   });
 
@@ -185,6 +197,7 @@ describe("POST /api/mail/scheduled/[id]/reschedule", () => {
     expect(await response.json()).toEqual({ ok: true, sendAtUtc: RESCHEDULE_AT.toISOString() });
     expect(state.lastRescheduleId).toBe(EMAIL_ID);
     expect(state.lastRescheduleInput).toEqual(WALL_CLOCK);
+    expect(state.lastActor).toBe("owner");
     expect(response.headers.get("cache-control")).toBe("no-store");
     expect(response.headers.get("x-content-type-options")).toBe("nosniff");
     expect(response.headers.get("x-frame-options")).toBe("DENY");
