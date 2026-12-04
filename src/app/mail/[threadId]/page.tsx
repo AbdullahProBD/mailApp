@@ -7,6 +7,7 @@ import { ReaderMessageCard } from "@/app/_components/reader/reader-message-card"
 import { ReaderReplyActions } from "@/app/_components/reader/reader-reply-actions";
 import { Icon } from "@/components/icons/icon";
 import { ComposeProvider } from "@/features/compose/compose-provider";
+import { isOwnerSent, normalizeMailAddress } from "@/lib/mail/edit-as-new";
 import { getOwnerProfile } from "@/server/repositories/owner-profile.repository";
 import { getReaderThread, listReaderMessages } from "@/server/repositories/reader.repository";
 import { getOwner } from "@/server/services/auth.service";
@@ -40,6 +41,18 @@ export default async function ConversationPage({
   const latest = view.messages.at(-1);
   const collapsible = view.messages.length > 1 && profile.conversationView;
   const composeBootstrap = await getComposeBootstrap();
+
+  const threadAccountKey = normalizeMailAddress(view.accountAddress);
+  const threadAccount = composeBootstrap.accounts.find(
+    (account) => normalizeMailAddress(account.address) === threadAccountKey,
+  );
+  const canEditAsNew =
+    latest !== undefined &&
+    isOwnerSent(latest.senderAddress, {
+      accountAddress: view.accountAddress,
+      aliases: threadAccount?.aliases ?? [],
+      ownerEmail: profile.email,
+    });
 
   return (
     <ComposeProvider bootstrap={composeBootstrap}>
@@ -106,7 +119,9 @@ export default async function ConversationPage({
                     Starred
                   </p>
                 ) : null}
-                {latest ? <ReaderReplyActions messageId={latest.id} /> : null}
+                {latest ? (
+                  <ReaderReplyActions messageId={latest.id} canEditAsNew={canEditAsNew} />
+                ) : null}
               </div>
             </div>
 

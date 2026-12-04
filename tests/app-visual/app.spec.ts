@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { createCipheriv, randomBytes, randomUUID } from "node:crypto";
 import { Secret, TOTP } from "otpauth";
 import postgres from "postgres";
 
@@ -44,6 +45,24 @@ async function freshTotp(): Promise<string> {
 async function maskLiveTimestamps(page: Page): Promise<ReturnType<Page["locator"]>[]> {
   const live = page.locator("p", { hasText: "Last active" });
   return (await live.count()) > 0 ? [live] : [];
+}
+
+/**
+ * The seeded account has no provider credentials, so a cached body is the only
+ * way the edit-as-new flow can prove it copies real content. This mirrors the
+ * AES-GCM envelope from src/lib/crypto/aead.ts with the e2e encryption key.
+ */
+function encryptCachedBody(plaintext: string, rowId: string): string {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", Buffer.alloc(32, 1), iv, { authTagLength: 16 });
+  cipher.setAAD(Buffer.from(JSON.stringify(["mailapp", 1, "message_bodies", rowId]), "utf8"));
+  const ciphertext = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
+  return [
+    "aesgcm",
+    "v1",
+    iv.toString("base64url"),
+    Buffer.concat([ciphertext, cipher.getAuthTag()]).toString("base64url"),
+  ].join(".");
 }
 
 test.describe.configure({ mode: "serial" });
@@ -553,10 +572,56 @@ test("owner setup and authenticated screens", async ({ page }) => {
   await readerSql`
     UPDATE messages SET attachments_scanned_at = now() WHERE id = ${String(replyMessage.id)}
   `;
+
+  // An owner-sent message gives the reader a real "Edit as new" source. Its
+  // body is pre-cached because the account deliberately has no credentials.
+  const [editThread] = await readerSql`
+    INSERT INTO threads
+      (account_id, provider_thread_id, subject, snippet, last_message_at, message_count, is_read)
+    VALUES
+      (${replyAccountId}, 'edit-as-new-thread', 'Quarterly update',
+       'Please find the quarterly numbers attached.', now(), 1, true)
+    ON CONFLICT (account_id, provider_thread_id)
+    DO UPDATE SET subject = excluded.subject, last_message_at = now()
+    RETURNING id
+  `;
+  if (!editThread) throw new Error("Edit-as-new thread seed failed");
+  const editThreadId = String(editThread.id);
+  const [editMessage] = await readerSql`
+    INSERT INTO messages
+      (account_id, thread_id, folder_id, provider_message_id, message_id_header,
+       from_address, from_name, to_addresses, subject, snippet, received_at, is_read,
+       has_attachments)
+    VALUES
+      (${replyAccountId}, ${editThreadId}, ${inboxId}, 'edit-as-new-message',
+       '<edit-as-new@example.com>', 'composer@example.com', 'Composer Test',
+       ${readerSql.json([{ address: "ada@example.com", name: "Ada Lovelace" }])},
+       'Quarterly update', 'Please find the quarterly numbers attached.', now(), true, false)
+    ON CONFLICT (account_id, provider_message_id)
+    DO UPDATE SET subject = excluded.subject, snippet = excluded.snippet
+    RETURNING id
+  `;
+  if (!editMessage) throw new Error("Edit-as-new message seed failed");
+  const editBodyRowId = randomUUID();
+  const editBodyText = "Please find the quarterly numbers attached.";
+  const editBodyHtml = `<p>${editBodyText}</p>`;
+  await readerSql`
+    INSERT INTO message_bodies
+      (id, message_id, body_html_encrypted, body_text_encrypted, expires_at)
+    VALUES
+      (${editBodyRowId}, ${String(editMessage.id)},
+       ${encryptCachedBody(editBodyHtml, editBodyRowId)},
+       ${encryptCachedBody(editBodyText, editBodyRowId)}, now() + interval '1 hour')
+    ON CONFLICT (message_id)
+    DO UPDATE SET body_html_encrypted = excluded.body_html_encrypted,
+      body_text_encrypted = excluded.body_text_encrypted, expires_at = excluded.expires_at
+  `;
   await readerSql.end({ timeout: 5 });
 
   await page.goto(`/mail/${threadId}`);
   await expect(page.getByRole("heading", { name: "Reply target" })).toBeVisible();
+  // Received mail cannot be edited as new.
+  await expect(page.getByRole("button", { name: "Edit as new" })).toHaveCount(0);
   await expect(page.getByRole("heading", { name: "Attachments" })).toBeVisible();
   await expect(page.getByText("quarterly-report.pdf")).toBeVisible();
   await expect(page.getByText("47.1 KB")).toBeVisible();
@@ -590,6 +655,28 @@ test("owner setup and authenticated screens", async ({ page }) => {
   await expect(forwardTo).toHaveValue("");
   await forwardComposer.getByRole("button", { name: "Close and save draft" }).click();
   await expect(forwardComposer).toBeHidden();
+
+  // Edit as new copies the owner's own message into an unthreaded draft:
+  // original recipient, subject and plain body, with no reply/forward prefix,
+  // quote header or cursor paragraph.
+  await page.goto(`/mail/${editThreadId}`);
+  await expect(page.getByRole("heading", { name: "Quarterly update" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Edit as new" })).toBeVisible();
+  await page.getByRole("button", { name: "Edit as new" }).click();
+  const editAsNewComposer = page.getByRole("dialog", { name: /Quarterly update/ });
+  await expect(editAsNewComposer).toBeVisible();
+  const editAsNewSubject = editAsNewComposer.getByRole("textbox", { name: "Subject", exact: true });
+  await expect(editAsNewSubject).toHaveValue("Quarterly update");
+  await expect(editAsNewSubject).not.toHaveValue(/^(?:re|fwd?)\s*:/iu);
+  await expect(
+    editAsNewComposer.getByRole("button", { name: "Remove ada@example.com" }),
+  ).toBeVisible();
+  const editAsNewBody = editAsNewComposer.getByRole("textbox", { name: "Message body" });
+  await expect(editAsNewBody).toContainText("Please find the quarterly numbers attached.");
+  await expect(editAsNewBody).not.toContainText("wrote:");
+  await expect(editAsNewBody).not.toContainText("Forwarded message");
+  await editAsNewComposer.getByRole("button", { name: "Close and save draft" }).click();
+  await expect(editAsNewComposer).toBeHidden();
 
   await page.goto("/");
   await expect(page.getByRole("heading", { name: "Your inbox" })).toBeVisible();
