@@ -4,13 +4,13 @@ Status: the composer workspace, TipTap body, recipient tokens with suggestions
 from past correspondence, autosaved local drafts, templates, signatures,
 outgoing draft attachments (including OS drag-and-drop and clipboard files),
 pre-send confirmation checks, idempotent send with a client key and an explicit
-unknown-outcome guard, reader reply/reply-all/forward buttons, sanitized
-multipart MIME and provider delivery for Gmail, Microsoft Graph and IMAP+SMTP
-are implemented. The composer can also **Send later**: it saves the draft,
-queues it with a server-resolved wall time and hides it from Drafts until the
-Phase 8 dispatcher handles it. Received-attachment viewing, inline images, the
-background Outbox, edit-as-new, a manual address book, bulk send and the
-scheduled list/actions remain deferred.
+unknown-outcome guard, reader reply/reply-all/forward/edit-as-new buttons,
+sanitized multipart MIME and provider delivery for Gmail, Microsoft Graph and
+IMAP+SMTP are implemented. The composer can also **Send later**: it saves the
+draft, queues it with a server-resolved wall time and hides it from Drafts until
+the Phase 8 dispatcher handles it. Received-attachment viewing, inline images,
+the background Outbox, a manual address book, bulk send and the scheduled
+list/actions remain deferred.
 
 ## Composer workspace
 
@@ -209,6 +209,57 @@ Forward drafts use the account's default identity, start at `version: 1` and
 share the reply body cache. The conversation page shows **Forward** beside
 **Reply** and **Reply all**; all three open the returned draft in the existing
 composer.
+
+## Edit-as-new draft creation
+
+`POST /api/mail/messages/[id]/edit`
+
+The request carries no body. The route enforces same-origin, owner
+authentication and UUID validation, and returns the same hardening headers and
+id-only payload as the forward route. Success creates one populated draft and
+exposes only its id:
+
+```json
+{ "ok": true, "draftId": "<uuid>" }
+```
+
+Failures use the same stable codes. A message from a non-owner address is
+rejected with `invalid`; recipient addresses, body text and provider messages are
+never returned.
+
+`src/lib/mail/edit-as-new.ts` owns the deterministic rules:
+
+- Only a message whose From address is the account address, one of that
+  account's aliases, or the owner profile email may be edited. The check is
+  case-insensitive and happens before the body is loaded.
+- To and Cc are copied from the original To and Cc lists, excluding every owner
+  address. Duplicates are removed case-insensitively across both fields while
+  preserving the To/Cc split. Bcc is never copied. If no recipient remains,
+  draft creation fails with `invalid`.
+- `fromAliasId` is the matching account alias when the original From is an
+  alias; otherwise it is `null`.
+- The subject is the original subject with header control characters removed
+  and the value capped at `MAX_DRAFT_SUBJECT_CHARS`. No `Re:`/`Fwd:` prefix is
+  added.
+- The body is the original body without a reply cursor, blockquote wrapper or
+  forward header. HTML passes through `sanitizeOutboundHtml`; a text-only
+  message becomes escaped HTML with line breaks preserved. The text part stays
+  the original plain text, or is derived from sanitized HTML when absent. Both
+  parts are capped at `MAX_DRAFT_BODY_CHARS`.
+- The draft is unthreaded: `kind: "new"`, `inReplyToMessageId: null`, and no
+  attachments are copied. The send pipeline therefore emits no
+  `In-Reply-To`/`References` headers.
+
+The body uses the same encrypted cache/provider path as replies and forwards. A
+body-load failure degrades to an empty body and still creates the draft; only a
+message or account that disappears first aborts creation. Draft creation is a
+single insert at `version: 1`.
+
+The conversation page computes whether the latest message was sent by the
+owner from the account address, its aliases and the owner profile email, and
+shows **Edit as new** only in that case. The action calls the endpoint and opens
+the returned draft in the existing composer. Reply, reply-all and forward stay
+visible under their existing rules.
 
 ## Send endpoint
 
@@ -449,6 +500,17 @@ cover the forward subject prefix, header block, sanitisation and text fallback,
 header-only degradation, body cache reuse, the unaddressed/unthreaded draft and
 the route's auth, origin, UUID and status contract.
 
+`tests/unit/edit-as-new-compose.test.ts` and
+`tests/unit/edit-as-new-route.test.ts` cover the unprefixed subject and control
+cleaning, the preserved To/Cc split without owner addresses or duplicates,
+alias `fromAliasId`, sanitised bodies without a quote or cursor, text fallback,
+empty-body drafts, received-mail/no-recipient rejection, cache hits and misses,
+provider-failure degradation, the unthreaded `new` draft at `version: 1`, and
+the route's auth, origin, UUID, no-body and safe-response contract.
+`tests/app-visual/app.spec.ts` seeds an owner-sent message with a cached body,
+opens it, uses **Edit as new** and checks the composer recipient, subject and
+body without a `Re:`/`Fwd:` prefix or quote header.
+
 ## Deferred
 
 - **Attachments.** Outgoing draft attachments are implemented in
@@ -461,8 +523,9 @@ the route's auth, origin, UUID and status contract.
 - **Scheduled list and actions.** The composer's Send later creation flow is
   implemented in `docs/phase-8-scheduled-send.md`; `/scheduled`, reschedule,
   cancel and send-now remain deferred.
-- **Edit-as-new.** Replying and forwarding are implemented; editing a sent
-  message into a new draft is not.
+- **Edit-as-new attachments and sent-mail editing.** Edit-as-new copies the
+  original To/Cc, subject and body, but not attachments. There is no in-place
+  editing of an already-sent provider message.
 - **Provider Drafts-folder sync.** Drafts are local; `provider_draft_id` is
   unused.
 - **Address book and provider contacts.** Recipient suggestions come from
