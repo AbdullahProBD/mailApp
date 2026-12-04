@@ -471,31 +471,35 @@ UTC day starts without carry-over; the cap still applies to the new day.
 
 `reserveSendQuota(accountId, now, dailyCap, minIntervalSeconds, db)`:
 
-1. inserts the `(account_id, quota_date)` row if it does not exist, capturing the
-   configured cap;
+1. inserts the `(account_id, quota_date)` row if it does not exist;
 2. locks that row with `FOR UPDATE` inside a transaction;
-3. returns `daily-limit` when `sent_count >= daily_cap`;
-4. returns `too-soon` with the stored `next_allowed_send_at` when that timestamp
+3. writes the clamped current `dailyCap` to the row under the lock;
+4. returns `daily-limit` when `sent_count >= daily_cap`;
+5. returns `too-soon` with the stored `next_allowed_send_at` when that timestamp
    is still in the future;
-5. otherwise increments `sent_count`, sets
+6. otherwise increments `sent_count`, sets
    `next_allowed_send_at = now + interval` and returns `{ ok, quotaDate, retryAt }`.
 
 The insert-or-lock sequence makes concurrent sends serialize on the same row, so
-two overlapping dispatchers or requests cannot both pass the last slot. The
-interval is checked in the same transaction as the counter.
+two overlapping dispatchers or requests cannot both pass the last slot, and both
+see the cap in effect at their reservation. The interval is checked in the same
+transaction as the counter.
 
-Configuration comes from the server environment:
+The daily cap comes from the owner's Scheduling settings; the environment is
+only a fallback:
 
-| Variable                    | Default | Bounds   | Meaning                                         |
+| Setting                     | Default | Bounds   | Meaning                                         |
 | --------------------------- | ------- | -------- | ----------------------------------------------- |
-| `SEND_DAILY_CAP`            | 500     | 1–10,000 | Slots per account per UTC day                   |
+| Owner daily cap             | 500     | 1–10,000 | Slots per account per UTC day                   |
+| `SEND_DAILY_CAP`            | 500     | 1–10,000 | Fallback when the owner profile is unavailable  |
 | `SEND_MIN_INTERVAL_SECONDS` | 3       | 0–3,600  | Minimum time between two sends from one account |
 
 `DEFAULT_DAILY_SEND_CAP` remains the owner-profile default used by settings and
-data import; the runtime quota uses `SEND_DAILY_CAP`. An existing quota row keeps
-the `daily_cap` it was created with, so lowering the environment cap does not
-retroactively reduce a day already in progress. The next UTC day creates a new
-row with the current configured cap.
+data import. Every reservation rewrites the stored `daily_cap` under the row
+lock, so changing the Scheduling setting applies to the current UTC day and
+every account on its next reservation. Lowering the cap below the day's
+`sent_count` rejects that reservation while storing the tighter limit; raising
+it allows more sends the same day. An existing row never needs to be deleted.
 
 ### Reservation and refund state machine
 
@@ -647,11 +651,11 @@ provider throttling, an unreachable provider, or an account waiting on its
 `SEND_MIN_INTERVAL_SECONDS` pacing. Growing `failed` identifies rows that need
 the owner to inspect the draft or account.
 
-`SEND_DAILY_CAP` and `SEND_MIN_INTERVAL_SECONDS` are validated at boot. A change
-applies to new quota rows (new UTC days); a day already in progress keeps its
-stored cap. See `docs/ops/send-quotas.md` for the operational state machine,
-retention policy and the deferred settings UI, emergency stop and bounce
-suppression.
+`SEND_DAILY_CAP`, `SEND_MIN_INTERVAL_SECONDS` and the owner's daily cap are
+validated/bounded at boot or before storage. The owner setting applies to the
+current UTC day on the next reservation; `SEND_DAILY_CAP` is fallback only. See
+`docs/ops/send-quotas.md` for the operational state machine, retention policy
+and the deferred per-account settings, emergency stop and bounce suppression.
 
 ## Verified by tests
 
@@ -665,8 +669,8 @@ scripted providers:
 - a definitive provider failure refunds the slot but keeps pacing, a successful
   send consumes it, and a network, timeout or unknown outcome keeps it consumed;
 - a receipt replay returns the original message id without reserving again;
-- the next UTC day creates a new row, and an existing row keeps the cap it was
-  created with when the configured default changes;
+- the next UTC day creates a new row, and changing the owner cap updates an
+  existing row's stored limit immediately, including a day already in progress;
 - out-of-range repository inputs are clamped, and the environment bounds reject
   values outside 1–10,000 and 0–3,600;
 - the scheduled dispatcher retries a `rate-limited` row with backoff and only
@@ -759,9 +763,9 @@ scheduled**, and asserts the draft is back in Drafts. No provider is contacted.
 - **Drip scheduling and batches.** Batch pacing, reorder, pause/resume/cancel,
   overdue re-pacing and the 30-email worked example.
 - **Calendar grouping and a calendar strip.** Rows are a flat ordered list.
-- **Per-account quota settings UI.** The env-configured `SEND_DAILY_CAP` and
-  `SEND_MIN_INTERVAL_SECONDS` are enforced today, but there is no settings page
-  to override them per account or change them with step-up.
+- **Per-account quota settings UI.** The owner-wide daily cap is configurable in
+  Scheduling; `SEND_MIN_INTERVAL_SECONDS` remains environment-only. There is no
+  per-account override or step-up flow for changing either.
 - **Emergency stop and bounce-based suppression.** No header-menu switch pauses
   every batch/dispatcher, and blocked or bounced recipients are not suppressed
   by the send pipeline yet. Both belong to the remaining Phase 8 abuse work.

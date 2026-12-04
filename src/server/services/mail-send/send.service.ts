@@ -36,6 +36,7 @@ import {
   warnClaimCleanupFailed,
 } from "@/server/repositories/draft-send.repository";
 import { getReplySourceMessage } from "@/server/repositories/mail-send.repository";
+import { getOwnerProfile } from "@/server/repositories/owner-profile.repository";
 import {
   releaseSendQuota,
   reserveSendQuota,
@@ -272,12 +273,14 @@ async function sendClaimedDraft(
   // All local validation and message construction succeeded. Reserve the
   // account's single daily/pacing slot immediately before the provider call, so
   // malformed drafts and attachment failures never consume quota and an
-  // overlapping send cannot race past the cap.
+  // overlapping send cannot race past the cap. The owner's scheduling setting
+  // is authoritative; the environment cap only bootstraps an unclaimed install.
   const env = getServerEnv();
+  const profile = await getOwnerProfile(db);
   const reserved = await reserveSendQuota(
     account.id,
     now,
-    env.SEND_DAILY_CAP,
+    profile?.defaultDailySendCap ?? env.SEND_DAILY_CAP,
     env.SEND_MIN_INTERVAL_SECONDS,
     db,
   );

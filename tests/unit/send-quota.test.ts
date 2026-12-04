@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
 
 import { eq } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
 import { setDatabaseForTesting } from "@/lib/db/client";
-import { accountSendQuota, scheduledEmails } from "@/lib/db/schema";
+import { accountSendQuota, ownerProfile, scheduledEmails } from "@/lib/db/schema";
+import { getServerEnv, resetServerEnvForTesting } from "@/lib/env";
 import type { DraftFields } from "@/lib/mail/compose";
 import {
   clampSendDailyCap,
@@ -13,6 +14,10 @@ import {
 } from "@/lib/mail/send-quota";
 import { createMailAccount } from "@/server/repositories/mail-accounts.repository";
 import { createDraftWithFields, getDraft } from "@/server/repositories/drafts.repository";
+import {
+  claimOwnerProfile,
+  updateOwnerProfile,
+} from "@/server/repositories/owner-profile.repository";
 import { enqueueScheduledEmail } from "@/server/repositories/scheduled-emails.repository";
 import { releaseSendQuota, reserveSendQuota } from "@/server/repositories/send-quota.repository";
 import { runScheduledSendTick } from "@/server/services/mail-send/scheduled-send.service";
@@ -23,6 +28,7 @@ const NOW = new Date("2026-05-04T09:00:00Z");
 const QUOTA_DATE = "2026-05-04";
 const INTERVAL_MS = 3_000;
 const MINUTE = 60_000;
+const OWNER_EMAIL = "owner@example.com";
 
 let database: TestDatabase;
 
@@ -85,6 +91,40 @@ async function readQuotaRows(accountId: string) {
     .select()
     .from(accountSendQuota)
     .where(eq(accountSendQuota.accountId, accountId));
+}
+
+async function resetOwnerProfile(): Promise<void> {
+  await database.db.delete(ownerProfile);
+}
+
+async function setOwnerDailyCap(cap: number): Promise<void> {
+  const owner = await claimOwnerProfile({ email: OWNER_EMAIL }, database.db);
+  await updateOwnerProfile(owner.id, { defaultDailySendCap: cap }, database.db);
+}
+
+async function withSendDailyCapEnv<T>(cap: number, run: () => Promise<T>): Promise<T> {
+  const previous = process.env.SEND_DAILY_CAP;
+  process.env.SEND_DAILY_CAP = String(cap);
+  resetServerEnvForTesting();
+  try {
+    return await run();
+  } finally {
+    if (previous === undefined) {
+      delete process.env.SEND_DAILY_CAP;
+    } else {
+      process.env.SEND_DAILY_CAP = previous;
+    }
+    resetServerEnvForTesting();
+  }
+}
+
+async function seedAndSend(accountId: string, at: Date, fetchImpl: typeof fetch) {
+  const draftId = await seedDraft(accountId);
+  return sendDraft(
+    draftId,
+    { version: 1, idempotencyKey: randomUUID() },
+    { db: database.db, now: at, fetchImpl },
+  );
 }
 
 function scriptedFetch(status: number, calls: { count: number }): typeof fetch {
@@ -194,6 +234,28 @@ describe("send quota repository", () => {
     expect((await readQuotaRows(accountId))[0]?.sentCount).toBe(1);
   });
 
+  it("serializes concurrent reservations against a lowered cap", async () => {
+    const accountId = await seedAccount();
+    await database.db.insert(accountSendQuota).values({
+      accountId,
+      quotaDate: QUOTA_DATE,
+      sentCount: 1,
+      dailyCap: 100,
+      nextAllowedSendAt: null,
+    });
+
+    const results = await Promise.all([
+      reserveSendQuota(accountId, NOW, 1, 0, database.db),
+      reserveSendQuota(accountId, NOW, 1, 0, database.db),
+    ]);
+
+    expect(results.filter((result) => !result.ok && result.error === "daily-limit")).toHaveLength(
+      2,
+    );
+    const [row] = await readQuotaRows(accountId);
+    expect(row).toMatchObject({ sentCount: 1, dailyCap: 1 });
+  });
+
   it("refunds without rewinding pacing and never drops below zero", async () => {
     const accountId = await seedAccount();
     const reserved = await reserveSendQuota(accountId, NOW, 500, 3, database.db);
@@ -227,7 +289,7 @@ describe("send quota repository", () => {
     expect(rows.find((row) => row.quotaDate === "2026-05-05")?.dailyCap).toBe(500);
   });
 
-  it("keeps an existing row's cap when the configured default changes", async () => {
+  it("applies a changed cap to an existing UTC-day row immediately", async () => {
     const accountId = await seedAccount();
     await database.db.insert(accountSendQuota).values({
       accountId,
@@ -238,25 +300,29 @@ describe("send quota repository", () => {
     });
 
     expect((await reserveSendQuota(accountId, NOW, 500, 0, database.db)).ok).toBe(true);
+    const [raised] = await readQuotaRows(accountId);
+    expect(raised).toMatchObject({ sentCount: 1, dailyCap: 500 });
+
+    await database.db
+      .update(accountSendQuota)
+      .set({ sentCount: 3 })
+      .where(eq(accountSendQuota.accountId, accountId));
     const next = new Date(NOW.getTime() + 1);
-    expect((await reserveSendQuota(accountId, next, 500, 0, database.db)).ok).toBe(true);
-    const third = await reserveSendQuota(
+    const lowered = await reserveSendQuota(accountId, next, 2, 0, database.db);
+    expect(lowered).toEqual({ ok: false, error: "daily-limit" });
+    const [tightened] = await readQuotaRows(accountId);
+    expect(tightened).toMatchObject({ sentCount: 3, dailyCap: 2 });
+
+    const allowed = await reserveSendQuota(
       accountId,
-      new Date(NOW.getTime() + 2),
-      500,
+      new Date(next.getTime() + 1),
+      5,
       0,
       database.db,
     );
-
-    expect(third).toEqual({ ok: false, error: "daily-limit" });
-    const rows = await readQuotaRows(accountId);
-    expect(rows).toHaveLength(1);
-    expect(rows[0]).toMatchObject({ quotaDate: QUOTA_DATE, sentCount: 2, dailyCap: 2 });
-
-    const tomorrow = new Date("2026-05-05T00:00:00.000Z");
-    await reserveSendQuota(accountId, tomorrow, 500, 0, database.db);
-    const nextDay = (await readQuotaRows(accountId)).find((row) => row.quotaDate === "2026-05-05");
-    expect(nextDay?.dailyCap).toBe(500);
+    expect(allowed.ok).toBe(true);
+    const [relaxed] = await readQuotaRows(accountId);
+    expect(relaxed).toMatchObject({ sentCount: 4, dailyCap: 5 });
   });
 
   it("clamps an out-of-range cap and interval at the repository boundary", async () => {
@@ -274,6 +340,10 @@ describe("send quota repository", () => {
 });
 
 describe("send pipeline quota integration", () => {
+  beforeEach(async () => {
+    await resetOwnerProfile();
+  });
+
   it("reserves on success and does not reserve again for a receipt replay", async () => {
     const accountId = await seedAccount();
     const draftId = await seedDraft(accountId);
@@ -340,7 +410,8 @@ describe("send pipeline quota integration", () => {
     expect((await readQuotaRows(accountId))[0]?.sentCount).toBe(2);
   });
 
-  it("rate-limits at the daily cap without calling the provider", async () => {
+  it("rate-limits at the owner's daily cap without calling the provider", async () => {
+    await setOwnerDailyCap(1);
     const accountId = await seedAccount();
     const draftId = await seedDraft(accountId);
     await database.db.insert(accountSendQuota).values({
@@ -530,5 +601,152 @@ describe("send pipeline quota integration", () => {
     expect(secondTick).toMatchObject({ attempted: 1, sent: 1, failed: 0 });
     expect(calls.count).toBe(2);
     expect((await readQuotaRows(accountId))[0]?.sentCount).toBe(2);
+  });
+});
+
+describe("owner daily cap enforcement", () => {
+  beforeEach(async () => {
+    await resetOwnerProfile();
+  });
+
+  it("enforces the owner profile cap below the environment fallback", async () => {
+    expect(getServerEnv().SEND_DAILY_CAP).toBeGreaterThan(1);
+    await setOwnerDailyCap(1);
+    const accountId = await seedAccount();
+    const fetchImpl = scriptedFetch(200, { count: 0 });
+
+    expect((await seedAndSend(accountId, NOW, fetchImpl)).ok).toBe(true);
+    const blocked = await seedAndSend(accountId, new Date(NOW.getTime() + INTERVAL_MS), fetchImpl);
+
+    expect(blocked).toEqual({ ok: false, error: "rate-limited", status: 429 });
+    expect((await readQuotaRows(accountId))[0]).toMatchObject({ sentCount: 1, dailyCap: 1 });
+  });
+
+  it("allows sends beyond the environment fallback when the profile cap is higher", async () => {
+    await withSendDailyCapEnv(1, async () => {
+      await setOwnerDailyCap(3);
+      const accountId = await seedAccount();
+      const fetchImpl = scriptedFetch(200, { count: 0 });
+
+      for (let index = 0; index < 3; index += 1) {
+        const sent = await seedAndSend(
+          accountId,
+          new Date(NOW.getTime() + index * INTERVAL_MS),
+          fetchImpl,
+        );
+        expect(sent.ok).toBe(true);
+      }
+
+      const blocked = await seedAndSend(
+        accountId,
+        new Date(NOW.getTime() + 3 * INTERVAL_MS),
+        fetchImpl,
+      );
+
+      expect(blocked).toEqual({ ok: false, error: "rate-limited", status: 429 });
+      expect((await readQuotaRows(accountId))[0]).toMatchObject({ sentCount: 3, dailyCap: 3 });
+    });
+  });
+
+  it("applies a lowered cap below the day's sent count immediately", async () => {
+    await setOwnerDailyCap(10);
+    const accountId = await seedAccount();
+    const fetchImpl = scriptedFetch(200, { count: 0 });
+
+    for (let index = 0; index < 3; index += 1) {
+      const sent = await seedAndSend(
+        accountId,
+        new Date(NOW.getTime() + index * INTERVAL_MS),
+        fetchImpl,
+      );
+      expect(sent.ok).toBe(true);
+    }
+
+    await setOwnerDailyCap(2);
+    const blocked = await seedAndSend(
+      accountId,
+      new Date(NOW.getTime() + 3 * INTERVAL_MS),
+      fetchImpl,
+    );
+
+    expect(blocked).toEqual({ ok: false, error: "rate-limited", status: 429 });
+    expect((await readQuotaRows(accountId))[0]).toMatchObject({ sentCount: 3, dailyCap: 2 });
+  });
+
+  it("applies a raised cap to the current day after a rejection", async () => {
+    await setOwnerDailyCap(2);
+    const accountId = await seedAccount();
+    const fetchImpl = scriptedFetch(200, { count: 0 });
+
+    expect((await seedAndSend(accountId, NOW, fetchImpl)).ok).toBe(true);
+    expect(
+      (await seedAndSend(accountId, new Date(NOW.getTime() + INTERVAL_MS), fetchImpl)).ok,
+    ).toBe(true);
+    const blocked = await seedAndSend(
+      accountId,
+      new Date(NOW.getTime() + 2 * INTERVAL_MS),
+      fetchImpl,
+    );
+    expect(blocked).toEqual({ ok: false, error: "rate-limited", status: 429 });
+
+    await setOwnerDailyCap(5);
+    expect(
+      (await seedAndSend(accountId, new Date(NOW.getTime() + 3 * INTERVAL_MS), fetchImpl)).ok,
+    ).toBe(true);
+    expect(
+      (await seedAndSend(accountId, new Date(NOW.getTime() + 4 * INTERVAL_MS), fetchImpl)).ok,
+    ).toBe(true);
+    expect((await readQuotaRows(accountId))[0]).toMatchObject({ sentCount: 4, dailyCap: 5 });
+  });
+
+  it("uses the same profile cap for every account", async () => {
+    await setOwnerDailyCap(2);
+    const firstAccount = await seedAccount();
+    const secondAccount = await seedAccount();
+    const fetchImpl = scriptedFetch(200, { count: 0 });
+
+    for (const accountId of [firstAccount, secondAccount]) {
+      expect((await seedAndSend(accountId, NOW, fetchImpl)).ok).toBe(true);
+      expect(
+        (await seedAndSend(accountId, new Date(NOW.getTime() + INTERVAL_MS), fetchImpl)).ok,
+      ).toBe(true);
+      const blocked = await seedAndSend(
+        accountId,
+        new Date(NOW.getTime() + 2 * INTERVAL_MS),
+        fetchImpl,
+      );
+      expect(blocked).toEqual({ ok: false, error: "rate-limited", status: 429 });
+      expect((await readQuotaRows(accountId))[0]).toMatchObject({ sentCount: 2, dailyCap: 2 });
+    }
+  });
+
+  it("falls back to the environment cap when no owner profile exists", async () => {
+    await withSendDailyCapEnv(1, async () => {
+      await resetOwnerProfile();
+      const accountId = await seedAccount();
+      const fetchImpl = scriptedFetch(200, { count: 0 });
+
+      expect((await seedAndSend(accountId, NOW, fetchImpl)).ok).toBe(true);
+      const blocked = await seedAndSend(
+        accountId,
+        new Date(NOW.getTime() + INTERVAL_MS),
+        fetchImpl,
+      );
+
+      expect(blocked).toEqual({ ok: false, error: "rate-limited", status: 429 });
+      expect((await readQuotaRows(accountId))[0]).toMatchObject({ sentCount: 1, dailyCap: 1 });
+    });
+  });
+
+  it("clamps an out-of-range profile cap before storing it", async () => {
+    await setOwnerDailyCap(50_000);
+    const accountId = await seedAccount();
+    const fetchImpl = scriptedFetch(200, { count: 0 });
+
+    expect((await seedAndSend(accountId, NOW, fetchImpl)).ok).toBe(true);
+    expect((await readQuotaRows(accountId))[0]).toMatchObject({
+      sentCount: 1,
+      dailyCap: 10_000,
+    });
   });
 });

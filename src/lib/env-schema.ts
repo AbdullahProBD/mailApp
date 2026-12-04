@@ -100,8 +100,9 @@ export const serverEnvSchema = z.object({
     .max(100_000, "DEFAULT_DAILY_SEND_CAP must be at most 100000")
     .default(500),
   /**
-   * Per-account send-safety cap for a UTC day. Existing `account_send_quota`
-   * rows keep the cap they were created with; a new UTC day uses this value.
+   * Fallback per-account send-safety cap for a UTC day. The owner profile's
+   * `defaultDailySendCap` is authoritative; this value is used only while the
+   * profile is unavailable. A new UTC day starts from the current profile cap.
    */
   SEND_DAILY_CAP: z.coerce
     .number()

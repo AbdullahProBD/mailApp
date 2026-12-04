@@ -106,7 +106,7 @@ export function SchedulingSettingsForm({ initial }: { initial: SchedulingPrefere
           }}
         />
         <span className="mt-1 block text-xs font-normal text-muted-foreground">
-          Sending pauses when an account reaches this many messages in a day.
+          Applies to every account for the current UTC day; a change takes effect on the next send.
         </span>
       </label>
 

@@ -124,7 +124,8 @@ timeout` with friendly messages; raw server responses never reach the UI or logs
   checks. Send instants stay full-precision `timestamptz`.
 - **v2 environment limits**: `DRIP_DEFAULT_INTERVAL_SECONDS` (20),
   `MAX_BATCH_SIZE` (500), `MAX_PENDING_SCHEDULED_EMAILS` (2000),
-  `DEFAULT_DAILY_SEND_CAP` (500), `SEND_DAILY_CAP` (500, bounded 1–10,000) and
+  `DEFAULT_DAILY_SEND_CAP` (500), `SEND_DAILY_CAP` (500, bounded 1–10,000;
+  fallback only, the owner profile's daily cap is authoritative) and
   `SEND_MIN_INTERVAL_SECONDS` (3, bounded 0–3,600), validated at boot.
 
 ## Security decisions

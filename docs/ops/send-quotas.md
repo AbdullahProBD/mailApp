@@ -7,25 +7,34 @@ later** cannot bypass the limit.
 
 ## Configuration
 
-| Variable                    | Default | Accepted range | Effect                                             |
-| --------------------------- | ------- | -------------- | -------------------------------------------------- |
-| `SEND_DAILY_CAP`            | 500     | 1–10,000       | Sends allowed per account per UTC day              |
-| `SEND_MIN_INTERVAL_SECONDS` | 3       | 0–3,600        | Minimum seconds between two sends from one account |
+| Variable                    | Default | Accepted range | Effect                                                       |
+| --------------------------- | ------- | -------------- | ------------------------------------------------------------ |
+| `SEND_DAILY_CAP`            | 500     | 1–10,000       | Fallback cap used only when the owner profile is unavailable |
+| `SEND_MIN_INTERVAL_SECONDS` | 3       | 0–3,600        | Minimum seconds between two sends from one account           |
 
 Both are validated at boot like the other server variables. `0` disables pacing
-but not the daily cap. `DEFAULT_DAILY_SEND_CAP` is the owner-profile default used
-by settings and data import; the runtime quota uses `SEND_DAILY_CAP`.
+but not the daily cap. `DEFAULT_DAILY_SEND_CAP` remains the owner-profile default
+used by settings and data import.
 
-A quota row is created on the first send of a UTC day with that day's configured
-cap. **The row keeps its cap for the rest of the day.** Changing `SEND_DAILY_CAP`
-applies to the next UTC day, so an in-progress day is never retroactively
-lowered or raised. To reset a day deliberately, an operator would need to delete
-that account's row for the date; there is no UI for this.
+The authoritative daily cap is the owner's **Scheduling → Daily send cap per
+account** setting (`owner_profile.default_daily_send_cap`). Every reservation
+reads the current profile value and clamps it to 1–10,000. `SEND_DAILY_CAP` is a
+bootstrap/fallback for an unclaimed profile or a deployment where the row is
+missing; it is not the normal runtime control.
+
+The `(account_id, quota_date)` row is inserted on the first send of a UTC day.
+Every reservation, including one that is rejected, writes the clamped current
+cap to that row under the row lock before checking `sent_count`. Changing the
+setting therefore applies to the current UTC day and every account on the next
+reservation: lowering it below the day's `sent_count` blocks immediately while
+storing the tighter limit; raising it allows more sends the same day. No
+migration or row reset is needed.
 
 ## Behaviour
 
 - `reserveSendQuota` inserts or locks the `(account_id, quota_date)` row in one
-  transaction. The `FOR UPDATE` lock serializes overlapping sends.
+  transaction, then writes the latest clamped cap. The `FOR UPDATE` lock
+  serializes overlapping sends and ensures they all read the same cap.
 - If `sent_count >= daily_cap`, the send returns the existing `rate-limited`
   error with HTTP 429 and the provider is not called.
 - If `next_allowed_send_at` is in the future, the send also returns
@@ -54,8 +63,9 @@ still applies to the new day.
 ## Operations
 
 - Growing `rate-limited` counts in `/api/cron/send` mean an account is waiting
-  for its interval or has hit the daily cap. Check the account and
-  `SEND_DAILY_CAP` before raising it; provider limits may be lower.
+  for its interval or has hit the daily cap. Check the account and the owner's
+  Scheduling daily cap before raising it; provider limits may be lower.
+  `SEND_DAILY_CAP` is relevant only while the owner profile is unavailable.
 - A definitive provider failure returns a stable error such as
   `provider-auth`, `provider-rejected` or `smtp-not-configured` and refunds the
   slot. The draft remains available for a later retry.
