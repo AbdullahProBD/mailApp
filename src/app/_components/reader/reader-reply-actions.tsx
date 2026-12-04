@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button";
 import { useToast } from "@/components/ui/toast";
 import { useCompose } from "@/features/compose/compose-provider";
 
-type ComposeMode = "reply" | "reply-all" | "forward";
+type ComposeMode = "reply" | "reply-all" | "forward" | "edit";
 
 const ERROR_MESSAGES: Record<string, string> = {
   "not-found": "This conversation no longer exists.",
@@ -24,14 +24,15 @@ interface DraftResponse {
 }
 
 async function createDraft(messageId: string, mode: ComposeMode): Promise<string> {
-  const endpoint = mode === "forward" ? "forward" : "reply";
+  const endpoint = mode === "forward" ? "forward" : mode === "edit" ? "edit" : "reply";
+  const sendsMode = mode === "reply" || mode === "reply-all";
   const response = await fetch(`/api/mail/messages/${messageId}/${endpoint}`, {
     method: "POST",
     headers: {
       accept: "application/json",
-      ...(mode === "forward" ? {} : { "content-type": "application/json" }),
+      ...(sendsMode ? { "content-type": "application/json" } : {}),
     },
-    ...(mode === "forward" ? {} : { body: JSON.stringify({ mode }) }),
+    ...(sendsMode ? { body: JSON.stringify({ mode }) } : {}),
   });
   const payload = (await response.json().catch(() => null)) as DraftResponse | null;
   if (!response.ok || !payload?.ok || !payload.draftId) {
@@ -40,8 +41,14 @@ async function createDraft(messageId: string, mode: ComposeMode): Promise<string
   return payload.draftId;
 }
 
-/** Reader header actions that create a reply, reply-all or forward draft. */
-export function ReaderReplyActions({ messageId }: { messageId: string }) {
+interface ReaderReplyActionsProps {
+  messageId: string;
+  /** The latest message was sent from one of the owner's addresses. */
+  canEditAsNew: boolean;
+}
+
+/** Reader header actions that create reply, reply-all, forward or edit drafts. */
+export function ReaderReplyActions({ messageId, canEditAsNew }: ReaderReplyActionsProps) {
   const { canCompose, openDraft } = useCompose();
   const { toast } = useToast();
   const [busy, setBusy] = useState<ComposeMode | null>(null);
@@ -53,8 +60,14 @@ export function ReaderReplyActions({ messageId }: { messageId: string }) {
       await openDraft(await createDraft(messageId, mode));
     } catch (error) {
       const code = error instanceof Error ? error.message : "request-failed";
+      const title =
+        mode === "forward"
+          ? "Could not start a forward"
+          : mode === "edit"
+            ? "Could not start editing"
+            : "Could not start a reply";
       toast({
-        title: mode === "forward" ? "Could not start a forward" : "Could not start a reply",
+        title,
         description: ERROR_MESSAGES[code] ?? "Check your connection and try again.",
         tone: "danger",
       });
@@ -106,6 +119,23 @@ export function ReaderReplyActions({ messageId }: { messageId: string }) {
       >
         Forward
       </Button>
+      {canEditAsNew ? (
+        <Button
+          size="sm"
+          variant="secondary"
+          loading={busy === "edit"}
+          disabled={!canCompose || busy !== null}
+          title={
+            canCompose ? "Open this sent message as a new draft" : "Connect a mail account first"
+          }
+          leadingIcon={<Icon name="edit" size={14} />}
+          onClick={() => {
+            void start("edit");
+          }}
+        >
+          Edit as new
+        </Button>
+      ) : null}
     </div>
   );
 }
