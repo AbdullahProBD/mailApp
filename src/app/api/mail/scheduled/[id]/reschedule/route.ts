@@ -69,7 +69,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     return NextResponse.json({ ok: false, error: "invalid" }, { status: 422, headers: HEADERS });
   }
 
-  const result = await rescheduleScheduledSend(id, parsed.data);
+  const result = await rescheduleScheduledSend(id, parsed.data, { actor: authenticated.owner.id });
   if (!result.ok) {
     return NextResponse.json(
       { ok: false, error: result.error },

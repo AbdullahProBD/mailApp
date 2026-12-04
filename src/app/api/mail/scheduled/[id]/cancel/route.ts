@@ -42,7 +42,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     return NextResponse.json({ ok: false, error: "not-found" }, { status: 404, headers: HEADERS });
   }
 
-  const result = await cancelScheduledSend(id);
+  const result = await cancelScheduledSend(id, { actor: authenticated.owner.id });
   if (!result.ok) {
     return NextResponse.json(
       { ok: false, error: result.error },

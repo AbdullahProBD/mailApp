@@ -191,6 +191,7 @@ export async function listActiveScheduledEmails(
     .select({
       id: scheduledEmails.id,
       state: scheduledEmails.state,
+      draftId: drafts.id,
       sendAtUtc: scheduledEmails.sendAtUtc,
       timeZone: scheduledEmails.timeZone,
       subject: drafts.subject,
@@ -215,6 +216,7 @@ export async function listActiveScheduledEmails(
   return rows.map((row) => ({
     id: row.id,
     state: (row.state === "sending" ? "sending" : "scheduled") satisfies ActiveScheduledState,
+    draftId: row.draftId,
     sendAtUtc: row.sendAtUtc.toISOString(),
     timeZone: row.timeZone,
     subject: row.subject ?? "",

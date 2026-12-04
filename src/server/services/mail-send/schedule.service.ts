@@ -13,6 +13,10 @@ import {
   findActiveScheduledEmailForDraft,
   findScheduledEmailByIdempotencyKey,
 } from "@/server/repositories/scheduled-emails.repository";
+import {
+  appendScheduleAudit,
+  type ScheduleAuditWriter,
+} from "@/server/services/mail-send/schedule-audit";
 
 export type ScheduleDraftError =
   "invalid" | "not-found" | "conflict" | "recipients-required" | "account-unavailable";
@@ -33,6 +37,10 @@ export interface ScheduleDraftOptions {
   /** Fixed clock for deterministic tests. */
   now?: Date;
   db?: DbExecutor;
+  /** Authenticated owner recorded on the audit entry. */
+  actor?: string;
+  /** Test seam for the best-effort audit append. */
+  audit?: ScheduleAuditWriter;
 }
 
 function failure(error: ScheduleDraftError): ScheduleDraftResult {
@@ -83,8 +91,9 @@ export async function scheduleDraft(
 
   const db = options.db ?? getDb();
 
+  let outcome: { result: ScheduleDraftResult; created: boolean };
   try {
-    return await withTransaction(db, async (transaction) => {
+    outcome = await withTransaction(db, async (transaction) => {
       // A retry after a lost response must return the original row, not create a
       // second send. This lookup deliberately happens before the version check:
       // the draft may have been autosaved between the first attempt and the retry.
@@ -93,32 +102,39 @@ export async function scheduleDraft(
         transaction,
       );
       if (existing) {
-        if (existing.draftId !== draftId) return failure("conflict");
+        if (existing.draftId !== draftId) {
+          return { result: failure("conflict"), created: false };
+        }
         return {
-          ok: true,
-          scheduledEmailId: existing.id,
-          sendAtUtc: existing.sendAtUtc,
+          result: {
+            ok: true,
+            scheduledEmailId: existing.id,
+            sendAtUtc: existing.sendAtUtc,
+          },
+          created: false,
         };
       }
 
       const draft = await getDraft(draftId, transaction);
-      if (!draft) return failure("not-found");
-      if (draft.version !== parsed.data.version) return failure("conflict");
+      if (!draft) return { result: failure("not-found"), created: false };
+      if (draft.version !== parsed.data.version) {
+        return { result: failure("conflict"), created: false };
+      }
       // A queued draft is hidden from Drafts, so an addressing mistake cannot
       // be fixed before the dispatcher runs. Reject it at creation instead of
       // guaranteeing a dead letter.
       if (draft.to.length + draft.cc.length + draft.bcc.length === 0) {
-        return failure("recipients-required");
+        return { result: failure("recipients-required"), created: false };
       }
 
       // A different key must not queue a second copy while this draft is already
       // waiting or being delivered. Failed/cancelled rows do not block a resend.
       const active = await findActiveScheduledEmailForDraft(draftId, transaction);
-      if (active) return failure("conflict");
+      if (active) return { result: failure("conflict"), created: false };
 
       const account = await getMailAccount(draft.accountId, transaction);
       if (!account || account.status === "disconnected") {
-        return failure("account-unavailable");
+        return { result: failure("account-unavailable"), created: false };
       }
 
       const row = await enqueueScheduledEmail(
@@ -138,9 +154,12 @@ export async function scheduleDraft(
       );
 
       return {
-        ok: true,
-        scheduledEmailId: row.id,
-        sendAtUtc: row.sendAtUtc,
+        result: {
+          ok: true,
+          scheduledEmailId: row.id,
+          sendAtUtc: row.sendAtUtc,
+        },
+        created: true,
       };
     });
   } catch (error) {
@@ -149,4 +168,23 @@ export async function scheduleDraft(
     if (isActiveDraftUniqueViolation(error)) return failure("conflict");
     throw error;
   }
+
+  const { result, created } = outcome;
+  if (result.ok && created) {
+    // Written after the transaction commits: an audit failure must never abort
+    // or roll back a queue insert. An idempotent replay returns the original row
+    // and does not record a second "create".
+    await appendScheduleAudit(
+      {
+        action: "mail.schedule.create",
+        actor: options.actor ?? "owner",
+        scheduledEmailId: result.scheduledEmailId,
+        timeZone: parsed.data.timeZone,
+      },
+      db,
+      options.audit,
+    );
+  }
+
+  return result;
 }
