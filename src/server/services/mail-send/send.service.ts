@@ -4,6 +4,7 @@ import { z } from "zod";
 
 import { CryptoError, decryptBytes } from "@/lib/crypto";
 import { getDb, type DbExecutor } from "@/lib/db/client";
+import { getServerEnv } from "@/lib/env";
 import { MAX_DRAFT_ATTACHMENT_BYTES } from "@/lib/mail/attachments";
 import type { DraftRecord } from "@/lib/mail/compose";
 import { logger } from "@/lib/logger";
@@ -35,6 +36,11 @@ import {
   warnClaimCleanupFailed,
 } from "@/server/repositories/draft-send.repository";
 import { getReplySourceMessage } from "@/server/repositories/mail-send.repository";
+import {
+  releaseSendQuota,
+  reserveSendQuota,
+  type SendQuotaReservation,
+} from "@/server/repositories/send-quota.repository";
 import { getFreshOAuthAccessToken } from "@/server/services/mail-oauth-tokens.service";
 import type { ImapClientFactory } from "@/server/services/mail-sync/imap.provider";
 import { sendGmailRaw } from "./gmail.provider";
@@ -81,6 +87,21 @@ const ERROR_STATUS: Record<MailSendErrorCode, number> = {
 
 function failure(error: MailSendErrorCode): SendDraftServiceResult {
   return { ok: false, error, status: ERROR_STATUS[error] };
+}
+
+/**
+ * Internal result of the claimed pipeline. `reservation` is non-null once a
+ * quota slot was consumed, so the caller can refund only a slot it actually
+ * took. A quota rejection never reserves and must not be refunded as if a
+ * provider attempt had failed.
+ */
+interface ClaimedSendOutcome {
+  result: SendDraftServiceResult;
+  reservation: SendQuotaReservation | null;
+}
+
+function claimedFailure(error: MailSendErrorCode): ClaimedSendOutcome {
+  return { result: failure(error), reservation: null };
 }
 
 function providerFailure(error: unknown): { error: MailSendErrorCode; auth: boolean } {
@@ -168,35 +189,35 @@ async function sendClaimedDraft(
   options: SendDraftOptions,
   db: DbExecutor,
   now: Date,
-): Promise<SendDraftServiceResult> {
+): Promise<ClaimedSendOutcome> {
   let draft: DraftRecord | null;
   try {
     draft = await getDraft(draftId, db);
   } catch (error) {
     // Stored JSON is re-validated on read. A malformed row must fail safely,
     // not crash the route or reach the provider.
-    return failure(error instanceof z.ZodError ? "invalid" : "send-failed");
+    return claimedFailure(error instanceof z.ZodError ? "invalid" : "send-failed");
   }
-  if (!draft) return failure("not-found");
-  if (draft.version !== input.version) return failure("conflict");
+  if (!draft) return claimedFailure("not-found");
+  if (draft.version !== input.version) return claimedFailure("conflict");
 
   if (draft.to.length + draft.cc.length + draft.bcc.length === 0) {
-    return failure("recipients-required");
+    return claimedFailure("recipients-required");
   }
 
   const account = await getMailAccount(draft.accountId, db);
   if (!account || account.status === "disconnected") {
-    return failure("account-unavailable");
+    return claimedFailure("account-unavailable");
   }
   if (account.status === "needs_reauth") {
-    return failure("account-needs-reauth");
+    return claimedFailure("account-needs-reauth");
   }
 
   let from = { address: account.address, name: account.displayName };
   if (draft.fromAliasId) {
     const aliases = await listAccountAliases(account.id, db);
     const alias = aliases.find((entry) => entry.id === draft.fromAliasId);
-    if (!alias) return failure("account-unavailable");
+    if (!alias) return claimedFailure("account-unavailable");
     from = { address: alias.address, name: alias.displayName ?? account.displayName };
   }
 
@@ -223,9 +244,9 @@ async function sendClaimedDraft(
       totalBytes += content.length;
       return { filename: attachment.filename, mimeType: attachment.mimeType, content };
     });
-    if (totalBytes > MAX_DRAFT_ATTACHMENT_BYTES) return failure("invalid");
+    if (totalBytes > MAX_DRAFT_ATTACHMENT_BYTES) return claimedFailure("invalid");
   } catch (error) {
-    return failure(error instanceof CryptoError ? "invalid" : "send-failed");
+    return claimedFailure(error instanceof CryptoError ? "invalid" : "send-failed");
   }
 
   let message: OutboundMessage;
@@ -245,8 +266,30 @@ async function sendClaimedDraft(
     });
   } catch (error) {
     const mapped = providerFailure(error);
-    return { ok: false, error: mapped.error, status: ERROR_STATUS[mapped.error] };
+    return { result: failure(mapped.error), reservation: null };
   }
+
+  // All local validation and message construction succeeded. Reserve the
+  // account's single daily/pacing slot immediately before the provider call, so
+  // malformed drafts and attachment failures never consume quota and an
+  // overlapping send cannot race past the cap.
+  const env = getServerEnv();
+  const reserved = await reserveSendQuota(
+    account.id,
+    now,
+    env.SEND_DAILY_CAP,
+    env.SEND_MIN_INTERVAL_SECONDS,
+    db,
+  );
+  if (!reserved.ok) {
+    // Both cap exhaustion and pacing reuse the existing 429 code. Nothing was
+    // reserved, so `sendDraft` only releases the draft claim and never refunds.
+    return { result: failure("rate-limited"), reservation: null };
+  }
+  const reservation: SendQuotaReservation = {
+    accountId: account.id,
+    quotaDate: reserved.quotaDate,
+  };
 
   try {
     await deliver(account, message, { ...options, now });
@@ -255,7 +298,10 @@ async function sendClaimedDraft(
     if (mapped.auth) {
       await setMailAccountStatus(account.id, "needs_reauth", db);
     }
-    return { ok: false, error: mapped.error, status: ERROR_STATUS[mapped.error] };
+    return {
+      result: { ok: false, error: mapped.error, status: ERROR_STATUS[mapped.error] },
+      reservation,
+    };
   }
 
   // Provider acceptance is the point of no return. Record the receipt and
@@ -292,9 +338,12 @@ async function sendClaimedDraft(
     logger.warn({ event: "mail.send.audit_failed" }, "Could not append send audit entry");
   }
   return {
-    ok: true,
-    messageId: completed.messageId,
-    ...(completed.deleted ? {} : { draftRetained: true }),
+    result: {
+      ok: true,
+      messageId: completed.messageId,
+      ...(completed.deleted ? {} : { draftRetained: true }),
+    },
+    reservation,
   };
 }
 
@@ -337,12 +386,13 @@ export async function sendDraft(
     return claim.error === "draft-missing" ? failure("not-found") : failure(claim.error);
   }
 
-  let result: SendDraftServiceResult;
+  let outcome: ClaimedSendOutcome;
   try {
-    result = await sendClaimedDraft(draftId, input, options, db, now);
+    outcome = await sendClaimedDraft(draftId, input, options, db, now);
   } catch {
     // An unexpected error after the claim is deliberately unknown: it may have
-    // happened after the provider accepted the message.
+    // happened after the provider accepted the message. Any reservation already
+    // taken stays consumed, which is the safe choice for an unknown outcome.
     try {
       await markDraftSendClaimUnknown(draftId, input.idempotencyKey, { now, db });
     } catch {
@@ -351,9 +401,24 @@ export async function sendDraft(
     return failure("send-failed");
   }
 
+  const result = outcome.result;
   if (!result.ok) {
+    const definitive = isDefinitiveSendFailure(result.error);
+    // A definitive failure proves the provider did not deliver. Refund exactly
+    // the slot this attempt reserved; a quota rejection has no reservation and
+    // an ambiguous/unknown outcome keeps its slot consumed.
+    if (definitive && outcome.reservation) {
+      try {
+        await releaseSendQuota(outcome.reservation.accountId, outcome.reservation.quotaDate, db);
+      } catch {
+        // Keeping the slot consumed is safe: a retry may be rate-limited until
+        // the next UTC day rather than exceeding the configured cap.
+        warnClaimCleanupFailed("mail.send.quota_refund_failed");
+      }
+    }
+
     try {
-      if (isDefinitiveSendFailure(result.error)) {
+      if (definitive) {
         await releaseDraftSendClaim(draftId, input.idempotencyKey, db);
       } else {
         await markDraftSendClaimUnknown(draftId, input.idempotencyKey, { now, db });

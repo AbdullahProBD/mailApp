@@ -1,5 +1,14 @@
 import { z } from "zod";
 
+import {
+  SEND_DAILY_CAP_DEFAULT,
+  SEND_DAILY_CAP_MAX,
+  SEND_DAILY_CAP_MIN,
+  SEND_MIN_INTERVAL_SECONDS_DEFAULT,
+  SEND_MIN_INTERVAL_SECONDS_MAX,
+  SEND_MIN_INTERVAL_SECONDS_MIN,
+} from "./mail/send-quota";
+
 /**
  * Environment schemas and pure parsers.
  *
@@ -90,6 +99,29 @@ export const serverEnvSchema = z.object({
     .min(1, "DEFAULT_DAILY_SEND_CAP must be at least 1")
     .max(100_000, "DEFAULT_DAILY_SEND_CAP must be at most 100000")
     .default(500),
+  /**
+   * Per-account send-safety cap for a UTC day. Existing `account_send_quota`
+   * rows keep the cap they were created with; a new UTC day uses this value.
+   */
+  SEND_DAILY_CAP: z.coerce
+    .number()
+    .int()
+    .min(SEND_DAILY_CAP_MIN, `SEND_DAILY_CAP must be at least ${String(SEND_DAILY_CAP_MIN)}`)
+    .max(SEND_DAILY_CAP_MAX, `SEND_DAILY_CAP must be at most ${String(SEND_DAILY_CAP_MAX)}`)
+    .default(SEND_DAILY_CAP_DEFAULT),
+  /** Minimum time between two sends from one account, shared by every send path. */
+  SEND_MIN_INTERVAL_SECONDS: z.coerce
+    .number()
+    .int()
+    .min(
+      SEND_MIN_INTERVAL_SECONDS_MIN,
+      `SEND_MIN_INTERVAL_SECONDS must be at least ${String(SEND_MIN_INTERVAL_SECONDS_MIN)}`,
+    )
+    .max(
+      SEND_MIN_INTERVAL_SECONDS_MAX,
+      `SEND_MIN_INTERVAL_SECONDS must be at most ${String(SEND_MIN_INTERVAL_SECONDS_MAX)}`,
+    )
+    .default(SEND_MIN_INTERVAL_SECONDS_DEFAULT),
   /** Have I Been Pwned range API base. Overridable so tests never hit the network. */
   HIBP_API_URL: z.url("HIBP_API_URL must be a valid URL").default("https://api.pwnedpasswords.com"),
   SENTRY_DSN: z.url("SENTRY_DSN must be a valid URL").optional(),
