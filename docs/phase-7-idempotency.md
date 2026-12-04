@@ -102,6 +102,11 @@ Definitive failures are `invalid`, `not-found`, `conflict`,
 delivery: `provider-network`, `provider-timeout`, `send-failed` and any
 unexpected exception.
 
+Since the Phase 8 quota slice, a definitive failure also refunds the account's
+quota slot. The retry may still be answered with `rate-limited` until the
+minimum send interval elapses or the next UTC day begins; the claim stays
+released, so the same key can retry once pacing allows.
+
 The success transaction also removes the claim for a retained draft. Deleting
 the draft cascades the claim anyway. A receipt conflict during acceptance does
 not fail the send; the existing receipt wins and its message id is returned.

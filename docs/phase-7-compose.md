@@ -257,18 +257,24 @@ The route enforces, in order:
 6. resolves the send-as alias, when one is set;
 7. loads the parent message for `In-Reply-To`/`References`;
 8. builds and sanitizes the message;
-9. delivers through the account's provider;
-10. on acceptance, writes the receipt and deletes the local draft only if its
+9. reserves one slot in the account's per-UTC-day quota and checks its minimum
+   send interval; a `daily-limit` or `too-soon` result returns `rate-limited`
+   (429) before any provider call and releases the draft claim;
+10. delivers through the account's provider;
+11. on acceptance, writes the receipt and deletes the local draft only if its
     version still matches the send snapshot, then appends a
     `mail.message.sent` audit entry.
 
 The draft is deleted only after the provider accepts the message. A definitive
-non-delivery failure keeps it intact and releases the claim so the same key may
-retry. Network, timeout and catch-all failures keep the claim as `unknown`, so a
-retry cannot silently send again. A newer edit made while the send was in flight
-is retained and reported with `draftRetained`. Provider authentication failures
-mark the account `needs_reauth` with the existing account status helper;
-transient failures do not change the account status.
+non-delivery failure keeps it intact, refunds the quota slot and releases the
+claim so the same key may retry once pacing allows. Network, timeout and
+catch-all failures keep the claim as `unknown` and keep the quota slot consumed,
+so a retry cannot silently send again. A newer edit made while the send was in
+flight is retained and reported with `draftRetained`. Provider authentication
+failures mark the account `needs_reauth` with the existing account status
+helper; transient failures do not change the account status. Quotas and pacing
+are covered in `docs/phase-8-scheduled-send.md` and
+`docs/ops/send-quotas.md`.
 
 ### Idempotency
 
@@ -363,7 +369,7 @@ real Graph reply threading may require the MIME send path in a later slice.
 | `provider-timeout`         | 504  | Provider timed out                                               |
 | `provider-rejected`        | 422  | Provider rejected the message or recipients                      |
 | `send-failed`              | 500  | Safe catch-all                                                   |
-| `rate-limited`             | 429  | Reserved for a later route-level limiter                         |
+| `rate-limited`             | 429  | Account daily cap reached or minimum send interval not elapsed   |
 | `send-in-progress`         | 409  | Another live request owns this draft's send claim                |
 | `send-unknown`             | 409  | A previous attempt may have reached the provider; do not resend  |
 
@@ -463,9 +469,10 @@ the route's auth, origin, UUID and status contract.
   synced correspondence; manual contacts, groups and Google/Microsoft address
   books are not built. See `docs/phase-7-contacts.md`.
 - **Bulk personalized send and drip scheduling.**
-- **Send quotas, per-account daily caps, emergency stop and send-level rate
-  limiting.** The composer's advisory pre-send confirmations are implemented,
-  but these enforced limits belong to the Phase 7/8 send-safety work; the route
-  has auth, origin checks and a small body limit today.
+- **Quota settings, emergency stop and bounce-based suppression.** Per-account
+  daily caps and pacing are enforced in the shared `sendDraft` pipeline
+  (`docs/phase-8-scheduled-send.md` and `docs/ops/send-quotas.md`), but there is
+  no settings UI to change them, no global emergency stop and no suppression of
+  blocked or bounced recipients yet.
 - **Graph MIME send.** The JSON `sendMail` path is implemented as specified;
   MIME delivery for reliable standard-header threading is a later slice.

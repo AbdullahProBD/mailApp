@@ -1,13 +1,16 @@
 # Phase 8 — Scheduled-send dispatcher foundation
 
-Status: the queue consumer, the composer's **Send later** creation flow and the
-**Scheduled** list with cancel/send-now are implemented. A saved draft can be
-queued from the composer with a strict wall-clock date/time and IANA zone, the
-server resolves the instant and bounds it to the next year, and an actively
-queued draft disappears from the Drafts list. The owner can inspect active rows,
-cancel one (which returns its draft to Drafts) or make one due now for the next
-dispatcher tick. Editing/rescheduling, duplication, drip batches and calendar
-grouping are not implemented yet.
+Status: the queue consumer, the composer's **Send later** creation flow, the
+**Scheduled** list with cancel/send-now, and per-account send quotas/pacing are
+implemented. A saved draft can be queued from the composer with a strict
+wall-clock date/time and IANA zone, the server resolves the instant and bounds it
+to the next year, and an actively queued draft disappears from the Drafts list.
+Every send through `sendDraft` now reserves one slot in the account's UTC-day
+quota and respects the account's minimum interval, so interactive and scheduled
+sends share the same cap. The owner can inspect active rows, cancel one (which
+returns its draft to Drafts) or make one due now for the next dispatcher tick.
+Editing/rescheduling, duplication, drip batches and calendar grouping are not
+implemented yet.
 
 ## Scope
 
@@ -31,12 +34,15 @@ Implemented:
 - `GET /api/mail/scheduled` plus `POST .../[id]/cancel` and
   `POST .../[id]/send-now`.
 - Drafts-list hiding for drafts in `scheduled` or `sending` state.
-- Unit coverage against PGlite, including concurrent claims and a reclaimed
-  lease replay.
+- Per-account, per-UTC-day send caps and a minimum send interval enforced in the
+  shared `sendDraft` pipeline. Definitive failures refund the reserved slot;
+  unknown outcomes keep it consumed.
+- Unit coverage against PGlite, including concurrent claims, a reclaimed
+  lease replay and concurrent quota reservations.
 
-Not implemented: editing/rescheduling, duplication, drip batches, per-account
-quotas and pacing, calendar grouping, notifications and an outbox entry. See
-**Deferred**.
+Not implemented: editing/rescheduling, duplication, drip batches, a settings UI
+for quotas, an emergency stop, bounce-based suppression, calendar grouping,
+notifications and an outbox entry. See **Deferred**.
 
 ## Schema
 
@@ -344,6 +350,83 @@ The scheduled row's `idempotency_key` is reused as the send key. Consequences:
   resolve in Sent. The queue retry rules are built around that limitation rather
   than promising more.
 
+## Send quotas and pacing
+
+The existing `account_send_quota` table (migration `0010`) is now the enforcement
+point for every path that calls `sendDraft`: interactive send, scheduled send and
+future drip batches. There is one row per account and **UTC calendar date**, so
+the cap rolls over at 00:00 UTC, not at the owner's local midnight. The owner's
+time zone affects display only.
+
+`reserveSendQuota(accountId, now, dailyCap, minIntervalSeconds, db)`:
+
+1. inserts the `(account_id, quota_date)` row if it does not exist, capturing the
+   configured cap;
+2. locks that row with `FOR UPDATE` inside a transaction;
+3. returns `daily-limit` when `sent_count >= daily_cap`;
+4. returns `too-soon` with the stored `next_allowed_send_at` when that timestamp
+   is still in the future;
+5. otherwise increments `sent_count`, sets
+   `next_allowed_send_at = now + interval` and returns `{ ok, quotaDate, retryAt }`.
+
+The insert-or-lock sequence makes concurrent sends serialize on the same row, so
+two overlapping dispatchers or requests cannot both pass the last slot. The
+interval is checked in the same transaction as the counter.
+
+Configuration comes from the server environment:
+
+| Variable                    | Default | Bounds   | Meaning                                         |
+| --------------------------- | ------- | -------- | ----------------------------------------------- |
+| `SEND_DAILY_CAP`            | 500     | 1–10,000 | Slots per account per UTC day                   |
+| `SEND_MIN_INTERVAL_SECONDS` | 3       | 0–3,600  | Minimum time between two sends from one account |
+
+`DEFAULT_DAILY_SEND_CAP` remains the owner-profile default used by settings and
+data import; the runtime quota uses `SEND_DAILY_CAP`. An existing quota row keeps
+the `daily_cap` it was created with, so lowering the environment cap does not
+retroactively reduce a day already in progress. The next UTC day creates a new
+row with the current configured cap.
+
+### Reservation and refund state machine
+
+```text
+receipt for key? ── yes ──► return the recorded message id (no reservation)
+        │ no
+        ▼
+claim draft (one live claim)
+        │
+        ▼
+validate and build the message locally
+        │
+        ▼
+reserve quota ── daily-limit / too-soon ──► 429 rate-limited, release claim,
+        │                                   never call the provider
+        │ ok (slot consumed)
+        ▼
+provider delivery
+        │
+        ├── accepted ─────────────────────► keep slot, write receipt
+        ├── definitive non-delivery ──────► refund slot, release claim
+        │   (auth/config/rejection/…)
+        └── network, timeout, ambiguous ──► keep slot, claim becomes unknown
+```
+
+- Only attempts that pass the cap and pacing check consume a slot.
+- `releaseSendQuota` decrements `sent_count` with a floor of zero and never
+  rewinds `next_allowed_send_at`. A refund restores capacity, not pacing, so an
+  immediate retry cannot hammer the provider.
+- A receipt short-circuits before the draft claim and quota reservation, so a
+  replayed idempotency key never takes a second slot.
+- `rate-limited` is the existing stable 429 code for both cap exhaustion and
+  pacing. The interactive route returns it unchanged; the scheduled dispatcher
+  treats it as transient, backs off and retries. The retry only consumes quota
+  when its reservation succeeds.
+- A database error during reservation is treated like any other unexpected error
+  after the claim: the outcome is unknown and the draft claim stays blocked. No
+  provider call is made.
+
+Quota rows are retained indefinitely for audit and troubleshooting. Bounded
+cleanup is deferred; a row is at most one small tuple per account per UTC day.
+
 ## Failure matrix
 
 Only stable codes or fixed messages are written to `last_error`. Provider text,
@@ -359,7 +442,9 @@ addresses, subjects and attachment bytes are never stored or returned.
 
 `rate-limited` is deliberate: it is a definitive interactive failure (the owner
 can decide to retry), but a queued row should wait for the provider instead of
-being discarded.
+being discarded. It also covers a quota `daily-limit` or `too-soon` rejection;
+those attempts never reached the provider and reserved no slot, so retrying them
+cannot consume a second quota slot.
 
 `markScheduledEmailFailed` waits `60 * 2^(attempts-1)` seconds, capped at one
 hour, and dead-letters at `attempts >= 5`. This slice uses the existing
@@ -443,13 +528,38 @@ the receipt prevents a duplicate delivery.
 
 ## Operations
 
-Apply migrations through `0029` before enabling the endpoint. Configure the
+Apply migrations through `0029` before enabling the endpoint (the quota table
+itself comes from `0010`; this slice needs no new migration). Configure the
 scheduler as described in `docs/ops/scheduler.md`. A missing or wrong
 `CRON_SECRET` yields `401`; growing `retried` with stable codes usually means
-provider throttling or an unreachable provider; growing `failed` identifies rows
-that need the owner to inspect the draft or account.
+provider throttling, an unreachable provider, or an account waiting on its
+`SEND_MIN_INTERVAL_SECONDS` pacing. Growing `failed` identifies rows that need
+the owner to inspect the draft or account.
+
+`SEND_DAILY_CAP` and `SEND_MIN_INTERVAL_SECONDS` are validated at boot. A change
+applies to new quota rows (new UTC days); a day already in progress keeps its
+stored cap. See `docs/ops/send-quotas.md` for the operational state machine,
+retention policy and the deferred settings UI, emergency stop and bounce
+suppression.
 
 ## Verified by tests
+
+`tests/unit/send-quota.test.ts` runs against PGlite with a fixed clock and
+scripted providers:
+
+- first reservation creates the UTC-day row and stores the next allowed instant;
+- a send inside the interval and a send at the daily cap both return
+  `rate-limited` without calling the provider or leaving a live claim;
+- two concurrent reservations against one cap slot produce exactly one success;
+- a definitive provider failure refunds the slot but keeps pacing, a successful
+  send consumes it, and a network, timeout or unknown outcome keeps it consumed;
+- a receipt replay returns the original message id without reserving again;
+- the next UTC day creates a new row, and an existing row keeps the cap it was
+  created with when the configured default changes;
+- out-of-range repository inputs are clamped, and the environment bounds reject
+  values outside 1–10,000 and 0–3,600;
+- the scheduled dispatcher retries a `rate-limited` row with backoff and only
+  consumes a second slot when the retry's reservation passes.
 
 `tests/unit/scheduled-send.test.ts` runs against PGlite and scripted providers:
 
@@ -518,8 +628,15 @@ asserts the draft is back in Drafts.
 - **Drip scheduling and batches.** Batch pacing, reorder, pause/resume/cancel,
   overdue re-pacing and the 30-email worked example.
 - **Calendar grouping and a calendar strip.** Rows are a flat ordered list.
-- **Per-account quotas and pacing.** `account_send_quota` exists but is not read
-  or updated by this dispatcher.
+- **Per-account quota settings UI.** The env-configured `SEND_DAILY_CAP` and
+  `SEND_MIN_INTERVAL_SECONDS` are enforced today, but there is no settings page
+  to override them per account or change them with step-up.
+- **Emergency stop and bounce-based suppression.** No header-menu switch pauses
+  every batch/dispatcher, and blocked or bounced recipients are not suppressed
+  by the send pipeline yet. Both belong to the remaining Phase 8 abuse work.
+- **Quota retention/cleanup.** `account_send_quota` rows are kept indefinitely;
+  a bounded delete of old UTC days is deferred. See
+  `docs/ops/send-quotas.md`.
 - **Timezone settings for scheduling.** The creation dialog uses the owner
   profile zone and the picker's selector, but there is no dedicated scheduling
   settings page or browser-zone mismatch prompt.
