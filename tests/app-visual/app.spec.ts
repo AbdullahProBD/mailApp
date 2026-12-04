@@ -433,9 +433,14 @@ test("owner setup and authenticated screens", async ({ page }) => {
   await expect(scheduledList).toContainText("A saved draft");
   await expect.poll(async () => scheduledTime.innerText()).not.toBe(beforeReschedule);
   await expect(page.locator("body")).not.toContainText(/\b\d{1,2}:\d{2}:\d{2}\b/);
+  // Dismiss the reschedule toast so the empty-state screenshot below does not
+  // capture a date that changes with the day the suite runs.
+  await page.getByRole("button", { name: "Dismiss notification" }).click();
+  await expect(page.locator('[role="status"]')).toHaveCount(0);
 
   await page.getByRole("button", { name: /Cancel scheduled send to ada@example.com/ }).click();
   await expect(page.getByText("Scheduled send cancelled")).toBeVisible();
+  await expect(page.locator('[role="status"]')).toHaveCount(1);
   await expect(page.getByText("Nothing scheduled")).toBeVisible();
   await expect(scheduledList).toBeHidden();
   await expect(page).toHaveScreenshot("scheduled-empty.png", { fullPage: true });
