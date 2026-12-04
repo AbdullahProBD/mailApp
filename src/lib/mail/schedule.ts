@@ -35,6 +35,23 @@ export const scheduleDraftSchema = z
 
 export type ScheduleDraftInput = z.input<typeof scheduleDraftSchema>;
 
+/**
+ * Strict body accepted by `POST /api/mail/scheduled/[id]/reschedule`.
+ *
+ * A reschedule identifies the target row in the path and carries only the new
+ * wall clock, so there is no draft version or idempotency key to replay: the
+ * same row is updated in place.
+ */
+export const rescheduleScheduledEmailSchema = z
+  .object({
+    timeZone: z.string().min(1).max(64),
+    localDate: z.string().regex(DATE_PATTERN),
+    localTime: z.string().regex(TIME_PATTERN),
+  })
+  .strict();
+
+export type RescheduleScheduledEmailInput = z.input<typeof rescheduleScheduledEmailSchema>;
+
 export interface LocalScheduleDateTime {
   year: number;
   month: number;

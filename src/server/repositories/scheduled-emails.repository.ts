@@ -265,6 +265,41 @@ export async function markScheduledEmailSendNow(
 }
 
 /**
+ * Moves a scheduled row to a new wall-clock instant without sending it.
+ *
+ * Only a `scheduled` row may move, so a concurrent claim wins as `conflict`
+ * instead of having its lease or attempt counter rewritten. The reschedule is a
+ * fresh intent: `send_at_utc`, `time_zone` and `local_send_time` are replaced,
+ * backoff and lease are cleared, and the attempt/error budget restarts at zero.
+ * The idempotency key and draft reference are deliberately untouched.
+ *
+ * Returns the updated instant, or null when the row is missing or not
+ * reschedulable.
+ */
+export async function rescheduleScheduledEmail(
+  emailId: string,
+  input: { sendAtUtc: Date; timeZone: string; localSendTime: Date },
+  now: Date = new Date(),
+  db: DbExecutor = getDb(),
+): Promise<Date | null> {
+  const rows = await db
+    .update(scheduledEmails)
+    .set({
+      sendAtUtc: input.sendAtUtc,
+      timeZone: input.timeZone,
+      localSendTime: input.localSendTime,
+      nextAttemptAt: null,
+      leaseExpiresAt: null,
+      attempts: 0,
+      lastError: null,
+      updatedAt: now,
+    })
+    .where(and(eq(scheduledEmails.id, emailId), eq(scheduledEmails.state, "scheduled")))
+    .returning({ sendAtUtc: scheduledEmails.sendAtUtc });
+  return rows[0]?.sendAtUtc ?? null;
+}
+
+/**
  * Counts how many rows are due, capped at `limit`.
  *
  * The dispatcher uses this for the `considered` and `skipped` counts without
