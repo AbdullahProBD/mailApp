@@ -122,6 +122,43 @@ export function formatMailboxTimestamp(
   return day(value);
 }
 
+/**
+ * Renders a seconds-free countdown: "due now", "in 4 min", "in 1 hr 20 min".
+ *
+ * The remaining time is rounded to whole minutes, matching the product rule
+ * that no UI screen ever shows seconds. A value less than half a minute away
+ * reads "due now" rather than "in 0 min".
+ */
+export function formatCountdown(
+  target: Date | number | string,
+  options: { now?: Date | number } = {},
+): string {
+  const targetMs =
+    typeof target === "number"
+      ? target
+      : target instanceof Date
+        ? target.getTime()
+        : new Date(target).getTime();
+  const nowMs = options.now instanceof Date ? options.now.getTime() : (options.now ?? Date.now());
+  if (!Number.isFinite(targetMs) || !Number.isFinite(nowMs)) return "due now";
+
+  const minutes = Math.round((targetMs - nowMs) / 60_000);
+  if (minutes <= 0) return "due now";
+  if (minutes < 60) return minutes === 1 ? "in 1 min" : `in ${String(minutes)} min`;
+
+  if (minutes < 24 * 60) {
+    const hours = Math.floor(minutes / 60);
+    const remainder = minutes % 60;
+    const hourLabel = hours === 1 ? "1 hr" : `${String(hours)} hr`;
+    return remainder === 0 ? `in ${hourLabel}` : `in ${hourLabel} ${String(remainder)} min`;
+  }
+
+  const days = Math.floor(minutes / (24 * 60));
+  const hours = Math.floor((minutes % (24 * 60)) / 60);
+  const dayLabel = days === 1 ? "1 day" : `${String(days)} days`;
+  return hours === 0 ? `in ${dayLabel}` : `in ${dayLabel} ${String(hours)} hr`;
+}
+
 /** Renders just the month name, e.g. "November". */
 export function formatMonth(
   value: Date | number,

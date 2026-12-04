@@ -5,6 +5,7 @@ import { redirect } from "next/navigation";
 import { logoutAction } from "@/app/actions";
 import { Mailbox } from "@/app/_components/mailbox";
 import { Icon } from "@/components/icons/icon";
+import { MailNav } from "@/components/layout/mail-nav";
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { ComposeButton } from "@/features/compose/compose-button";
@@ -62,6 +63,7 @@ export default async function HomePage() {
               <p className="mt-1 text-sm text-muted-foreground">{authenticated.owner.email}</p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
+              <MailNav active="inbox" />
               <ComposeButton />
               <Link href="/settings/accounts" className={linkClass}>
                 <Icon name="mail" size={14} className="me-1.5" />

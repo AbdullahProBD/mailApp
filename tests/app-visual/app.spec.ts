@@ -395,6 +395,29 @@ test("owner setup and authenticated screens", async ({ page }) => {
   await expect(page.getByText(/Drafts on this device/)).toBeHidden();
   await expect(page.getByRole("button", { name: /To ada@example.com/ })).toBeHidden();
 
+  // The scheduled page lists the queued message and never shows seconds.
+  // Cancelling it removes the row and brings the draft back to Drafts.
+  await page.goto("/scheduled");
+  await expect(page.getByRole("heading", { name: "Scheduled", exact: true })).toBeVisible();
+  const scheduledList = page.getByRole("list", { name: "Scheduled messages" });
+  await expect(scheduledList).toContainText("A saved draft");
+  await expect(scheduledList).toContainText("Composer Test");
+  await expect(scheduledList).toContainText("To ada@example.com");
+  await expect(page.locator("body")).not.toContainText(/\b\d{1,2}:\d{2}:\d{2}\b/);
+  await expect(page).toHaveScreenshot("scheduled-list.png", {
+    fullPage: true,
+    mask: [page.locator("[data-scheduled-time]"), page.locator("[data-scheduled-countdown]")],
+  });
+  await page.getByRole("button", { name: /Cancel scheduled send to ada@example.com/ }).click();
+  await expect(page.getByText("Scheduled send cancelled")).toBeVisible();
+  await expect(page.getByText("Nothing scheduled")).toBeVisible();
+  await expect(scheduledList).toBeHidden();
+  await expect(page).toHaveScreenshot("scheduled-empty.png", { fullPage: true });
+
+  await page.goto("/");
+  await page.getByRole("button", { name: "Drafts", exact: true }).click();
+  await expect(page.getByRole("button", { name: /To ada@example.com/ })).toBeVisible();
+
   // Seed a received message so the reader reply path has a real parent. The
   // sender has no credentials, so this also proves the header-only quote
   // fallback when the original body cannot be fetched.
