@@ -416,6 +416,24 @@ test("owner setup and authenticated screens", async ({ page }) => {
     fullPage: true,
     mask: [page.locator("[data-scheduled-time]"), page.locator("[data-scheduled-countdown]")],
   });
+
+  // Reschedule moves the same row to a new wall-clock time. The dialog is
+  // prefilled from the current instant, uses the composer presets, and the
+  // success path updates the row and toast without rendering seconds.
+  const scheduledTime = scheduledList.locator("[data-scheduled-time]");
+  const beforeReschedule = await scheduledTime.innerText();
+  await page.getByRole("button", { name: "Reschedule A saved draft" }).click();
+  const rescheduleDialog = page.getByRole("dialog", { name: "Reschedule send" });
+  await expect(rescheduleDialog).toBeVisible();
+  await expect(rescheduleDialog.getByText(/New time/)).not.toContainText(/\b\d{1,2}:\d{2}:\d{2}\b/);
+  await rescheduleDialog.getByRole("button", { name: "Next Monday" }).click();
+  await rescheduleDialog.getByRole("button", { name: "Reschedule", exact: true }).click();
+  await expect(page.getByRole("status").filter({ hasText: "Rescheduled for" })).toBeVisible();
+  await expect(rescheduleDialog).toBeHidden();
+  await expect(scheduledList).toContainText("A saved draft");
+  await expect.poll(async () => scheduledTime.innerText()).not.toBe(beforeReschedule);
+  await expect(page.locator("body")).not.toContainText(/\b\d{1,2}:\d{2}:\d{2}\b/);
+
   await page.getByRole("button", { name: /Cancel scheduled send to ada@example.com/ }).click();
   await expect(page.getByText("Scheduled send cancelled")).toBeVisible();
   await expect(page.getByText("Nothing scheduled")).toBeVisible();
