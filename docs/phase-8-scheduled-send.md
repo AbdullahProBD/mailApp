@@ -356,7 +356,8 @@ The existing `account_send_quota` table (migration `0010`) is now the enforcemen
 point for every path that calls `sendDraft`: interactive send, scheduled send and
 future drip batches. There is one row per account and **UTC calendar date**, so
 the cap rolls over at 00:00 UTC, not at the owner's local midnight. The owner's
-time zone affects display only.
+time zone affects display only. Pacing is stored on that daily row too, so a new
+UTC day starts without carry-over; the cap still applies to the new day.
 
 `reserveSendQuota(accountId, now, dailyCap, minIntervalSeconds, db)`:
 

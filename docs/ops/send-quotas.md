@@ -47,7 +47,9 @@ that account's row for the date; there is no UI for this.
 `quota_date` is the UTC calendar date (`YYYY-MM-DD`) derived with
 `toISOString()`. The counter resets at **00:00 UTC**, regardless of the owner's
 profile time zone. The scheduled dispatcher also uses UTC instants; the owner's
-time zone is for display only.
+time zone is for display only. Because `next_allowed_send_at` lives on the same
+daily row, the UTC date rollover also clears pacing carry-over; the daily cap
+still applies to the new day.
 
 ## Operations
 
