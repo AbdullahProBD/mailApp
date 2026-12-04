@@ -32,6 +32,26 @@ describe("server environment validation", () => {
     expect(env.MAX_BATCH_SIZE).toBe(500);
     expect(env.MAX_PENDING_SCHEDULED_EMAILS).toBe(2000);
     expect(env.DEFAULT_DAILY_SEND_CAP).toBe(500);
+    expect(env.SEND_DAILY_CAP).toBe(500);
+    expect(env.SEND_MIN_INTERVAL_SECONDS).toBe(3);
+  });
+
+  it("accepts send-quota values at their bounds", () => {
+    const env = parseServerEnv({
+      ...REQUIRED_ENV,
+      SEND_DAILY_CAP: "10000",
+      SEND_MIN_INTERVAL_SECONDS: "0",
+    });
+    expect(env.SEND_DAILY_CAP).toBe(10_000);
+    expect(env.SEND_MIN_INTERVAL_SECONDS).toBe(0);
+
+    expect(
+      parseServerEnv({
+        ...REQUIRED_ENV,
+        SEND_DAILY_CAP: "1",
+        SEND_MIN_INTERVAL_SECONDS: "3600",
+      }),
+    ).toMatchObject({ SEND_DAILY_CAP: 1, SEND_MIN_INTERVAL_SECONDS: 3600 });
   });
 
   it("rejects send-safety limits outside their hard bounds", () => {
@@ -43,6 +63,18 @@ describe("server environment validation", () => {
     );
     expect(() => parseServerEnv({ ...REQUIRED_ENV, DEFAULT_DAILY_SEND_CAP: "0" })).toThrow(
       /DEFAULT_DAILY_SEND_CAP/,
+    );
+    expect(() => parseServerEnv({ ...REQUIRED_ENV, SEND_DAILY_CAP: "0" })).toThrow(
+      /SEND_DAILY_CAP/,
+    );
+    expect(() => parseServerEnv({ ...REQUIRED_ENV, SEND_DAILY_CAP: "10001" })).toThrow(
+      /SEND_DAILY_CAP/,
+    );
+    expect(() => parseServerEnv({ ...REQUIRED_ENV, SEND_MIN_INTERVAL_SECONDS: "-1" })).toThrow(
+      /SEND_MIN_INTERVAL_SECONDS/,
+    );
+    expect(() => parseServerEnv({ ...REQUIRED_ENV, SEND_MIN_INTERVAL_SECONDS: "3601" })).toThrow(
+      /SEND_MIN_INTERVAL_SECONDS/,
     );
   });
 

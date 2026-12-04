@@ -118,7 +118,10 @@ receipt make the next tick safe.
 2. Counts due rows and claims at most **3** one at a time with
    `FOR UPDATE SKIP LOCKED`.
 3. Sends each row through the same idempotent `sendDraft` pipeline as an
-   interactive send, reusing the row's idempotency key.
+   interactive send, reusing the row's idempotency key. Every attempt also
+   reserves the account's UTC-day quota and pacing slot before contacting the
+   provider; `rate-limited` is retried without consuming a second slot. See
+   `docs/ops/send-quotas.md`.
 4. Marks the row `sent`, or classifies the stable failure code:
    - transient (`rate-limited`, `provider-network`, `provider-timeout`,
      `send-failed`, `send-in-progress`, `send-unknown`) → backoff and retry;

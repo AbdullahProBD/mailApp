@@ -7,6 +7,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { setDatabaseForTesting } from "@/lib/db/client";
 import { draftSendClaims, sendReceipts } from "@/lib/db/schema";
 import type { DraftFields } from "@/lib/mail/compose";
+import { SEND_MIN_INTERVAL_SECONDS_DEFAULT } from "@/lib/mail/send-quota";
 import { createMailAccount } from "@/server/repositories/mail-accounts.repository";
 import { addDraftAttachment } from "@/server/repositories/draft-attachments.repository";
 import {
@@ -278,10 +279,16 @@ describe("draft send idempotency", () => {
     expect(await getDraft(draftId, database.db)).not.toBeNull();
 
     status = 200;
+    // The definitive failure refunded the quota slot but keeps the pacing
+    // timestamp, so the same key may retry once the minimum interval passes.
     const second = await sendDraft(
       draftId,
       { version: 1, idempotencyKey: key },
-      { db: database.db, now, fetchImpl: scriptedFetch(status) },
+      {
+        db: database.db,
+        now: new Date(now.getTime() + SEND_MIN_INTERVAL_SECONDS_DEFAULT * 1_000),
+        fetchImpl: scriptedFetch(status),
+      },
     );
     expect(second).toMatchObject({ ok: true });
     expect(await receiptsFor(key)).toHaveLength(1);
