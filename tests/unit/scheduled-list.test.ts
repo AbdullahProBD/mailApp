@@ -157,6 +157,7 @@ describe("listActiveScheduledEmails", () => {
     expect(items[0]).toEqual({
       id: scheduledId,
       state: "scheduled",
+      draftId: scheduledDraft,
       sendAtUtc: LATER.toISOString(),
       timeZone: "Asia/Karachi",
       subject: "Quarterly update",

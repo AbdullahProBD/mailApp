@@ -12,6 +12,11 @@ export type ActiveScheduledState = (typeof ACTIVE_SCHEDULED_STATES)[number];
 export interface ScheduledSendItem {
   id: string;
   state: ActiveScheduledState;
+  /**
+   * The internal draft this queue row owns. Used only to open the composer
+   * after cancelling for an edit; never expose draft content through it.
+   */
+  draftId: string;
   /** UTC instant serialised as ISO 8601. */
   sendAtUtc: string;
   /** The IANA zone chosen when the send was scheduled. */

@@ -404,7 +404,7 @@ test("owner setup and authenticated screens", async ({ page }) => {
   await expect(page.getByRole("button", { name: /To ada@example.com/ })).toBeHidden();
 
   // The scheduled page lists the queued message and never shows seconds.
-  // Cancelling it removes the row and brings the draft back to Drafts.
+  // The edit and cancel paths below both return the draft to Drafts.
   await page.goto("/scheduled");
   await expect(page.getByRole("heading", { name: "Scheduled", exact: true })).toBeVisible();
   const scheduledList = page.getByRole("list", { name: "Scheduled messages" });
@@ -433,11 +433,52 @@ test("owner setup and authenticated screens", async ({ page }) => {
   await expect(scheduledList).toContainText("A saved draft");
   await expect.poll(async () => scheduledTime.innerText()).not.toBe(beforeReschedule);
   await expect(page.locator("body")).not.toContainText(/\b\d{1,2}:\d{2}:\d{2}\b/);
-  // Dismiss the reschedule toast so the empty-state screenshot below does not
-  // capture a date that changes with the day the suite runs.
+  // Dismiss the reschedule toast so later screenshots do not capture a date
+  // that changes with the day the suite runs.
   await page.getByRole("button", { name: "Dismiss notification" }).click();
   await expect(page.locator('[role="status"]')).toHaveCount(0);
 
+  // Edit is cancel-then-open: confirm, see the same draft in the composer and
+  // check that the queue row disappeared. No provider is contacted by this path.
+  await page.getByRole("button", { name: "Edit A saved draft" }).click();
+  const editDialog = page.getByRole("dialog", { name: "Edit scheduled send" });
+  await expect(editDialog).toBeVisible();
+  await expect(editDialog).toContainText("returns it to Drafts");
+  await editDialog.getByRole("button", { name: "Edit message" }).click();
+  await expect(editDialog).toBeHidden();
+  await expect(page.getByRole("status").filter({ hasText: "Draft open" })).toBeVisible();
+  const editComposer = page.getByRole("dialog", { name: /A saved draft/ });
+  await expect(editComposer).toBeVisible();
+  await expect(editComposer.getByRole("textbox", { name: "Subject", exact: true })).toHaveValue(
+    "A saved draft",
+  );
+  await expect(scheduledList).toBeHidden();
+  await expect(page.getByText("Nothing scheduled")).toBeVisible();
+
+  await editComposer.getByRole("button", { name: "Close and save draft" }).click();
+  await expect(editComposer).toBeHidden();
+
+  // The draft is no longer owned by the queue, so it is back in Drafts.
+  await page.goto("/");
+  await page.getByRole("button", { name: "Drafts", exact: true }).click();
+  await expect(page.getByRole("button", { name: /To ada@example.com/ })).toBeVisible();
+
+  // Schedule it once more to keep the cancel path covered end to end.
+  await page.getByRole("button", { name: /To ada@example.com/ }).click();
+  const reopenedComposer = page.getByRole("dialog", { name: /A saved draft/ });
+  await expect(reopenedComposer).toBeVisible();
+  await expect(reopenedComposer.getByText("Saved", { exact: true })).toBeVisible();
+  await reopenedComposer.getByRole("button", { name: "Send later", exact: true }).click();
+  const secondScheduleDialog = page.getByRole("dialog", { name: "Send later" });
+  await expect(secondScheduleDialog).toBeVisible();
+  await secondScheduleDialog.getByRole("button", { name: "Tomorrow morning" }).click();
+  await secondScheduleDialog.getByRole("button", { name: "Schedule send" }).click();
+  await expect(page.getByRole("status").filter({ hasText: "Scheduled for" })).toBeVisible();
+  await expect(reopenedComposer).toBeHidden();
+
+  await page.goto("/scheduled");
+  await expect(page.getByRole("heading", { name: "Scheduled", exact: true })).toBeVisible();
+  await expect(scheduledList).toContainText("A saved draft");
   await page.getByRole("button", { name: /Cancel scheduled send to ada@example.com/ }).click();
   await expect(page.getByText("Scheduled send cancelled")).toBeVisible();
   await expect(page.locator('[role="status"]')).toHaveCount(1);

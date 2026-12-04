@@ -11,6 +11,7 @@ import { Dialog } from "@/components/ui/dialog";
 import { EmptyState, ErrorState } from "@/components/ui/states";
 import { useToast } from "@/components/ui/toast";
 import { ScheduledListSkeleton } from "@/components/skeletons";
+import { useCompose } from "@/features/compose/compose-provider";
 import { formatCountdown, formatDateTime } from "@/lib/datetime/format";
 import { dateKeyInZone, dateTimePartsInZone, type DateTimeValue } from "@/lib/datetime/timezone";
 import { MAX_SCHEDULE_AHEAD_MS, scheduleBoundsError } from "@/lib/mail/schedule";
@@ -39,7 +40,7 @@ interface ReschedulePayload extends ActionPayload {
   sendAtUtc?: string;
 }
 
-type BusyAction = { id: string; action: "reschedule" | "send-now" | "cancel" } | null;
+type BusyAction = { id: string; action: "edit" | "reschedule" | "send-now" | "cancel" } | null;
 
 const RESCHEDULE_ERRORS: Record<string, string> = {
   invalid: "Choose a time at least a minute from now, within the next year.",
@@ -114,6 +115,7 @@ export function ScheduledList({
   locale,
 }: ScheduledListProps) {
   const { toast } = useToast();
+  const { openDraft } = useCompose();
   const [items, setItems] = useState(initialItems);
   const [currentTime, setCurrentTime] = useState(() => {
     const parsed = Date.parse(now);
@@ -122,6 +124,8 @@ export function ScheduledList({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<BusyAction>(null);
+  const [editTarget, setEditTarget] = useState<ScheduledSendItem | null>(null);
+  const [editError, setEditError] = useState<string | null>(null);
   const [rescheduleTarget, setRescheduleTarget] = useState<ScheduledSendItem | null>(null);
   const [rescheduleValue, setRescheduleValue] = useState<DateTimeValue | null>(null);
   const [rescheduleNow, setRescheduleNow] = useState(() => new Date());
@@ -147,6 +151,76 @@ export function ScheduledList({
       setLoading(false);
     }
   }, []);
+
+  function resetEdit(): void {
+    setEditTarget(null);
+    setEditError(null);
+  }
+
+  function closeEdit(): void {
+    if (busy?.action === "edit") return;
+    resetEdit();
+  }
+
+  /** Confirms the cancel-then-open edit flow for one active row. */
+  function openEdit(item: ScheduledSendItem): void {
+    if (busy || item.state === "sending") return;
+    setEditError(null);
+    setEditTarget(item);
+  }
+
+  /**
+   * Edit is implemented as cancel-then-open: the queue releases the draft, then
+   * the composer opens the same draft from Drafts. Nothing is sent by this path.
+   */
+  async function edit(): Promise<void> {
+    const target = editTarget;
+    if (!target || busy) return;
+    setEditError(null);
+    setBusy({ id: target.id, action: "edit" });
+    try {
+      const { status, payload } = await requestAction(target.id, "cancel");
+      if (status === 200 && payload?.ok) {
+        setItems((current) => current.filter((candidate) => candidate.id !== target.id));
+        resetEdit();
+        void openDraft(target.draftId);
+        toast({
+          tone: "success",
+          title: "Draft open",
+          description: "The message is no longer scheduled and is back in Drafts.",
+        });
+        return;
+      }
+      if (status === 404) {
+        setItems((current) => current.filter((candidate) => candidate.id !== target.id));
+        resetEdit();
+        toast({
+          tone: "danger",
+          title: "That scheduled send no longer exists",
+          description: "The list has been refreshed.",
+        });
+        await load();
+        return;
+      }
+      if (status === 409) {
+        resetEdit();
+        toast({
+          tone: "danger",
+          title: "That message is already being sent",
+          description: "It can no longer be edited or cancelled.",
+        });
+        await load();
+        return;
+      }
+      setEditError(
+        "Could not remove that message from the schedule. Check your connection and try again.",
+      );
+    } catch {
+      setEditError("Could not reach the server. Check your connection and try again.");
+    } finally {
+      setBusy(null);
+    }
+  }
 
   async function cancel(item: ScheduledSendItem) {
     if (busy) return;
@@ -469,6 +543,20 @@ export function ScheduledList({
                   <Button
                     size="sm"
                     variant="secondary"
+                    loading={busyHere === "edit"}
+                    disabled={busy !== null}
+                    aria-label={`Edit ${subject}`}
+                    onClick={() => {
+                      openEdit(item);
+                    }}
+                  >
+                    Edit
+                  </Button>
+                ) : null}
+                {!sending ? (
+                  <Button
+                    size="sm"
+                    variant="secondary"
                     loading={busyHere === "reschedule"}
                     disabled={busy !== null}
                     aria-label={`Reschedule ${subject}`}
@@ -508,6 +596,52 @@ export function ScheduledList({
           );
         })}
       </ul>
+
+      <Dialog
+        open={editTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) closeEdit();
+        }}
+        title="Edit scheduled send"
+        description="Editing removes this message from the schedule and returns it to Drafts. Nothing is sent until you schedule or send it again."
+        dismissible={busy?.action !== "edit"}
+        footer={
+          <>
+            <Button variant="secondary" disabled={busy?.action === "edit"} onClick={closeEdit}>
+              Cancel
+            </Button>
+            <Button
+              variant="primary"
+              loading={busy?.action === "edit"}
+              onClick={() => {
+                void edit();
+              }}
+            >
+              Edit message
+            </Button>
+          </>
+        }
+      >
+        {editTarget ? (
+          <div className="rounded-lg border border-border bg-surface-2 p-3">
+            <p className="truncate font-medium text-foreground" dir="auto">
+              {editTarget.subject.trim() || "(no subject)"}
+            </p>
+            <p className="mt-1 text-xs text-muted-foreground">
+              {formatDateTime(new Date(editTarget.sendAtUtc), {
+                timeZone,
+                hourCycle,
+                locale,
+              })}
+            </p>
+          </div>
+        ) : null}
+        {editError ? (
+          <p role="alert" className="mt-2 text-sm text-danger">
+            {editError}
+          </p>
+        ) : null}
+      </Dialog>
 
       <Dialog
         open={rescheduleTarget !== null}

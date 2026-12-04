@@ -1,16 +1,19 @@
 # Phase 8 — Scheduled-send dispatcher foundation
 
 Status: the queue consumer, the composer's **Send later** creation flow, the
-**Scheduled** list with reschedule/cancel/send-now, and per-account send
+**Scheduled** list with edit/reschedule/cancel/send-now, and per-account send
 quotas/pacing are implemented. A saved draft can be queued from the composer
 with a strict wall-clock date/time and IANA zone, the server resolves the
 instant and bounds it to the next year, and an actively queued draft disappears
 from the Drafts list. Every send through `sendDraft` now reserves one slot in the
 account's UTC-day quota and respects the account's minimum interval, so
 interactive and scheduled sends share the same cap. The owner can inspect active
-rows, move one to a new wall-clock time, cancel one (which returns its draft to
-Drafts) or make one due now for the next dispatcher tick. Editing content,
-duplication, drip batches and calendar grouping are not implemented yet.
+rows, edit one (which cancels the queue row and opens the same draft in the
+composer, returning it to Drafts), move one to a new wall-clock time, cancel one
+(which also returns its draft to Drafts) or make one due now for the next
+dispatcher tick. Create, reschedule, send-now and cancel write best-effort audit
+entries that never contain message content. In-place editing while a row stays
+queued, duplication, drip batches and calendar grouping are not implemented yet.
 
 ## Scope
 
@@ -31,8 +34,15 @@ Implemented:
   seconds-free confirmation toast.
 - The `/scheduled` page with server-rendered active rows, skeletons, an empty
   state and an error/retry state.
+- The compose provider on `/scheduled`, so editing can open the exact hidden
+  draft in the same floating composer/dock used by the inbox and reader.
 - `GET /api/mail/scheduled` plus `POST .../[id]/reschedule`,
-  `POST .../[id]/cancel` and `POST .../[id]/send-now`.
+  `POST .../[id]/cancel` and `POST .../[id]/send-now`. The list payload carries
+  the queue row's `draftId` so the edit flow can reopen it after cancellation.
+- **Edit** on every active row: a confirmation dialog, cancel-then-open, and a
+  toast; a `sending` row never offers Edit and can never reach the composer.
+- Best-effort audit entries for schedule create, reschedule, send-now and cancel,
+  with the authenticated owner as actor and only `{ timeZone }` or `{}` metadata.
 - The reschedule dialog on `/scheduled`, prefilled in the owner's zone with the
   same bounds as creation, plus a fresh retry budget for the moved row.
 - Drafts-list hiding for drafts in `scheduled` or `sending` state.
@@ -42,9 +52,9 @@ Implemented:
 - Unit coverage against PGlite, including concurrent claims, a reclaimed
   lease replay and concurrent quota reservations.
 
-Not implemented: editing content, duplication, drip batches, a settings UI for
-quotas, an emergency stop, bounce-based suppression, calendar grouping,
-notifications and an outbox entry. See **Deferred**.
+Not implemented: in-place editing while a row stays queued, duplication, drip
+batches, a settings UI for quotas, an emergency stop, bounce-based suppression,
+calendar grouping, notifications and an outbox entry. See **Deferred**.
 
 ## Schema
 
@@ -216,18 +226,30 @@ per-row actions, the countdown tick and the retry path.
 Each row shows the account colour and name, a To/Cc/Bcc recipient summary, the
 subject, the send time in the owner's profile zone, and a seconds-free countdown
 (`due now`, `in 4 min`, `in 1 hr 20 min`). A `sending` row also shows a
-**Sending** badge and disables both actions. The shared
+**Sending** badge and disables every action. The shared
 `formatDateTime`/`formatCountdown` helpers are the only formatters; nothing on
 this screen can emit seconds.
 
 The page has a skeleton while the initial list hydrates or a retry is in flight,
 an empty state titled **Nothing scheduled**, and an error state with **Try
-again**. **Reschedule**, **Send now** and **Cancel** wrap as needed on narrow
-screens and are disabled while any action is in flight; each carries a
-row-specific accessible label. A `sending` row does not offer **Reschedule** and
-disables the other two. Cancelling removes the row and shows a toast; no
-confirmation dialog is used because the transition is reversible by scheduling
-the reappeared draft again.
+again**. **Edit**, **Reschedule**, **Send now** and **Cancel** wrap as needed on
+narrow screens and are disabled while any action is in flight; each carries a
+row-specific accessible label. A `sending` row does not offer **Edit** or
+**Reschedule** and disables the other two. Cancelling removes the row and shows
+a toast; no confirmation dialog is used because the transition is reversible by
+scheduling the reappeared draft again.
+
+**Edit** opens a confirmation dialog that names the subject and current time and
+explains that editing removes the message from the schedule and returns it to
+Drafts. Confirming posts the existing cancel endpoint. Because editing is
+implemented as **cancel-then-open**, the queue no longer owns the draft: on
+success the row is removed, `openDraft(draftId)` opens the same draft in the
+composer on this page (the compose provider is mounted here), and the toast
+says the draft is open and no longer scheduled. No message is sent by this path
+and the provider is never contacted. A `409 conflict` (the dispatcher already
+claimed the row) or `404 not-found` shows safe copy, does not open the composer
+and refreshes the list. A `sending` row never offers Edit, so the composer cannot
+be opened for content that is already being delivered.
 
 **Reschedule** opens a dialog with the existing `DateTimePicker`, prefilled from
 the row's current `sendAtUtc` in the page owner's time zone. The picker uses the
@@ -254,6 +276,7 @@ The response deliberately narrows the queue row:
     {
       "id": "<uuid>",
       "state": "scheduled",
+      "draftId": "<uuid>",
       "sendAtUtc": "2026-03-10T12:30:00.000Z",
       "timeZone": "Asia/Karachi",
       "subject": "Quarterly update",
@@ -266,8 +289,12 @@ The response deliberately narrows the queue row:
 }
 ```
 
-`recipients` is the deduplicated union of To, Cc and Bcc addresses. There is no
-body, attachment metadata/bytes, draft payload or provider data in the response.
+`recipients` is the deduplicated union of To, Cc and Bcc addresses. `draftId` is
+the internal draft the queue row owns, used only to reopen the composer after an
+edit; it does not grant access to content the draft endpoint would not already
+return to the owner. There is no body, attachment metadata/bytes, draft payload
+or provider data in the response.
+
 Rows whose draft is missing (`draft_id IS NULL` after `ON DELETE SET NULL`) are
 **omitted** from the list: there is no content to show safely, and the
 dispatcher already treats that state as a dead letter. The route returns
@@ -284,6 +311,9 @@ dispatcher already treats that state as a dead letter. The route returns
 - A missing or malformed id returns `404 not-found`.
 - Success returns `{ "ok": true }`. Because `listDrafts` excludes only active
   rows, the draft is visible in Drafts on the next load.
+- The **Edit** action uses this same endpoint and then opens the draft in the
+  composer. Editing is therefore cancel-then-open: the queue no longer owns the
+  draft, and nothing sends unless the owner schedules or sends it again.
 - Errors contain only the stable code; no address, subject or provider text.
 
 `POST /api/mail/scheduled/[id]/send-now`
@@ -335,13 +365,35 @@ dispatcher already treats that state as a dead letter. The route returns
   (401) when there is no owner session.
 
 ```text
+scheduled -- edit (cancel) -> cancelled      (draft opened in the composer)
 scheduled -- cancel ------> cancelled        (draft visible in Drafts again)
 scheduled -- send now ----> scheduled @ now  (dispatcher sends it next)
 scheduled -- reschedule --> scheduled @ new  (fresh retry budget)
+sending   -- edit --------> not offered      (no composer for a claimed row)
 sending   -- cancel ------> 409 conflict
 sending   -- send now ----> 409 conflict
 sending   -- reschedule --> 409 conflict
 ```
+
+### Audit trail
+
+Every successful scheduled-send mutation appends one best-effort audit entry
+after its database change commits. A repeated idempotency key returns the
+original row and does not write a second create entry. The actor is the
+authenticated owner id passed from the route; the target is the queue row:
+
+| Action                     | Target type       | Target id | Metadata       |
+| -------------------------- | ----------------- | --------- | -------------- |
+| `mail.schedule.create`     | `scheduled_email` | row id    | `{ timeZone }` |
+| `mail.schedule.reschedule` | `scheduled_email` | row id    | `{ timeZone }` |
+| `mail.schedule.send_now`   | `scheduled_email` | row id    | `{}`           |
+| `mail.schedule.cancel`     | `scheduled_email` | row id    | `{}`           |
+
+The metadata deliberately excludes addresses, subjects, bodies, attachment
+names, draft payloads and provider text. `timeZone` is the IANA zone the owner
+chose for the create/reschedule request. An audit write failure logs a fixed
+`mail.schedule.audit_failed` warning and never changes the mutation result or
+reopens a settled queue row.
 
 ## State machine
 
@@ -659,19 +711,29 @@ the draft is hidden and the dispatcher sends and deletes it, and asserts a
 dead-lettered row makes the draft visible again.
 
 `tests/unit/scheduled-list.test.ts` runs against PGlite: active-only filtering,
-ordering by send time/position, joined subject/recipients/account, missing-draft
-omission, cancel returning the draft to `listDrafts`, cancel conflicts for
-`sending`/terminal rows, send-now field changes and conflicts, retained second
-precision in stored and listed instants, and reschedule coverage for field
-replacement (`send_at_utc`, `time_zone`, `local_send_time`), attempts/error/
-backoff/lease reset, preserved idempotency key and draft, hidden-draft/list
-refresh, sending/terminal conflicts, invalid zones/dates/bounds, and DST overlap
-and gap resolution.
+the `draftId` exposed to the list, ordering by send time/position, joined
+subject/recipients/account, missing-draft omission, cancel (the edit path)
+returning the draft to `listDrafts`, cancel conflicts for `sending`/terminal
+rows, send-now field changes and conflicts, retained second precision in stored
+and listed instants, and reschedule coverage for field replacement
+(`send_at_utc`, `time_zone`, `local_send_time`), attempts/error/backoff/lease
+reset, preserved idempotency key and draft, hidden-draft/list refresh,
+sending/terminal conflicts, invalid zones/dates/bounds, and DST overlap and gap
+resolution.
 
-`tests/unit/scheduled-routes.test.ts` covers the list payload and hardening
-headers, owner-auth rejection, same-origin and UUID guards, the strict 4 KB
-wall-clock body, stable `invalid`/`conflict`/`not-found` mapping, and the
-absence of addresses, subjects or wall-clock inputs in errors.
+`tests/unit/scheduled-audit.test.ts` runs against PGlite and asserts the four
+audit actions (`create`, `reschedule`, `send_now`, `cancel`) use
+`scheduled_email` and the owner actor, contain only `{ timeZone }` or `{}`, and
+never include the draft's recipient, subject or body. It also proves the
+cancel-then-open edit path returns the draft to `listDrafts`, refuses a `sending`
+row, and that an audit write failure still lets create/reschedule/send-now/cancel
+succeed.
+
+`tests/unit/scheduled-routes.test.ts` covers the list payload (including
+`draftId`) and hardening headers, owner-auth rejection, same-origin and UUID
+guards, the strict 4 KB wall-clock body, stable `invalid`/`conflict`/`not-found`
+mapping, actor threading to the service, and the absence of addresses, subjects
+or wall-clock inputs in errors.
 
 `tests/unit/scheduled-lib.test.ts` and `tests/unit/format.test.ts` cover the
 recipient summary and the seconds-free countdown rounding (`due now`,
@@ -683,14 +745,17 @@ index still exists.
 
 The app-visual suite schedules a draft from the composer, opens `/scheduled`,
 asserts the row with no seconds, opens **Reschedule**, chooses a different
-preset, confirms, asserts the row time changed without seconds, then cancels it,
-asserts **Nothing scheduled**, and asserts the draft is back in Drafts.
+preset, confirms and asserts the row time changed without seconds. It then
+clicks **Edit**, confirms, asserts the composer opens with the same subject and
+the queue row disappears, closes the composer and asserts the same draft is back
+in Drafts. It schedules the draft once more, cancels it, asserts **Nothing
+scheduled**, and asserts the draft is back in Drafts. No provider is contacted.
 
 ## Deferred
 
-- **Editing content and duplicate.** Reschedule now moves an active row; editing
-  content still means cancelling and composing again, and there is no duplicate
-  action.
+- **In-place editing and duplicate.** Edit is implemented as cancel-then-open, so
+  the queue no longer owns the draft while its content is changed. Editing content
+  while the row stays actively scheduled, and a duplicate action, are deferred.
 - **Drip scheduling and batches.** Batch pacing, reorder, pause/resume/cancel,
   overdue re-pacing and the 30-email worked example.
 - **Calendar grouping and a calendar strip.** Rows are a flat ordered list.
