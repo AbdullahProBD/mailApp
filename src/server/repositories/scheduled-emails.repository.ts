@@ -1,10 +1,10 @@
 import "server-only";
 
-import { and, asc, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, lte, notExists, or, sql } from "drizzle-orm";
 import { z } from "zod";
 
 import { getDb, type DbExecutor } from "@/lib/db/client";
-import { drafts, mailAccounts, scheduledEmails } from "@/lib/db/schema";
+import { drafts, mailAccounts, scheduleBatches, scheduledEmails } from "@/lib/db/schema";
 import { recipientListSchema } from "@/lib/mail/compose";
 import type { ActiveScheduledState, ScheduledSendItem } from "@/lib/mail/scheduled";
 
@@ -317,6 +317,28 @@ export async function rescheduleScheduledEmail(
 }
 
 /**
+ * Rows in a paused or cancelled batch are invisible to the dispatcher.
+ *
+ * The correlated `NOT EXISTS` is null-safe: a standalone row has no batch and
+ * is included. A paused batch keeps its rows' stored times untouched; a resume
+ * only flips the batch state, and the existing late-send re-pacing prevents the
+ * first overdue row from being followed by a burst.
+ */
+function batchIsNotPausedOrCancelled(db: DbExecutor) {
+  return notExists(
+    db
+      .select({ id: scheduleBatches.id })
+      .from(scheduleBatches)
+      .where(
+        and(
+          eq(scheduleBatches.id, scheduledEmails.batchId),
+          inArray(scheduleBatches.state, ["paused", "cancelled"]),
+        ),
+      ),
+  );
+}
+
+/**
  * Counts how many rows are due, capped at `limit`.
  *
  * The dispatcher uses this for the `considered` and `skipped` counts without
@@ -336,6 +358,7 @@ export async function countDueScheduledEmails(
         eq(scheduledEmails.state, "scheduled"),
         lte(scheduledEmails.sendAtUtc, now),
         or(isNull(scheduledEmails.nextAttemptAt), lte(scheduledEmails.nextAttemptAt, now)),
+        batchIsNotPausedOrCancelled(db),
       ),
     )
     .orderBy(asc(scheduledEmails.sendAtUtc))
@@ -369,6 +392,7 @@ export async function claimDueScheduledEmails(
           eq(scheduledEmails.state, "scheduled"),
           lte(scheduledEmails.sendAtUtc, now),
           or(isNull(scheduledEmails.nextAttemptAt), lte(scheduledEmails.nextAttemptAt, now)),
+          batchIsNotPausedOrCancelled(tx),
         ),
       )
       .orderBy(asc(scheduledEmails.sendAtUtc))

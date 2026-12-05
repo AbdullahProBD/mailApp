@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 
 import { MAX_BATCH_BODY_BYTES, createDripBatchSchema } from "@/lib/mail/batch";
 import { assertSameOrigin } from "@/lib/security/request-context";
+import { listScheduleBatchSummaries } from "@/server/repositories/schedule-batches.repository";
 import { getOwner } from "@/server/services/auth.service";
 import { createDripBatch } from "@/server/services/mail-send/batch.service";
 
@@ -35,6 +36,26 @@ async function readJson(request: Request): Promise<unknown> {
   } catch {
     return null;
   }
+}
+
+/**
+ * Owner-only batch progress list, newest first and capped at 100.
+ *
+ * Each row carries the account label, state, timing, spacing and queue counts.
+ * Recipient addresses, subjects, bodies, draft ids and provider data never
+ * appear here.
+ */
+export async function GET() {
+  const authenticated = await getOwner();
+  if (!authenticated) {
+    return NextResponse.json(
+      { ok: false, error: "unauthorized" },
+      { status: 401, headers: HEADERS },
+    );
+  }
+
+  const items = await listScheduleBatchSummaries();
+  return NextResponse.json({ ok: true, items }, { headers: HEADERS });
 }
 
 /**
