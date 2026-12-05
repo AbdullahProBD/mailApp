@@ -4,6 +4,11 @@ import { getDb, type DbExecutor } from "@/lib/db/client";
 import type { MailSendErrorCode } from "@/lib/mail/send";
 import { findSendReceipt } from "@/server/repositories/draft-send.repository";
 import {
+  completeScheduleBatchIfFinished,
+  findScheduleBatchById,
+  repaceBatchRemainder,
+} from "@/server/repositories/schedule-batches.repository";
+import {
   claimDueScheduledEmails,
   countDueScheduledEmails,
   deadLetterScheduledEmail,
@@ -113,6 +118,23 @@ function failureOutcome(state: ScheduledEmailState): "retried" | "failed" {
 }
 
 /**
+ * Shifts the unsent remainder after one batch message leaves.
+ *
+ * The batch interval is the pacing authority. A late tick therefore cannot
+ * send two messages back-to-back: the first remaining row is at least one
+ * interval after `now`, and every later row keeps its position offset. A batch
+ * row that disappeared (for example after manual cleanup) is skipped; the
+ * message that was already sent is not affected.
+ */
+async function repaceAfterBatchSend(row: ScheduledEmail, now: Date, db: DbExecutor): Promise<void> {
+  if (row.batchId === null || row.batchPosition === null) return;
+  const batch = await findScheduleBatchById(row.batchId, db);
+  if (!batch) return;
+  await repaceBatchRemainder(batch.id, row.batchPosition, now, batch.intervalSeconds, db);
+  await completeScheduleBatchIfFinished(batch.id, db);
+}
+
+/**
  * Sends one claimed row through the same idempotent pipeline as an immediate
  * send. The row's own lease is separate from the draft claim inside
  * `sendDraft`; together they make a reclaimed lease safe: a receipt short-
@@ -136,6 +158,7 @@ async function processScheduledEmail(
     const receipt = await findSendReceipt(row.idempotencyKey, options.db);
     if (receipt) {
       await markScheduledEmailSent(row.id, options.now, options.db);
+      await repaceAfterBatchSend(row, options.now, options.db);
       return "sent";
     }
     await deadLetterScheduledEmail(row.id, MISSING_DRAFT_REASON, options.now, options.db);
@@ -168,6 +191,7 @@ async function processScheduledEmail(
 
   if (result.ok) {
     await markScheduledEmailSent(row.id, options.now, options.db);
+    await repaceAfterBatchSend(row, options.now, options.db);
     return "sent";
   }
 
