@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  BATCH_ATTACHMENT_WARNING,
   BATCH_ERRORS,
   BATCH_FALLBACK_ERROR,
+  batchAttachmentGate,
   batchErrorMessage,
   batchIdempotencyKey,
   batchIntervalOptions,
@@ -131,6 +133,19 @@ describe("batch timeline summary", () => {
       localDate: "2026-03-10",
       localTime: "20:00",
     });
+  });
+});
+
+describe("batch attachment gate", () => {
+  it("blocks creation until every source attachment is removed", () => {
+    expect(batchAttachmentGate(0)).toBeNull();
+    expect(batchAttachmentGate(1)).toBe(BATCH_ATTACHMENT_WARNING);
+
+    const message = batchAttachmentGate(2) ?? "";
+    expect(message).toContain("Attachments are not copied");
+    expect(message).toContain("Remove every attachment");
+    expect(message).toContain("including its files");
+    expect(message).toContain("will be removed");
   });
 });
 

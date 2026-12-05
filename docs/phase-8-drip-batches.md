@@ -183,6 +183,12 @@ opens or confirms a batch.
    `formatTime` formatter is used for clock times, so no `HH:mm:ss` can appear.
    Copy states that each recipient gets a private copy and no one sees another
    address.
+5. **Attachments.** Batch copies are text-only and the source template is
+   deleted after creation. If the draft has any attachment, the dialog shows a
+   prominent warning with the file names and disables **Create batch** until
+   every attachment is removed. The copy tells the owner to remove the files
+   first or use a text-only template. This prevents a successful batch from
+   permanently discarding the only copy of an attached file.
 
 On confirm the composer validates count, spacing and bounds again, saves the
 latest draft with `saveNow` (including a second save when a keystroke landed
@@ -205,10 +211,11 @@ that delete fails, the window still closes, Drafts still refreshes and a
 non-blocking toast tells the owner to remove the template manually. The batch
 and its queued copies are never rolled back by this cleanup.
 
-**Pause.** Bootstrap exposes `sendPaused`, and the dialog shows the paused copy
-immediately. A confirm still asks the server, so a resume in another tab is
-picked up; the batch endpoint independently returns `send-paused` while the
-flag is active. The dialog stays open and no batch is created.
+**Pause.** Bootstrap exposes `sendPaused`, the dialog shows the paused copy and
+**Create batch** stays disabled while the known flag is active. The batch
+endpoint independently returns `send-paused` if the flag changed after the page
+loaded; that response also disables the action and keeps the dialog open. No
+batch is created while paused.
 
 Safe error copy covers `cap-exceeded`, `recipients-required`, `invalid`,
 `conflict`, `not-found`, `account-unavailable`, `unauthorized` and
@@ -399,7 +406,8 @@ it to `completed`. Failed and cancelled rows do not keep a drained batch active.
   one-block-per-batch calendar entry. The existing `/scheduled` list shows
   individual queued rows, not batches.
 - **Attachments.** Attachments on the source draft are not copied. Generated
-  drafts start without attachments.
+  drafts start without attachments, and the composer blocks batch creation
+  while the template still has files.
 - **Notifications, provider Retry-After handling and auto-pause after repeated
   failures inside a batch.** These reuse the existing dispatcher failure rules
   only.
@@ -446,10 +454,13 @@ comma/semicolon/newline recipient parsing with names, invalid fragments,
 case-insensitive dedupe counts, owner-default spacing and the custom-value
 fallback, the exact 30-message last-time math, seconds-free time and rate
 formatting, wall-clock request parts, count/spacing/bounds validation, the
-idempotency keep/release state and every safe error mapping.
+attachment gate, the idempotency keep/release state and every safe error
+mapping.
 
 `tests/app-visual/app.spec.ts` creates a batch end to end after saving a
-subject/body draft: it opens **Send as batch**, pastes a list containing a
+subject/body draft: it attaches a file, opens **Send as batch**, verifies the
+attachment warning and disabled Create action, removes the file, reopens the
+dialog and confirms the action is enabled. It then pastes a list containing a
 duplicate and an invalid fragment, checks the live preview and seconds-free
 summary, chooses a preset and 1-minute spacing, confirms, sees the success
 toast and verifies the source draft disappeared from Drafts. It queries the app

@@ -29,6 +29,7 @@ import { attachmentLimitError, formatFileSize, type DraftAttachment } from "@/li
 import { MAX_BATCH_RECIPIENTS } from "@/lib/mail/batch";
 import {
   BATCH_ERRORS,
+  batchAttachmentGate,
   batchErrorMessage,
   batchIdempotencyKey,
   batchIntervalOptions,
@@ -312,6 +313,7 @@ export function ComposeWindow({
   );
   const batchPausedMessage = BATCH_ERRORS["send-paused"] ?? batchErrorMessage("send-paused");
   const batchPaused = bootstrap.sendPaused === true || batchError === batchPausedMessage;
+  const batchAttachmentWarning = batchAttachmentGate(draft.attachments.length);
 
   const applyFields = useCallback((fields: DraftFields, version?: number) => {
     editSeqRef.current += 1;
@@ -854,6 +856,11 @@ export function ComposeWindow({
     });
     if (intentError) {
       setBatchError(batchErrorMessage(intentError));
+      return;
+    }
+    const attachmentGate = batchAttachmentGate(draftRef.current.attachments.length);
+    if (attachmentGate) {
+      setBatchError(attachmentGate);
       return;
     }
     if (status === "conflict") {
@@ -1647,6 +1654,8 @@ export function ComposeWindow({
               variant="primary"
               loading={batchCreating}
               disabled={
+                batchPaused ||
+                batchAttachmentWarning !== null ||
                 batchPreview.recipients.length === 0 ||
                 batchPreview.recipients.length > MAX_BATCH_RECIPIENTS
               }
@@ -1672,6 +1681,26 @@ export function ComposeWindow({
             >
               {batchPausedMessage}
             </p>
+          ) : null}
+
+          {batchAttachmentWarning ? (
+            <div
+              role="alert"
+              className="rounded-md border border-danger/40 bg-danger-soft px-3 py-2 text-xs text-danger"
+            >
+              <p className="font-semibold">Remove attachments before creating this batch</p>
+              <p className="mt-1 leading-5">{batchAttachmentWarning}</p>
+              <ul
+                aria-label="Attachments that must be removed"
+                className="mt-1.5 list-disc space-y-0.5 ps-4"
+              >
+                {draft.attachments.map((attachment) => (
+                  <li key={attachment.id} className="break-words font-medium">
+                    {attachment.filename}
+                  </li>
+                ))}
+              </ul>
+            </div>
           ) : null}
 
           <div>

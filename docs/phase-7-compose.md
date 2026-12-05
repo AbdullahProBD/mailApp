@@ -58,6 +58,10 @@ sending immediately. It is separate from **Send** and **Send later**, and
   `/api/mail/batches` with the draft version, wall-clock start parts and the
   deduplicated recipients. One idempotency key covers the intent until a
   definitive result; a network retry cannot create a second batch.
+- Batch copies are text-only. If the draft has attachments, a prominent
+  warning lists them and **Create batch** stays disabled until every file is
+  removed; the owner can instead use a text-only template. This prevents the
+  deleted template from taking the only copy of a file with it.
 - Success closes the composer and deletes the source draft: the server has
   already cloned it into private per-recipient drafts, and leaving the template
   would duplicate it in Drafts. A failed cleanup is non-blocking — the window
@@ -65,7 +69,8 @@ sending immediately. It is separate from **Send** and **Send later**, and
   leftover template manually.
 - The dialog maps `cap-exceeded`, `recipients-required`, `invalid`, `conflict`,
   `not-found`, `account-unavailable`, `unauthorized` and `send-paused` to safe
-  copy. When sending is paused the dialog stays open and no batch is created.
+  copy. While sending is paused, the banner is shown and **Create batch** is
+  disabled; no batch is created.
 
 Full backend semantics, timing and deferred management UI are documented in
 `docs/phase-8-drip-batches.md`.

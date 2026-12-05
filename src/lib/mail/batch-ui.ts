@@ -178,6 +178,19 @@ export function validateBatchIntent(input: {
   return bounds;
 }
 
+/**
+ * Batch messages are text-only and the source draft is deleted after creation.
+ * A single attachment would therefore be lost permanently, so creation stays
+ * blocked until the owner removes every file from the template.
+ */
+export const BATCH_ATTACHMENT_WARNING =
+  "Attachments are not copied to batch messages. Remove every attachment from this draft first, or use a text-only template. The source template, including its files, will be removed after the batch is created.";
+
+/** Returns the blocking warning when the draft still has attachments. */
+export function batchAttachmentGate(attachmentCount: number): string | null {
+  return attachmentCount > 0 ? BATCH_ATTACHMENT_WARNING : null;
+}
+
 /** Safe user-facing copy; no address or server text is ever interpolated. */
 export const BATCH_ERRORS: Record<string, string> = {
   "recipients-required": "Add at least one valid recipient who is not your own address.",

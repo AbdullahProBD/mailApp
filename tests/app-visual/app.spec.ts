@@ -558,6 +558,16 @@ test("owner setup and authenticated screens", async ({ page }) => {
   await page.keyboard.type("A private note for each batch recipient.");
   await expect(page.getByText("Saved", { exact: true })).toBeVisible();
 
+  // A batch copy is text-only and the template is deleted after creation. The
+  // dialog must block creation until the owner removes every source attachment,
+  // otherwise those files would be lost permanently.
+  await page.getByLabel("Choose files to attach").setInputFiles({
+    name: "batch-template.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.from("this file is not copied to batch messages"),
+  });
+  await expect(page.getByRole("list", { name: "Attachments" })).toContainText("batch-template.txt");
+
   const batchSql = postgres(
     process.env.DATABASE_URL ?? "postgresql://e2e:e2e@127.0.0.1:5434/mailapp",
     {
@@ -584,14 +594,37 @@ test("owner setup and authenticated screens", async ({ page }) => {
   await expect(batchDialog.getByText(/1 entry could not be read/)).toBeVisible();
   await expect(batchDialog.getByText(/2 messages,/)).not.toContainText(/\b\d{1,2}:\d{2}:\d{2}\b/);
 
-  await batchDialog.getByRole("button", { name: "Tomorrow morning" }).click();
-  await batchDialog.getByRole("button", { name: /Spacing between messages:/ }).click();
-  await page.getByRole("option", { name: "1 minute" }).click();
-  await expect(batchDialog.getByText(/1 per minute/)).toBeVisible();
-  await expect(batchDialog.getByText(/2 messages,/)).not.toContainText(/\b\d{1,2}:\d{2}:\d{2}\b/);
-  await batchDialog.getByRole("button", { name: "Create batch" }).click();
-  await expect(page.getByRole("status").filter({ hasText: "2 messages scheduled" })).toBeVisible();
+  const attachmentWarning = batchDialog
+    .getByRole("alert")
+    .filter({ hasText: "Remove attachments before creating this batch" });
+  await expect(attachmentWarning).toContainText("Attachments are not copied to batch messages.");
+  await expect(attachmentWarning).toContainText("batch-template.txt");
+  await expect(batchDialog.getByRole("button", { name: "Create batch" })).toBeDisabled();
+
+  // Removing the attachment unblocks the same intent without losing the pasted
+  // recipient list; the dialog resets only its start-time preset.
+  await batchDialog.getByRole("button", { name: "Cancel" }).click();
   await expect(batchDialog).toBeHidden();
+  await page.getByRole("button", { name: "Remove batch-template.txt" }).click();
+  await expect(page.getByRole("list", { name: "Attachments" })).toBeHidden();
+  await page.getByRole("button", { name: "Send as batch", exact: true }).click();
+  const batchDialogAfterRemoval = page.getByRole("dialog", { name: "Send as batch" });
+  await expect(batchDialogAfterRemoval).toBeVisible();
+  await expect(
+    batchDialogAfterRemoval.getByText(/Remove attachments before creating this batch/),
+  ).toBeHidden();
+  await expect(batchDialogAfterRemoval.getByRole("button", { name: "Create batch" })).toBeEnabled();
+
+  await batchDialogAfterRemoval.getByRole("button", { name: "Tomorrow morning" }).click();
+  await batchDialogAfterRemoval.getByRole("button", { name: /Spacing between messages:/ }).click();
+  await page.getByRole("option", { name: "1 minute" }).click();
+  await expect(batchDialogAfterRemoval.getByText(/1 per minute/)).toBeVisible();
+  await expect(batchDialogAfterRemoval.getByText(/2 messages,/)).not.toContainText(
+    /\b\d{1,2}:\d{2}:\d{2}\b/,
+  );
+  await batchDialogAfterRemoval.getByRole("button", { name: "Create batch" }).click();
+  await expect(page.getByRole("status").filter({ hasText: "2 messages scheduled" })).toBeVisible();
+  await expect(batchDialogAfterRemoval).toBeHidden();
   await expect(page.getByRole("dialog", { name: /Batch template/ })).toBeHidden();
 
   const [batch] = await batchSql`
