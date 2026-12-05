@@ -8,9 +8,11 @@ unknown-outcome guard, reader reply/reply-all/forward/edit-as-new buttons,
 sanitized multipart MIME and provider delivery for Gmail, Microsoft Graph and
 IMAP+SMTP are implemented. The composer can also **Send later**: it saves the
 draft, queues it with a server-resolved wall time and hides it from Drafts until
-the Phase 8 dispatcher handles it. Received-attachment viewing, inline images,
-the background Outbox, a manual address book, bulk send and the scheduled
-list/actions remain deferred.
+the Phase 8 dispatcher handles it. **Send as batch** saves the draft as a
+template, sends a private copy to each pasted recipient on a drip schedule and
+then deletes the template; batch management remains deferred. Received-attachment
+viewing, inline images, the background Outbox, a manual address book and the
+remaining scheduled/batch list/actions remain deferred.
 
 ## Composer workspace
 
@@ -36,6 +38,42 @@ list/actions remain deferred.
   fill an empty subject.
 - The local Drafts view lists server-backed drafts above the provider's synced
   Drafts folder and opens them back into the composer.
+
+### Send as batch
+
+The footer's secondary **Send as batch** action opens a modal instead of
+sending immediately. It is separate from **Send** and **Send later**, and
+`Cmd/Ctrl+Enter` never triggers it.
+
+- The owner pastes comma/semicolon/newline-separated recipients with optional
+  `Name <address>` names. The dialog previews valid recipients, invalid
+  fragments and case-insensitive duplicates, and refuses a zero-valid list.
+- The start time uses the same `DateTimePicker`, owner zone, 1-minute minimum
+  lead and 366-day maximum as Send later. Spacing defaults to the owner's
+  scheduling default and offers 10 s, 20 s, 30 s, 1 min, 2 min and 5 min.
+- A live summary shows message count, first/last clock time and the rate. Clock
+  times use the shared hours/minutes formatter only, so no screen renders
+  seconds.
+- On confirm the composer saves the latest draft first, then posts
+  `/api/mail/batches` with the draft version, wall-clock start parts and the
+  deduplicated recipients. One idempotency key covers the intent until a
+  definitive result; a network retry cannot create a second batch.
+- Batch copies are text-only. If the draft has attachments, a prominent
+  warning lists them and **Create batch** stays disabled until every file is
+  removed; the owner can instead use a text-only template. This prevents the
+  deleted template from taking the only copy of a file with it.
+- Success closes the composer and deletes the source draft: the server has
+  already cloned it into private per-recipient drafts, and leaving the template
+  would duplicate it in Drafts. A failed cleanup is non-blocking — the window
+  still closes, Drafts refreshes and a toast asks the owner to delete the
+  leftover template manually.
+- The dialog maps `cap-exceeded`, `recipients-required`, `invalid`, `conflict`,
+  `not-found`, `account-unavailable`, `unauthorized` and `send-paused` to safe
+  copy. While sending is paused, the banner is shown and **Create batch** is
+  disabled; no batch is created.
+
+Full backend semantics, timing and deferred management UI are documented in
+`docs/phase-8-drip-batches.md`.
 
 ### Pre-send checks
 
@@ -531,7 +569,10 @@ body without a `Re:`/`Fwd:` prefix or quote header.
 - **Address book and provider contacts.** Recipient suggestions come from
   synced correspondence; manual contacts, groups and Google/Microsoft address
   books are not built. See `docs/phase-7-contacts.md`.
-- **Bulk personalized send and drip scheduling.**
+- **Batch management and drip scheduling controls.** The composer can create a
+  drip batch (`docs/phase-8-drip-batches.md`), but there is no management page
+  for pause/resume/cancel/reorder, no batch-level listing or calendar grouping
+  and no batch attachments.
 - **Bounce-based suppression and quota follow-ups.** Per-account daily caps,
   pacing and the owner-wide emergency stop are enforced in the shared `sendDraft`
   pipeline and configurable in Scheduling (`docs/phase-8-scheduled-send.md` and

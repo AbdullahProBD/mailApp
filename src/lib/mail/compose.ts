@@ -133,6 +133,10 @@ export interface ComposeBootstrap {
   timeZone: string;
   locale: string;
   hourCycle: 12 | 24;
+  /** Owner default for a new drip batch; optional for older bootstrap callers. */
+  dripIntervalSeconds?: number;
+  /** Owner-wide emergency stop, when the bootstrap knows it. */
+  sendPaused?: boolean;
   accounts: ComposeAccount[];
   signatures: ComposeSignature[];
   templates: ComposeTemplate[];

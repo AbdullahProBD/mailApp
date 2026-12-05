@@ -203,6 +203,18 @@ export function ComposeProvider({
     [windows],
   );
 
+  /** The one draft-delete path used by Discard and batch template cleanup. */
+  const deleteDraft = useCallback(async (draftId: string) => {
+    const response = await fetch(`/api/mail/drafts/${draftId}`, {
+      method: "DELETE",
+      headers: { accept: "application/json" },
+    });
+    // A draft that is already gone has the same outcome as a successful delete.
+    if (!response.ok && response.status !== 404) {
+      throw new Error("delete-failed");
+    }
+  }, []);
+
   const handleSaved = useCallback(
     (saved: DraftRecord) => {
       updateWindowDraft(saved);
@@ -243,13 +255,7 @@ export function ComposeProvider({
             scheduleRefresh();
           }}
           onDiscard={async () => {
-            const response = await fetch(`/api/mail/drafts/${draft.id}`, {
-              method: "DELETE",
-              headers: { accept: "application/json" },
-            });
-            if (!response.ok && response.status !== 404) {
-              throw new Error("delete-failed");
-            }
+            await deleteDraft(draft.id);
             closeWindow(draft.id);
             await refreshDrafts();
           }}
@@ -263,6 +269,25 @@ export function ComposeProvider({
             // browser window goes away. Refreshing removes it from Drafts.
             closeWindow(draft.id);
             void refreshDrafts();
+          }}
+          onBatchCreated={async () => {
+            // The server cloned the template into private per-recipient
+            // drafts. Close this window first, then delete the source draft so
+            // it does not linger in Drafts. A failed delete is non-blocking:
+            // the batch and its scheduled copies already exist.
+            closeWindow(draft.id);
+            try {
+              await deleteDraft(draft.id);
+            } catch {
+              toast({
+                title: "Template draft was not removed",
+                description:
+                  "The batch was created, but its template is still in Drafts. Delete it there.",
+                tone: "default",
+              });
+            } finally {
+              await refreshDrafts();
+            }
           }}
         />
       ))}

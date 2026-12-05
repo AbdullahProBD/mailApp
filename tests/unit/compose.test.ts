@@ -204,7 +204,13 @@ describe("draft repository", () => {
     const owner = await claimOwnerProfile({ email: "owner@example.com" }, database.db);
     await updateOwnerProfile(
       owner.id,
-      { timezone: "Asia/Karachi", locale: "en-GB", hourCycle: 12 },
+      {
+        timezone: "Asia/Karachi",
+        locale: "en-GB",
+        hourCycle: 12,
+        dripIntervalSeconds: 45,
+        sendPaused: true,
+      },
       database.db,
     );
 
@@ -213,6 +219,8 @@ describe("draft repository", () => {
       timeZone: "Asia/Karachi",
       locale: "en-GB",
       hourCycle: 12,
+      dripIntervalSeconds: 45,
+      sendPaused: true,
     });
     expect(JSON.stringify(bootstrap)).not.toContain("accessToken");
     expect(JSON.stringify(bootstrap)).not.toContain("password");

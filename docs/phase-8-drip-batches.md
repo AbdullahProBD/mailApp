@@ -1,11 +1,11 @@
 # Phase 8 — Drip batches (creation and re-pacing)
 
-Status: backend slice only. One saved draft and an ordered recipient list can
-create an idempotent drip batch with a private draft and one queue row per
-recipient, and the dispatcher re-paces the unsent remainder after a late send so
-an overdue batch never bursts. The composer creation flow, batch management
-(pause/resume/cancel/reorder/remove), calendar grouping, batch attachments and
-any seconds-free batch UI are deferred.
+Status: creation slice. One saved draft and an ordered recipient list can create
+an idempotent drip batch with a private draft and one queue row per recipient,
+the dispatcher re-paces the unsent remainder after a late send so an overdue
+batch never bursts, and the composer can create a batch from **Send as batch**.
+Batch management (pause/resume/cancel/reorder/remove), calendar grouping, batch
+attachments and batch listing are deferred.
 
 ## Scope
 
@@ -27,11 +27,14 @@ Implemented:
 - Best-effort `mail.schedule.batch_create` audit entries after a real insert.
 - `repaceBatchRemainder` in the dispatcher after every successful batch send,
   plus automatic `completed` state when a batch drains.
+- A composer **Send as batch** dialog: recipient paste/preview, start time,
+  spacing, seconds-free summary and idempotent creation.
+- Template deletion after creation, and a `send-paused` guard on creation.
 
-Not implemented: any creation UI, editing or removing one batch message,
-pause/resume/cancel, spacing changes, batch listing/progress, calendar
-grouping, notifications, provider-side rate-limit feedback beyond the existing
-quota path, and copying attachments from the source draft. See **Deferred**.
+Not implemented: editing or removing one batch message, pause/resume/cancel,
+spacing changes after creation, batch listing/progress, calendar grouping,
+notifications, provider-side rate-limit feedback beyond the existing quota
+path, and copying attachments from the source draft. See **Deferred**.
 
 ## Schema
 
@@ -146,7 +149,79 @@ No recipient address, subject, body, draft id or provider data is returned.
 | `recipients-required` | 422  | No recipient remains after owner/alias filtering               |
 | `account-unavailable` | 409  | Account missing, disconnected or deleted during creation       |
 | `cap-exceeded`        | 422  | Batch size, active batch or pending queue cap exceeded         |
+| `send-paused`         | 423  | Owner-wide emergency stop is active; no batch is created       |
 | `unauthorized`        | 401  | No owner session                                               |
+
+A replay of the idempotency key is checked before the pause guard, so a retry
+after the owner pauses still returns the original batch. A fresh intent while
+paused returns `send-paused` and inserts nothing.
+
+## Composer flow
+
+The composer footer has **Send as batch** beside **Send later** and **Send**.
+It opens a modal dialog; `Cmd/Ctrl+Enter` still means send-now only and never
+opens or confirms a batch.
+
+1. **Recipients.** A textarea accepts comma-, semicolon- or newline-separated
+   values and optional `Name <address>` forms through the existing
+   `parseRecipientList`. The dialog shows the valid count, every invalid
+   fragment (first few, then a count), the number of duplicates removed and a
+   preview of the de-duplicated list. Creation is disabled while the valid list
+   is empty or over `MAX_BATCH_RECIPIENTS`. The server still filters owner
+   addresses and aliases; `recipients-required` is the authoritative result.
+2. **Start time.** `DateTimePicker` opens on the `Later today` preset in the
+   owner's bootstrap zone and applies the same 1-minute minimum lead and
+   366-day maximum as Send later. The request carries only `timeZone`,
+   `localDate` and `localTime`; the client never supplies an instant.
+3. **Spacing.** Presets are 10 s, 20 s, 30 s, 1 min, 2 min and 5 min. The
+   default is the owner's `dripIntervalSeconds` from bootstrap when it is a
+   valid 5–3600 integer, otherwise 20 s. A custom owner value is added to the
+   list rather than silently changed.
+4. **Summary.** A live, seconds-free line shows the message count, first and
+   last clock time and the rate, for example
+   **“30 messages, 8:00 PM to 8:09 PM, 3 per minute”**. Only the shared
+   `formatTime` formatter is used for clock times, so no `HH:mm:ss` can appear.
+   Copy states that each recipient gets a private copy and no one sees another
+   address.
+5. **Attachments.** Batch copies are text-only and the source template is
+   deleted after creation. If the draft has any attachment, the dialog shows a
+   prominent warning with the file names and disables **Create batch** until
+   every attachment is removed. The copy tells the owner to remove the files
+   first or use a text-only template. This prevents a successful batch from
+   permanently discarding the only copy of an attached file.
+
+On confirm the composer validates count, spacing and bounds again, saves the
+latest draft with `saveNow` (including a second save when a keystroke landed
+while the first was in flight), and posts the existing batch endpoint. The
+server keeps its own validation and may return fewer recipients after owner
+filtering; the toast uses the server's `total` and `startAtUtc`.
+
+**Idempotency.** One key is created per dialog intent and kept across a lost
+response, timeout or unknown status. A definitive failure (`invalid`,
+`conflict`, `not-found`, `recipients-required`, `account-unavailable`,
+`cap-exceeded`, `send-paused`, `unauthorized`) proves no batch was created, so
+the key is released for the next attempt. Retrying the same intent with the
+same key returns the original batch instead of fanning out again.
+
+**Template deletion.** The saved draft is a content template only. After a
+confirmed creation the server has already cloned it into private per-recipient
+drafts, so the provider closes the composer, deletes the source draft through
+the existing `DELETE /api/mail/drafts/[draftId]` path and refreshes Drafts. If
+that delete fails, the window still closes, Drafts still refreshes and a
+non-blocking toast tells the owner to remove the template manually. The batch
+and its queued copies are never rolled back by this cleanup.
+
+**Pause.** Bootstrap exposes `sendPaused`, the dialog shows the paused copy and
+**Create batch** stays disabled while the known flag is active. The batch
+endpoint independently returns `send-paused` if the flag changed after the page
+loaded; that response also disables the action and keeps the dialog open. No
+batch is created while paused.
+
+Safe error copy covers `cap-exceeded`, `recipients-required`, `invalid`,
+`conflict`, `not-found`, `account-unavailable`, `unauthorized` and
+`send-paused`; provider text, addresses and draft content are never
+interpolated. Network and unknown failures keep the dialog open with the draft
+saved and the retry key intact.
 
 ## Caps
 
@@ -161,7 +236,7 @@ per-account daily send cap and minimum interval, which still apply at dispatch.
 | Active batches           | 10      | code (`scheduled`/`running`/`paused`)      |
 | Pending scheduled emails | 2,000   | `MAX_PENDING_SCHEDULED_EMAILS` environment |
 | Spacing between messages | 5–3600s | request validation                         |
-| Creation body            | 128 KB  | route                                      |
+| Creation body            | 512 KB  | route                                      |
 
 The owner's `maxBatchSize` is authoritative when lower than the environment
 cap. Pending means rows in `scheduled` or `sending` state across every account.
@@ -217,7 +292,9 @@ Worked example: **30 emails, start 8:00 PM, 20-second spacing**
 | 29       | 20:09:40          | 20:09:40         |
 
 The 30th message is at 8:09:40 PM; a 31st would be at 8:10:00 PM. A UI must
-never display seconds. That display rule is deferred with the batch UI.
+never display seconds. The composer batch summary therefore uses only the
+shared hours/minutes formatter and renders the 30-message example as
+**8:00 PM to 8:09 PM, 3 per minute**.
 
 ### DST policy
 
@@ -321,16 +398,16 @@ it to `completed`. Failed and cancelled rows do not keep a drained batch active.
 
 ## Deferred
 
-- **Composer creation UI and preview.** No screen calls this route yet.
 - **Batch management.** Pause, resume, cancel remaining, change spacing, shift
   the remainder, send next now, edit/remove one message, reorder and progress
-  counts. Sent messages stay immutable.
+  counts. Sent messages stay immutable. There is no management page in this
+  slice; batches can only be created.
 - **Batch listing and calendar grouping.** No `/scheduled/batches` page or
-  one-block-per-batch calendar entry.
-- **Seconds-free display rule.** The stored instants already keep full
-  precision; the future UI must use the shared hours/minutes formatters only.
+  one-block-per-batch calendar entry. The existing `/scheduled` list shows
+  individual queued rows, not batches.
 - **Attachments.** Attachments on the source draft are not copied. Generated
-  drafts start without attachments.
+  drafts start without attachments, and the composer blocks batch creation
+  while the template still has files.
 - **Notifications, provider Retry-After handling and auto-pause after repeated
   failures inside a batch.** These reuse the existing dispatcher failure rules
   only.
@@ -369,8 +446,27 @@ it to `completed`. Failed and cancelled rows do not keep a drained batch active.
 
 `tests/unit/batch-route.test.ts` covers owner auth, same-origin, actor
 threading, strict body shape, the 512 KB bound (including a maximal
-500-recipient request that fits), hardening headers, stable error mapping and
-the absence of addresses/content in failures.
+500-recipient request that fits), hardening headers, stable error mapping
+(including `send-paused`) and the absence of addresses/content in failures.
+
+`tests/unit/batch-ui.test.ts` covers the composer-side pure helpers:
+comma/semicolon/newline recipient parsing with names, invalid fragments,
+case-insensitive dedupe counts, owner-default spacing and the custom-value
+fallback, the exact 30-message last-time math, seconds-free time and rate
+formatting, wall-clock request parts, count/spacing/bounds validation, the
+attachment gate, the idempotency keep/release state and every safe error
+mapping.
+
+`tests/app-visual/app.spec.ts` creates a batch end to end after saving a
+subject/body draft: it attaches a file, opens **Send as batch**, verifies the
+attachment warning and disabled Create action, removes the file, reopens the
+dialog and confirms the action is enabled. It then pastes a list containing a
+duplicate and an invalid fragment, checks the live preview and seconds-free
+summary, chooses a preset and 1-minute spacing, confirms, sees the success
+toast and verifies the source draft disappeared from Drafts. It queries the app
+database for the `schedule_batches` row and its two `scheduled_emails` rows,
+asserting count, spacing, positions, private one-recipient drafts, empty
+Cc/Bcc and the deleted template. No provider is called.
 
 `tests/unit/migrations.test.ts` covers the unique batch key, the new indexes and
 the existing interval/position constraints.

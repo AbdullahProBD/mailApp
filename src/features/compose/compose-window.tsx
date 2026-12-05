@@ -4,6 +4,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useMemo,
   useRef,
   useState,
   type ChangeEvent,
@@ -21,14 +22,31 @@ import { Popover } from "@/components/ui/popover";
 import { Select } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
 import { useToast } from "@/components/ui/toast";
-import { formatDateTime } from "@/lib/datetime/format";
+import { formatDateTime, formatTime } from "@/lib/datetime/format";
 import { resolveDateTimePreset } from "@/lib/datetime/presets";
 import { dateKeyInZone, dateTimePartsInZone, type DateTimeValue } from "@/lib/datetime/timezone";
 import { attachmentLimitError, formatFileSize, type DraftAttachment } from "@/lib/mail/attachments";
+import { MAX_BATCH_RECIPIENTS } from "@/lib/mail/batch";
+import {
+  BATCH_ERRORS,
+  batchAttachmentGate,
+  batchErrorMessage,
+  batchIdempotencyKey,
+  batchIntervalOptions,
+  batchRecipientPayload,
+  batchTimelineSummary,
+  batchWallClockParts,
+  defaultBatchIntervalSeconds,
+  formatBatchIntervalLabel,
+  parseBatchRecipientList,
+  retainBatchKey,
+  validateBatchIntent,
+} from "@/lib/mail/batch-ui";
 import {
   DRAFT_AUTOSAVE_DELAY_MS,
   DRAFT_RECOVERY_PREFIX,
   draftFieldsSchema,
+  formatRecipient,
   plainTextToHtml,
   type ComposeBootstrap,
   type ComposeTemplate,
@@ -60,6 +78,7 @@ interface ComposeWindowProps {
   onSaved: (draft: DraftRecord) => void;
   onSent: () => void;
   onScheduled: () => void;
+  onBatchCreated: () => Promise<void>;
 }
 
 const SEND_ERRORS: Record<string, string> = {
@@ -194,6 +213,7 @@ export function ComposeWindow({
   onSaved,
   onSent,
   onScheduled,
+  onBatchCreated,
 }: ComposeWindowProps) {
   const { toast } = useToast();
   const [draft, setDraft] = useState(initialDraft);
@@ -219,6 +239,17 @@ export function ComposeWindow({
   );
   const [scheduleError, setScheduleError] = useState<string | null>(null);
   const [scheduling, setScheduling] = useState(false);
+  const [batchOpen, setBatchOpen] = useState(false);
+  const [batchNow, setBatchNow] = useState(() => new Date());
+  const [batchValue, setBatchValue] = useState<DateTimeValue>(() =>
+    initialScheduleValue(bootstrap.timeZone, new Date()),
+  );
+  const [batchRecipientsText, setBatchRecipientsText] = useState("");
+  const [batchIntervalSeconds, setBatchIntervalSeconds] = useState(() =>
+    defaultBatchIntervalSeconds(bootstrap.dripIntervalSeconds),
+  );
+  const [batchError, setBatchError] = useState<string | null>(null);
+  const [batchCreating, setBatchCreating] = useState(false);
   const [pendingWarnings, setPendingWarnings] = useState<SendWarningKey[] | null>(null);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [discarding, setDiscarding] = useState(false);
@@ -231,12 +262,15 @@ export function ComposeWindow({
   const sendKeyRef = useRef<string | null>(null);
   const sendApprovedRef = useRef(false);
   const scheduleKeyRef = useRef<string | null>(null);
+  const batchKeyRef = useRef<string | null>(null);
   const uploadingRef = useRef(false);
   const dragDepthRef = useRef(0);
   const editSeqRef = useRef(0);
   const savePromiseRef = useRef<Promise<DraftRecord | null> | null>(null);
   const titleId = useId();
   const subjectId = useId();
+  const batchRecipientsId = useId();
+  const batchRecipientsHelpId = `${batchRecipientsId}-help`;
 
   const account = bootstrap.accounts.find((candidate) => candidate.id === draft.accountId) ?? null;
   const signature =
@@ -257,6 +291,29 @@ export function ComposeWindow({
         })),
       ]
     : [];
+
+  const batchPreview = useMemo(
+    () => parseBatchRecipientList(batchRecipientsText),
+    [batchRecipientsText],
+  );
+  const batchSummary = batchTimelineSummary({
+    total: batchPreview.recipients.length,
+    startAt: batchValue.instant,
+    intervalSeconds: batchIntervalSeconds,
+    timeZone: batchValue.timeZone,
+    hourCycle: bootstrap.hourCycle,
+    locale: bootstrap.locale,
+  });
+  const batchIntervalChoices = batchIntervalOptions(bootstrap.dripIntervalSeconds).map(
+    (seconds) => ({
+      value: String(seconds),
+      label: formatBatchIntervalLabel(seconds),
+      searchText: formatBatchIntervalLabel(seconds),
+    }),
+  );
+  const batchPausedMessage = BATCH_ERRORS["send-paused"] ?? batchErrorMessage("send-paused");
+  const batchPaused = bootstrap.sendPaused === true || batchError === batchPausedMessage;
+  const batchAttachmentWarning = batchAttachmentGate(draft.attachments.length);
 
   const applyFields = useCallback((fields: DraftFields, version?: number) => {
     editSeqRef.current += 1;
@@ -411,7 +468,12 @@ export function ComposeWindow({
 
   function attachmentsBusy(): boolean {
     return (
-      uploadingRef.current || uploading || sending || scheduling || removingAttachmentId !== null
+      uploadingRef.current ||
+      uploading ||
+      sending ||
+      scheduling ||
+      batchCreating ||
+      removingAttachmentId !== null
     );
   }
 
@@ -763,10 +825,149 @@ export function ComposeWindow({
     }
   }
 
+  function openBatchDialog(): void {
+    if (sending || scheduling || batchCreating) return;
+    const now = new Date();
+    setBatchNow(now);
+    setBatchValue(initialScheduleValue(bootstrap.timeZone, now));
+    setBatchError(null);
+    setBatchOpen(true);
+  }
+
+  /**
+   * Creates a drip batch from the saved draft.
+   *
+   * The source draft is only a template: the server clones it once per
+   * recipient, so this flow deletes the template after a confirmed creation.
+   * The idempotency key survives a lost response or timeout; a retry must
+   * never fan out a second batch. Cmd/Ctrl+Enter is intentionally not wired to
+   * this path.
+   */
+  async function handleCreateBatch(): Promise<void> {
+    if (batchCreating || sending || scheduling) return;
+    setBatchError(null);
+
+    const preview = parseBatchRecipientList(batchRecipientsText);
+    const intentError = validateBatchIntent({
+      recipientCount: preview.recipients.length,
+      intervalSeconds: batchIntervalSeconds,
+      startAt: batchValue.instant,
+      now: new Date(),
+    });
+    if (intentError) {
+      setBatchError(batchErrorMessage(intentError));
+      return;
+    }
+    const attachmentGate = batchAttachmentGate(draftRef.current.attachments.length);
+    if (attachmentGate) {
+      setBatchError(attachmentGate);
+      return;
+    }
+    if (status === "conflict") {
+      setBatchError(batchErrorMessage("conflict"));
+      return;
+    }
+
+    setBatchCreating(true);
+    try {
+      const saveFailedMessage =
+        "This draft could not be saved. Resolve any conflict or connection error, then try again.";
+      const startSequence = editSeqRef.current;
+      const saved = await saveNow();
+      if (!saved) {
+        setBatchError(saveFailedMessage);
+        return;
+      }
+      if (editSeqRef.current !== startSequence) {
+        // A keystroke landed while the save was in flight; use the latest
+        // version rather than the earlier snapshot.
+        const latest = await saveNow();
+        if (!latest) {
+          setBatchError(saveFailedMessage);
+          return;
+        }
+      }
+
+      const latestRecipients = parseBatchRecipientList(batchRecipientsText).recipients;
+      const { localDate, localTime } = batchWallClockParts(batchValue.instant, batchValue.timeZone);
+      const idempotencyKey = batchIdempotencyKey(batchKeyRef.current, () => crypto.randomUUID());
+      batchKeyRef.current = idempotencyKey;
+
+      const response = await fetch("/api/mail/batches", {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json" },
+        body: JSON.stringify({
+          draftId: draftRef.current.id,
+          version: draftRef.current.version,
+          idempotencyKey,
+          timeZone: batchValue.timeZone,
+          localDate,
+          localTime,
+          intervalSeconds: batchIntervalSeconds,
+          recipients: batchRecipientPayload(latestRecipients),
+        }),
+      });
+      const payload = (await response.json().catch(() => null)) as {
+        ok: boolean;
+        batchId?: string;
+        total?: number;
+        startAtUtc?: string;
+        lastSendAtUtc?: string;
+        error?: string;
+      } | null;
+
+      if (
+        !response.ok ||
+        !payload?.ok ||
+        typeof payload.total !== "number" ||
+        !payload.startAtUtc
+      ) {
+        const code = payload?.error ?? null;
+        // Only forget the key when the server proved no batch exists. Network
+        // and unknown outcomes keep it so a retry cannot create a second one.
+        if (!retainBatchKey(code)) batchKeyRef.current = null;
+        setBatchError(batchErrorMessage(code));
+        return;
+      }
+
+      batchKeyRef.current = null;
+      clearRecovery(draftRef.current.id);
+      setBatchOpen(false);
+      const startAt = new Date(payload.startAtUtc);
+      // Use the server's final instant so a replayed batch shows its original
+      // schedule even if the dialog values changed after a lost response.
+      const lastAt = payload.lastSendAtUtc ? new Date(payload.lastSendAtUtc) : startAt;
+      toast({
+        title:
+          payload.total === 1
+            ? "1 message scheduled"
+            : `${String(payload.total)} messages scheduled`,
+        description: `First message ${formatDateTime(startAt, {
+          timeZone: batchValue.timeZone,
+          hourCycle: bootstrap.hourCycle,
+          locale: bootstrap.locale,
+        })}; last at ${formatTime(lastAt, {
+          timeZone: batchValue.timeZone,
+          hourCycle: bootstrap.hourCycle,
+          locale: bootstrap.locale,
+        })}.`,
+        tone: "success",
+      });
+      await onBatchCreated();
+    } catch {
+      setBatchError(
+        "Could not reach the server. Your draft is saved and the batch was not confirmed. Retrying will not create a duplicate.",
+      );
+    } finally {
+      setBatchCreating(false);
+    }
+  }
+
   function onKeyDown(event: KeyboardEvent<HTMLDivElement>): void {
-    // The schedule dialog owns its keys. In particular, Cmd/Ctrl+Enter must
-    // send now only from the composer, never from the scheduling flow.
-    if (scheduleOpen) return;
+    // The schedule and batch dialogs own their keys. In particular,
+    // Cmd/Ctrl+Enter must send now only from the composer, never from either
+    // dialog flow.
+    if (scheduleOpen || batchOpen) return;
     if (event.nativeEvent.isComposing) return;
     if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
       event.preventDefault();
@@ -837,6 +1038,11 @@ export function ComposeWindow({
     hourCycle: bootstrap.hourCycle,
     locale: bootstrap.locale,
   });
+  const batchMinDate = dateKeyInZone(batchNow, batchValue.timeZone);
+  const batchMaxDate = dateKeyInZone(
+    new Date(batchNow.getTime() + MAX_SCHEDULE_AHEAD_MS),
+    batchValue.timeZone,
+  );
 
   return (
     <div
@@ -1291,7 +1497,7 @@ export function ComposeWindow({
           variant="secondary"
           size="sm"
           loading={scheduling}
-          disabled={sending || uploading || removingAttachmentId !== null}
+          disabled={sending || batchCreating || uploading || removingAttachmentId !== null}
           onClick={openScheduleDialog}
           leadingIcon={<Icon name="clock" size={14} />}
         >
@@ -1299,10 +1505,21 @@ export function ComposeWindow({
         </Button>
 
         <Button
+          variant="secondary"
+          size="sm"
+          loading={batchCreating}
+          disabled={sending || scheduling || uploading || removingAttachmentId !== null}
+          onClick={openBatchDialog}
+          leadingIcon={<Icon name="mail" size={14} />}
+        >
+          Send as batch
+        </Button>
+
+        <Button
           variant="primary"
           size="sm"
           loading={sending}
-          disabled={scheduling || uploading || removingAttachmentId !== null}
+          disabled={scheduling || batchCreating || uploading || removingAttachmentId !== null}
           onClick={() => {
             void handleSend();
           }}
@@ -1407,6 +1624,221 @@ export function ComposeWindow({
             {scheduleError}
           </p>
         ) : null}
+      </Dialog>
+
+      <Dialog
+        open={batchOpen}
+        onOpenChange={(open) => {
+          if (!open && !batchCreating) {
+            setBatchOpen(false);
+            setBatchError(null);
+          }
+        }}
+        title="Send as batch"
+        description="Save this message as a template and send a private copy to each recipient. No one sees another recipient's address."
+        dismissible={!batchCreating}
+        className="max-h-[calc(100dvh-2rem)] overflow-y-auto"
+        footer={
+          <>
+            <Button
+              variant="secondary"
+              disabled={batchCreating}
+              onClick={() => {
+                setBatchOpen(false);
+                setBatchError(null);
+              }}
+            >
+              Cancel
+            </Button>
+            <Button
+              variant="primary"
+              loading={batchCreating}
+              disabled={
+                batchPaused ||
+                batchAttachmentWarning !== null ||
+                batchPreview.recipients.length === 0 ||
+                batchPreview.recipients.length > MAX_BATCH_RECIPIENTS
+              }
+              onClick={() => {
+                void handleCreateBatch();
+              }}
+            >
+              Create batch
+            </Button>
+          </>
+        }
+      >
+        <fieldset
+          disabled={batchCreating}
+          aria-busy={batchCreating || undefined}
+          aria-label="Batch details"
+          className="min-w-0 space-y-5"
+        >
+          {batchPaused ? (
+            <p
+              role="status"
+              className="rounded-md border border-warning/30 bg-warning-soft px-3 py-2 text-xs text-warning"
+            >
+              {batchPausedMessage}
+            </p>
+          ) : null}
+
+          {batchAttachmentWarning ? (
+            <div
+              role="alert"
+              className="rounded-md border border-danger/40 bg-danger-soft px-3 py-2 text-xs text-danger"
+            >
+              <p className="font-semibold">Remove attachments before creating this batch</p>
+              <p className="mt-1 leading-5">{batchAttachmentWarning}</p>
+              <ul
+                aria-label="Attachments that must be removed"
+                className="mt-1.5 list-disc space-y-0.5 ps-4"
+              >
+                {draft.attachments.map((attachment) => (
+                  <li key={attachment.id} className="break-words font-medium">
+                    {attachment.filename}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+
+          <div>
+            <label htmlFor={batchRecipientsId} className="text-sm font-medium">
+              Recipients
+            </label>
+            <p id={batchRecipientsHelpId} className="mt-1 text-xs text-muted-foreground">
+              Paste addresses separated by commas, semicolons or new lines. Names are optional, for
+              example Grace Hopper &lt;grace@example.com&gt;.
+            </p>
+            <textarea
+              id={batchRecipientsId}
+              value={batchRecipientsText}
+              onChange={(event) => {
+                setBatchRecipientsText(event.target.value);
+                setBatchError(null);
+              }}
+              rows={3}
+              autoComplete="off"
+              spellCheck={false}
+              aria-describedby={batchRecipientsHelpId}
+              aria-invalid={
+                batchPreview.recipients.length === 0 && batchRecipientsText.trim() !== ""
+              }
+              placeholder={"ada@example.com, Grace <grace@example.com>\ngrace@example.com"}
+              className="mt-2 w-full resize-y rounded-md border border-border bg-surface px-3 py-2 text-sm text-foreground shadow-xs outline-none placeholder:text-muted-foreground focus:border-accent focus:ring-2 focus:ring-[var(--accent-ring)]"
+            />
+            <div className="mt-2 space-y-1 text-xs" aria-live="polite">
+              <p
+                className={
+                  batchPreview.recipients.length === 0 ? "text-danger" : "text-muted-foreground"
+                }
+              >
+                {batchPreview.recipients.length === 1
+                  ? "1 valid recipient"
+                  : `${String(batchPreview.recipients.length)} valid recipients`}
+                {batchPreview.duplicateCount > 0
+                  ? ` · ${String(batchPreview.duplicateCount)} duplicate ${
+                      batchPreview.duplicateCount === 1 ? "address" : "addresses"
+                    } removed`
+                  : ""}
+              </p>
+              {batchPreview.recipients.length === 0 && batchRecipientsText.trim() !== "" ? (
+                <p role="alert" className="text-danger">
+                  At least one valid recipient is required.
+                </p>
+              ) : null}
+              {batchPreview.recipients.length > MAX_BATCH_RECIPIENTS ? (
+                <p role="alert" className="text-danger">
+                  A batch can include at most {String(MAX_BATCH_RECIPIENTS)} recipients. Split this
+                  list into smaller batches.
+                </p>
+              ) : null}
+              {batchPreview.invalid.length > 0 ? (
+                <p className="break-words text-warning">
+                  {batchPreview.invalid.length === 1
+                    ? "1 entry could not be read: "
+                    : `${String(batchPreview.invalid.length)} entries could not be read: `}
+                  <span className="font-medium">
+                    {batchPreview.invalid.slice(0, 4).join(", ")}
+                    {batchPreview.invalid.length > 4
+                      ? `, +${String(batchPreview.invalid.length - 4)} more`
+                      : ""}
+                  </span>
+                </p>
+              ) : null}
+              {batchPreview.recipients.length > 0 ? (
+                <p className="break-words text-muted-foreground">
+                  After removing duplicates:{" "}
+                  {batchPreview.recipients
+                    .slice(0, 4)
+                    .map((recipient) => formatRecipient(recipient))
+                    .join(", ")}
+                  {batchPreview.recipients.length > 4
+                    ? `, +${String(batchPreview.recipients.length - 4)} more`
+                    : ""}
+                </p>
+              ) : null}
+            </div>
+          </div>
+
+          <div>
+            <p className="mb-1.5 text-sm font-medium">Start time</p>
+            <DateTimePicker
+              value={batchValue}
+              onChange={(next) => {
+                setBatchValue(next);
+                setBatchError(null);
+              }}
+              hour12={bootstrap.hourCycle === 12}
+              minuteStep={5}
+              minDate={batchMinDate}
+              maxDate={batchMaxDate}
+              now={batchNow}
+            />
+          </div>
+
+          <div>
+            <label
+              className="mb-1.5 block text-sm font-medium"
+              htmlFor={`${batchRecipientsId}-spacing`}
+            >
+              Spacing between messages
+            </label>
+            <Select
+              id={`${batchRecipientsId}-spacing`}
+              value={String(batchIntervalSeconds)}
+              onValueChange={(value) => {
+                setBatchIntervalSeconds(Number(value));
+                setBatchError(null);
+              }}
+              options={batchIntervalChoices}
+              label="Spacing between messages"
+            />
+            <p className="mt-1 text-xs text-muted-foreground">
+              A shorter spacing sends faster. Provider rate limits still apply.
+            </p>
+          </div>
+
+          <div className="rounded-lg border border-border bg-surface-2 px-3 py-3">
+            <p className="text-2xs font-semibold uppercase tracking-wide text-muted-foreground">
+              Batch summary
+            </p>
+            <p aria-live="polite" className="mt-1 text-sm font-medium text-foreground">
+              {batchSummary.summary}
+            </p>
+            <p className="mt-2 text-xs text-muted-foreground">
+              Each recipient gets a private copy. Your saved draft is used as the template and is
+              removed from Drafts after the batch is created.
+            </p>
+          </div>
+
+          {batchError && !batchPaused ? (
+            <p role="alert" className="text-sm text-danger">
+              {batchError}
+            </p>
+          ) : null}
+        </fieldset>
       </Dialog>
 
       <Dialog

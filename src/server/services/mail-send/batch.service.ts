@@ -48,7 +48,8 @@ export type CreateDripBatchError =
   | "conflict"
   | "recipients-required"
   | "account-unavailable"
-  | "cap-exceeded";
+  | "cap-exceeded"
+  | "send-paused";
 
 export type CreateDripBatchResult =
   | { ok: true; batchId: string; total: number; startAtUtc: Date; lastSendAtUtc: Date }
@@ -61,6 +62,7 @@ const ERROR_STATUS: Record<CreateDripBatchError, number> = {
   "recipients-required": 422,
   "account-unavailable": 409,
   "cap-exceeded": 422,
+  "send-paused": 423,
 };
 
 export interface CreateDripBatchOptions {
@@ -278,6 +280,11 @@ export async function createDripBatch(
       // was edited or its account changed. The original batch wins.
       const existing = await findScheduleBatchByIdempotencyKey(request.idempotencyKey, transaction);
       if (existing) return summary(existing);
+
+      // The owner-wide emergency stop covers creation too: a batch queued while
+      // paused would sit indefinitely and surprise the owner on resume. A replay
+      // above still returns the original batch created before the pause.
+      if (profile?.sendPaused) return failure("send-paused");
 
       const draft = await getDraft(request.draftId, transaction);
       if (!draft) return failure("not-found");
