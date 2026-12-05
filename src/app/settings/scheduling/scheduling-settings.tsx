@@ -4,6 +4,7 @@ import { useRouter } from "next/navigation";
 import { useState, useTransition } from "react";
 
 import { Button } from "@/components/ui/button";
+import { Switch } from "@/components/ui/switch";
 import { DRIP_INTERVAL_PRESETS, type SchedulingPreferences } from "@/lib/settings/preferences";
 import { cn } from "@/lib/utils/cn";
 import { updateSchedulingSettingsAction } from "../actions";
@@ -39,6 +40,29 @@ export function SchedulingSettingsForm({ initial }: { initial: SchedulingPrefere
     });
   }
 
+  /**
+   * The emergency stop takes effect on toggle, not on the form's Save button:
+   * an owner reaching for it must not have to remember another click. The same
+   * strict action persists it, so audit, validation and revalidation stay in one
+   * path. Any other unsaved fields in the form are saved with it.
+   */
+  function togglePause(next: boolean) {
+    setMessage("");
+    const attempted = { ...values, sendPaused: next };
+    setValues(attempted);
+    startTransition(async () => {
+      const result = await updateSchedulingSettingsAction(attempted);
+      if (!result.ok) {
+        setValues(saved);
+        setMessage("Could not change the send pause. The previous value was restored.");
+        return;
+      }
+      setSaved(attempted);
+      setMessage(next ? "All sending paused." : "Sending resumed.");
+      router.refresh();
+    });
+  }
+
   return (
     <form
       className="space-y-7 rounded-xl border border-border bg-surface p-6"
@@ -53,6 +77,33 @@ export function SchedulingSettingsForm({ initial }: { initial: SchedulingPrefere
           Used when you create a drip batch or schedule mail. Server-side limits still apply.
         </p>
       </div>
+
+      <section
+        aria-labelledby="send-pause-heading"
+        className="rounded-lg border border-danger/40 bg-danger-soft/40 p-4"
+      >
+        <div className="flex items-start justify-between gap-4">
+          <div>
+            <h3 id="send-pause-heading" className="text-sm font-semibold text-danger">
+              Pause all sending
+            </h3>
+            <p className="mt-1 text-sm text-muted-foreground">
+              Emergency stop for every account and every send path. Scheduled messages wait, not
+              fail: they stay queued with their times and retry counts and will send after you
+              resume. This does not cancel or delete queued mail.
+            </p>
+            <p className="mt-1 text-xs text-muted-foreground">
+              Takes effect immediately. Pausing and resuming are recorded in the audit log.
+            </p>
+          </div>
+          <Switch
+            checked={values.sendPaused}
+            onCheckedChange={togglePause}
+            disabled={pending}
+            aria-label="Pause all sending"
+          />
+        </div>
+      </section>
 
       <div>
         <p className="text-sm font-medium">Default spacing between messages</p>

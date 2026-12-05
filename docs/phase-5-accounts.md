@@ -65,8 +65,10 @@ timeout` with friendly messages; raw server responses never reach the UI or logs
   - Notifications: in-app toggle, browser-push preference, and quiet-hours window
     with `HH:MM` validation at both Zod and database level.
   - Scheduling: default drip spacing (presets plus custom 5–3600 s), per-account
-    daily send cap, late-send threshold and maximum batch size (capped at 500).
-  - Migration `0014_notification_scheduling.sql` persists them with range checks.
+    daily send cap, late-send threshold, maximum batch size (capped at 500) and
+    the owner-wide **Pause all sending** emergency stop.
+  - Migration `0014_notification_scheduling.sql` persists the scheduling values
+    with range checks; `0030_send_pause.sql` adds the audited pause flag.
 - **Labels and folders** (`/settings/labels`): create, rename, recolour and
   delete global labels, with one level of nesting, case-insensitive duplicate
   rejection, self/cycle prevention and child promotion when a parent is deleted.

@@ -36,6 +36,7 @@ export default async function SchedulingSettingsPage() {
               dailySendCap: owner.defaultDailySendCap,
               lateSendThresholdMinutes: owner.lateSendThresholdMinutes,
               maxBatchSize: owner.maxBatchSize,
+              sendPaused: owner.sendPaused,
             }}
           />
         </div>

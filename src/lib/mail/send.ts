@@ -27,6 +27,7 @@ export const MAIL_SEND_ERROR_CODES = [
   "provider-rejected",
   "send-failed",
   "rate-limited",
+  "send-paused",
   "send-in-progress",
   "send-unknown",
 ] as const;

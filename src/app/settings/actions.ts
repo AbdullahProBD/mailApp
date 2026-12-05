@@ -5,6 +5,7 @@ import { revalidatePath } from "next/cache";
 import { z } from "zod";
 
 import { isSupportedTimeZone } from "@/lib/datetime/timezone";
+import { logger } from "@/lib/logger";
 import { assertSameOrigin } from "@/lib/security/request-context";
 import {
   composingPreferencesSchema,
@@ -24,6 +25,7 @@ import { appendAuditEntry } from "@/server/repositories/audit-log.repository";
 import { updateOwnerProfile } from "@/server/repositories/owner-profile.repository";
 import { disallowSenderImages } from "@/server/repositories/reader.repository";
 import { SENDER_PROVIDER_KINDS } from "@/server/repositories/mail-sender-providers.repository";
+import { updateSchedulingSettings } from "@/server/services/mail-send/send-pause.service";
 import {
   beginOwnerStepUp,
   beginOwnerTotpEnrollment,
@@ -326,13 +328,22 @@ export async function updateSchedulingSettingsAction(input: unknown) {
   const authenticated = await getOwner();
   if (!authenticated) return { ok: false as const, error: "unauthorized" as const };
 
-  await updateOwnerProfile(authenticated.owner.id, parsed.data);
-  await appendAuditEntry({
-    action: "settings.scheduling.updated",
-    actor: "owner",
-    targetType: "owner_profile",
-    targetId: authenticated.owner.id,
-  });
+  await updateSchedulingSettings(authenticated.owner.id, parsed.data);
+  // Both entries are best effort: the pause flag is already durable and a
+  // logging outage must not make the owner believe the emergency stop failed.
+  try {
+    await appendAuditEntry({
+      action: "settings.scheduling.updated",
+      actor: "owner",
+      targetType: "owner_profile",
+      targetId: authenticated.owner.id,
+    });
+  } catch {
+    logger.warn(
+      { event: "settings.scheduling.audit_failed" },
+      "Could not append scheduling settings audit entry",
+    );
+  }
   revalidatePath("/settings/scheduling");
   return { ok: true as const };
 }

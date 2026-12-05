@@ -122,6 +122,14 @@ describe("send route", () => {
     }
   });
 
+  it("maps the owner-wide pause to 423 Locked", async () => {
+    state.result = { ok: false, error: "send-paused", status: 423 };
+    const response = await POST(request({ version: 2, idempotencyKey: KEY }), params());
+    expect(response.status).toBe(423);
+    expect(await response.json()).toEqual({ ok: false, error: "send-paused" });
+    expect(response.headers.get("cache-control")).toBe("no-store");
+  });
+
   it("keeps origin, owner and draft-id guards", async () => {
     const crossOrigin = await POST(
       request({ version: 2, idempotencyKey: KEY }, { origin: "https://evil.example" }),

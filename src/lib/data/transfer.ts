@@ -40,6 +40,8 @@ export const exportSettingsSchema = z.object({
   ...composingPreferencesSchema.shape,
   ...notificationPreferencesSchema.shape,
   ...schedulingPreferencesSchema.shape,
+  // Older exports predate the emergency stop; restore them as "not paused".
+  sendPaused: z.boolean().default(false),
 });
 
 export const labelTransferSchema = z.object({

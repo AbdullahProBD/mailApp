@@ -66,6 +66,8 @@ export const ownerProfile = pgTable(
     quietHoursStart: text("quiet_hours_start").notNull().default("22:00"),
     quietHoursEnd: text("quiet_hours_end").notNull().default("07:00"),
     dripIntervalSeconds: integer("drip_interval_seconds").notNull().default(20),
+    /** Emergency stop: blocks every send path while queued mail keeps waiting. */
+    sendPaused: boolean("send_paused").notNull().default(false),
     defaultDailySendCap: integer("default_daily_send_cap").notNull().default(500),
     lateSendThresholdMinutes: smallint("late_send_threshold_minutes").notNull().default(10),
     maxBatchSize: integer("max_batch_size").notNull().default(500),

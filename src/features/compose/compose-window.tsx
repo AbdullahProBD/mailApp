@@ -73,6 +73,7 @@ const SEND_ERRORS: Record<string, string> = {
   "provider-timeout": "The mail provider took too long to respond. Try again.",
   "provider-rejected": "The mail provider rejected this message. Check the recipients.",
   "rate-limited": "Too many sends right now. Wait a moment and try again.",
+  "send-paused": "Sending is paused. Resume it in Settings.",
   invalid: "Check the recipients, subject, message body and attachments.",
   conflict: "This draft changed elsewhere. Resolve the conflict and try again.",
   "not-found": "This draft no longer exists.",

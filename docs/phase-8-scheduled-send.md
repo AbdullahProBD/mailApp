@@ -7,7 +7,11 @@ with a strict wall-clock date/time and IANA zone, the server resolves the
 instant and bounds it to the next year, and an actively queued draft disappears
 from the Drafts list. Every send through `sendDraft` now reserves one slot in the
 account's UTC-day quota and respects the account's minimum interval, so
-interactive and scheduled sends share the same cap. The owner can inspect active
+interactive and scheduled sends share the same cap. The owner can stop every
+send path with one **Pause all sending** switch in Scheduling: interactive sends
+return `send-paused`, the dispatcher reports `paused: true` without reclaiming or
+claiming rows, and queued mail waits with its times and attempt counters intact
+until the owner resumes. The owner can inspect active
 rows, edit one (which cancels the queue row and opens the same draft in the
 composer, returning it to Drafts), move one to a new wall-clock time, cancel one
 (which also returns its draft to Drafts) or make one due now for the next
@@ -49,12 +53,16 @@ Implemented:
 - Per-account, per-UTC-day send caps and a minimum send interval enforced in the
   shared `sendDraft` pipeline. Definitive failures refund the reserved slot;
   unknown outcomes keep it consumed.
+- An owner-wide emergency stop persisted on `owner_profile.send_paused`, exposed
+  as **Pause all sending** in Scheduling, enforced before claims and quota in
+  `sendDraft` and before maintenance/claims in the dispatcher. It is audited on
+  each change, included in settings export/import and never cancels queued mail.
 - Unit coverage against PGlite, including concurrent claims, a reclaimed
   lease replay and concurrent quota reservations.
 
 Not implemented: in-place editing while a row stays queued, duplication, drip
-batches, a settings UI for quotas, an emergency stop, bounce-based suppression,
-calendar grouping, notifications and an outbox entry. See **Deferred**.
+batches, a settings UI for quotas, bounce-based suppression, calendar grouping,
+notifications and an outbox entry. See **Deferred**.
 
 ## Schema
 
@@ -94,6 +102,12 @@ Failed, cancelled, sent and detached rows are outside the predicate, so a
 draft can be fixed and rescheduled after a dead letter. The application check
 stays in place for a fast, clear `conflict`; the index is the final arbiter for
 two concurrent transactions.
+
+Migration `0030_send_pause.sql` adds the owner-controlled emergency stop:
+
+| Column        | Meaning                                                       |
+| ------------- | ------------------------------------------------------------- |
+| `send_paused` | Boolean, not null, default `false`. One owner-wide send stop. |
 
 ## Enqueue contract
 
@@ -542,6 +556,43 @@ provider delivery
 Quota rows are retained indefinitely for audit and troubleshooting. Bounded
 cleanup is deferred; a row is at most one small tuple per account per UTC day.
 
+## Global emergency stop
+
+**Settings → Scheduling → Pause all sending** is the owner-only emergency stop.
+It is one boolean on the owner singleton, not a per-account setting, and it
+applies to every current and future send path that calls `sendDraft`, including
+the scheduled dispatcher.
+
+- **Interactive sends:** `sendDraft` checks the receipt first, then the pause
+  flag, then claims the draft and reserves quota. While paused it returns the
+  stable `send-paused` error with HTTP **423 Locked**. No quota slot is consumed,
+  no draft claim exists, and no provider is called. The composer shows
+  **Sending is paused. Resume it in Settings.** A replay of an already-sent
+  idempotency key still returns its receipt because that short-circuit runs
+  before the pause check.
+- **Scheduled dispatcher:** `runScheduledSendTick` reads the same flag before
+  reclaiming expired leases or counting/claiming due rows. A paused tick returns
+  `paused: true` with `considered`, `attempted`, `sent`, `retried`, `failed` and
+  `skipped` all zero and performs no writes. Rows keep their `scheduled` state,
+  `send_at_utc`, `next_attempt_at` and `attempts`. A pause enabled between the
+  tick's pre-check and `sendDraft` returns that one claimed row to `scheduled`
+  without spending its attempt and stops the tick.
+- **Resume:** the next interactive send and the next dispatcher tick proceed
+  normally. Rows that became overdue while paused are sent on the next tick in
+  order; each still goes through the shared quota/pacing reservation, so a
+  backlog cannot burst past the daily cap or minimum interval.
+- **No cancellation:** pausing does not cancel, delete or rewrite queued mail.
+  It only delays delivery.
+- **Audit and transfer:** an actual change appends one best-effort
+  `mail.send.pause` or `mail.send.resume` entry for the owner, target
+  `owner_profile`, with empty metadata. Audit failure is logged as
+  `mail.send.pause_audit_failed` and never blocks saving. The credential-free
+  settings export includes `sendPaused`; imports default an older export to
+  `false` (not paused).
+
+This is an emergency stop, not step-up-protected or a per-account pause. The
+header-menu control, per-account pause and step-up requirement are deferred.
+
 ## Failure matrix
 
 Only stable codes or fixed messages are written to `last_error`. Provider text,
@@ -574,6 +625,8 @@ failing them is deferred until the scheduled list and account controls exist.
 `runScheduledSendTick({ now?, limit?, maxDurationMs?, leaseSeconds?,
 maxAttempts?, reclaimLimit?, db?, sendOptions?, sendDraftImpl?, clock? })`:
 
+0. Read `owner_profile.send_paused`. If true, return `paused: true` and all-zero
+   counts without reclaiming, counting or claiming anything.
 1. Reclaim at most `reclaimLimit` (default 100) expired leases.
 2. Count due rows, capped at `limit`, for `considered`/`skipped`.
 3. Loop at most `limit` times (default 3, clamped 1–50):
@@ -611,6 +664,7 @@ Authorization: Bearer <CRON_SECRET>
 ```json
 {
   "ok": true,
+  "paused": false,
   "considered": 3,
   "attempted": 3,
   "sent": 2,
@@ -621,6 +675,7 @@ Authorization: Bearer <CRON_SECRET>
 }
 ```
 
+- A paused tick returns the same shape with `paused: true` and zero counts.
 - Every response is `cache-control: no-store` with `nosniff`.
 
 ## Why this is separate from `/api/cron/sync`
@@ -643,8 +698,8 @@ the receipt prevents a duplicate delivery.
 
 ## Operations
 
-Apply migrations through `0029` before enabling the endpoint (the quota table
-itself comes from `0010`; this slice needs no new migration). Configure the
+Apply migrations through `0030` before enabling the endpoint (the quota table
+itself comes from `0010`; the pause flag comes from `0030`). Configure the
 scheduler as described in `docs/ops/scheduler.md`. A missing or wrong
 `CRON_SECRET` yields `401`; growing `retried` with stable codes usually means
 provider throttling, an unreachable provider, or an account waiting on its
@@ -654,10 +709,29 @@ the owner to inspect the draft or account.
 `SEND_DAILY_CAP`, `SEND_MIN_INTERVAL_SECONDS` and the owner's daily cap are
 validated/bounded at boot or before storage. The owner setting applies to the
 current UTC day on the next reservation; `SEND_DAILY_CAP` is fallback only. See
-`docs/ops/send-quotas.md` for the operational state machine, retention policy
-and the deferred per-account settings, emergency stop and bounce suppression.
+`docs/ops/send-quotas.md` for the operational state machine, retention policy,
+the owner-wide emergency stop and the deferred per-account settings and bounce
+suppression.
 
 ## Verified by tests
+
+`tests/unit/send-pause.test.ts` runs against PGlite and covers the emergency
+stop:
+
+- the toggle persists alongside the other Scheduling values and appends exactly
+  one `mail.send.pause`/`mail.send.resume` entry only when it changes;
+- a failing audit writer is logged and never blocks the save;
+- the export includes the flag, restore sets it on import, and an older export
+  without the field defaults to not paused;
+- an interactive send returns `{ error: "send-paused", status: 423 }` before any
+  draft claim, quota row or provider call;
+- an already-sent idempotency key still replays its receipt while paused;
+- a missing owner profile means not paused;
+- a paused dispatcher returns `paused: true` with zero counts and leaves due and
+  expired-lease rows untouched;
+- a mid-tick pause returns the claimed row without spending an attempt;
+- resume sends overdue rows, and two overdue rows from one account respect quota
+  pacing instead of bursting.
 
 `tests/unit/send-quota.test.ts` runs against PGlite with a fixed clock and
 scripted providers:
@@ -766,9 +840,10 @@ scheduled**, and asserts the draft is back in Drafts. No provider is contacted.
 - **Per-account quota settings UI.** The owner-wide daily cap is configurable in
   Scheduling; `SEND_MIN_INTERVAL_SECONDS` remains environment-only. There is no
   per-account override or step-up flow for changing either.
-- **Emergency stop and bounce-based suppression.** No header-menu switch pauses
-  every batch/dispatcher, and blocked or bounced recipients are not suppressed
-  by the send pipeline yet. Both belong to the remaining Phase 8 abuse work.
+- **Emergency stop follow-ups and bounce-based suppression.** The owner-wide
+  pause is implemented in Scheduling. A header-menu shortcut, per-account pause,
+  step-up before pausing/resuming, and suppression of blocked or bounced
+  recipients are deferred. The remaining Phase 8 abuse work covers those.
 - **Quota retention/cleanup.** `account_send_quota` rows are kept indefinitely;
   a bounded delete of old UTC days is deferred. See
   `docs/ops/send-quotas.md`.

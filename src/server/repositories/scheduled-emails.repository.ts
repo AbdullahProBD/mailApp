@@ -418,6 +418,31 @@ export async function reclaimExpiredLeases(
   return rows.length;
 }
 
+/**
+ * Returns a claimed row to the queue without spending an attempt.
+ *
+ * The dispatcher uses this when the owner-wide pause is enabled between the
+ * tick's pre-check and `sendDraft`. The claim incremented `attempts`; this
+ * reverses exactly that increment, clears the lease and leaves the send time,
+ * retry timestamp and idempotency key untouched so the next tick after a resume
+ * can deliver it normally.
+ */
+export async function returnScheduledEmailToQueue(
+  emailId: string,
+  now: Date = new Date(),
+  db: DbExecutor = getDb(),
+): Promise<void> {
+  await db
+    .update(scheduledEmails)
+    .set({
+      state: "scheduled",
+      attempts: sql`GREATEST(${scheduledEmails.attempts} - 1, 0)`,
+      leaseExpiresAt: null,
+      updatedAt: now,
+    })
+    .where(and(eq(scheduledEmails.id, emailId), eq(scheduledEmails.state, "sending")));
+}
+
 export async function markScheduledEmailSent(
   emailId: string,
   now: Date = new Date(),

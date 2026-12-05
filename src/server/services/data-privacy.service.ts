@@ -80,6 +80,7 @@ export async function buildOwnerDataExport(
       dailySendCap: owner.defaultDailySendCap,
       lateSendThresholdMinutes: owner.lateSendThresholdMinutes,
       maxBatchSize: owner.maxBatchSize,
+      sendPaused: owner.sendPaused,
     },
     labels: labelRows.map((label) => ({
       name: label.name,
@@ -303,6 +304,7 @@ export async function importOwnerData(
         defaultDailySendCap: data.settings.dailySendCap,
         lateSendThresholdMinutes: data.settings.lateSendThresholdMinutes,
         maxBatchSize: data.settings.maxBatchSize,
+        sendPaused: data.settings.sendPaused,
       },
       tx,
     );

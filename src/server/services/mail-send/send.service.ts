@@ -47,6 +47,7 @@ import type { ImapClientFactory } from "@/server/services/mail-sync/imap.provide
 import { sendGmailRaw } from "./gmail.provider";
 import { sendGraphMessage } from "./graph.provider";
 import { buildOutboundMessage, type OutboundAttachment, type OutboundMessage } from "./message";
+import { isSendPaused } from "./send-pause.service";
 import {
   sendSmtpMessage,
   SmtpConfigurationError,
@@ -82,6 +83,9 @@ const ERROR_STATUS: Record<MailSendErrorCode, number> = {
   "provider-rejected": 422,
   "send-failed": 500,
   "rate-limited": 429,
+  // The owner-wide emergency stop uses 423 Locked: the request is valid but
+  // sending is deliberately unavailable until the owner resumes.
+  "send-paused": 423,
   "send-in-progress": 409,
   "send-unknown": 409,
 };
@@ -375,6 +379,15 @@ export async function sendDraft(
       if (receipt.draftId !== draftId) return failure("invalid");
       return { ok: true, messageId: receipt.messageId };
     }
+  } catch {
+    return failure("send-failed");
+  }
+
+  // The emergency stop is checked after the receipt replay (a completed key
+  // must keep returning its receipt) and before any claim or quota reservation.
+  // A read failure fails closed: never send if the pause flag cannot be checked.
+  try {
+    if (await isSendPaused(db)) return failure("send-paused");
   } catch {
     return failure("send-failed");
   }

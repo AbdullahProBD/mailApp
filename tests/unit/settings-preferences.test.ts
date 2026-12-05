@@ -128,6 +128,7 @@ describe("scheduling preferences", () => {
     dailySendCap: 500,
     lateSendThresholdMinutes: 10,
     maxBatchSize: 500,
+    sendPaused: false,
   };
 
   it("accepts the documented bounds", () => {
@@ -138,6 +139,7 @@ describe("scheduling preferences", () => {
         dailySendCap: 100_000,
         lateSendThresholdMinutes: 1440,
         maxBatchSize: 1,
+        sendPaused: true,
       }),
     ).toBeDefined();
   });

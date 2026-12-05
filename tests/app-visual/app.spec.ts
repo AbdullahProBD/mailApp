@@ -188,6 +188,7 @@ test("owner setup and authenticated screens", async ({ page }) => {
   await expect(
     page.getByRole("heading", { name: "Scheduling", exact: true, level: 1 }),
   ).toBeVisible();
+  await expect(page.getByText(/Takes effect immediately/)).toBeVisible();
   await expect(page).toHaveScreenshot("settings-scheduling.png", { fullPage: true });
 
   await page.getByRole("link", { name: "Labels & folders" }).click();
@@ -348,6 +349,42 @@ test("owner setup and authenticated screens", async ({ page }) => {
   // No file remains, so the attachment mention must now warn.
   await page.getByRole("button", { name: "Remove again.txt" }).click();
   await expect(page.getByRole("list", { name: "Attachments" })).toBeHidden();
+
+  // Emergency stop: pause every send from Scheduling, prove the send endpoint
+  // blocks the composer with safe copy, then resume and confirm the existing
+  // SMTP error path returns. The switch is a native button, so Space toggles it
+  // from the keyboard and proves the control is keyboard accessible.
+  await page.goto("/settings/scheduling");
+  await expect(
+    page.getByRole("heading", { name: "Scheduling", exact: true, level: 1 }),
+  ).toBeVisible();
+  const pauseSwitch = page.getByRole("switch", { name: "Pause all sending" });
+  await expect(pauseSwitch).toHaveAttribute("aria-checked", "false");
+  await pauseSwitch.focus();
+  await page.keyboard.press("Space");
+  await expect(pauseSwitch).toHaveAttribute("aria-checked", "true");
+  await expect(page.getByRole("status")).toContainText("All sending paused.");
+
+  await page.goto("/");
+  await page.getByRole("button", { name: "Drafts", exact: true }).click();
+  await page.getByRole("button", { name: /To ada@example.com/ }).click();
+  const pausedComposer = page.getByRole("dialog", { name: /A saved draft/ });
+  await expect(pausedComposer).toBeVisible();
+  await pausedComposer.getByRole("button", { name: "Send", exact: true }).click();
+  await expect(page.getByText("Sending is paused. Resume it in Settings.")).toBeVisible();
+
+  // Resume and reopen the same draft; the rest of the flow now reaches the real
+  // credential-less SMTP error path again.
+  await page.goto("/settings/scheduling");
+  const resumeSwitch = page.getByRole("switch", { name: "Pause all sending" });
+  await expect(resumeSwitch).toHaveAttribute("aria-checked", "true");
+  await resumeSwitch.click();
+  await expect(resumeSwitch).toHaveAttribute("aria-checked", "false");
+  await expect(page.getByRole("status")).toContainText("Sending resumed.");
+  await page.goto("/");
+  await page.getByRole("button", { name: "Drafts", exact: true }).click();
+  await page.getByRole("button", { name: /To ada@example.com/ }).click();
+  await expect(page.getByRole("dialog", { name: /A saved draft/ })).toBeVisible();
 
   // The seeded sender has no SMTP credentials, so sending exercises the real
   // endpoint and the safe error path without network delivery.

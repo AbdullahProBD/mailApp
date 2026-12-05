@@ -30,6 +30,7 @@ async function run(request: Request): Promise<NextResponse> {
     return NextResponse.json(
       {
         ok: true,
+        paused: summary.paused,
         considered: summary.considered,
         attempted: summary.attempted,
         sent: summary.sent,
