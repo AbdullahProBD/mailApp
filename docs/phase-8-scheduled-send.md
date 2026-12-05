@@ -17,7 +17,10 @@ composer, returning it to Drafts), move one to a new wall-clock time, cancel one
 (which also returns its draft to Drafts) or make one due now for the next
 dispatcher tick. Create, reschedule, send-now and cancel write best-effort audit
 entries that never contain message content. In-place editing while a row stays
-queued, duplication, drip batches and calendar grouping are not implemented yet.
+queued, duplication, calendar grouping and batch management remain
+unimplemented. Drip-batch creation and late-send re-pacing are implemented
+backend-only in `docs/phase-8-drip-batches.md`; the composer UI, batch
+management, notifications and an outbox entry are deferred.
 
 ## Scope
 
@@ -60,9 +63,10 @@ Implemented:
 - Unit coverage against PGlite, including concurrent claims, a reclaimed
   lease replay and concurrent quota reservations.
 
-Not implemented: in-place editing while a row stays queued, duplication, drip
-batches, a settings UI for quotas, bounce-based suppression, calendar grouping,
-notifications and an outbox entry. See **Deferred**.
+Not implemented: in-place editing while a row stays queued, duplication, batch
+management/calendar grouping, a settings UI for quotas, bounce-based
+suppression, notifications and an outbox entry. See **Deferred** and
+`docs/phase-8-drip-batches.md` for the backend drip-batch contract.
 
 ## Schema
 
@@ -834,8 +838,10 @@ scheduled**, and asserts the draft is back in Drafts. No provider is contacted.
 - **In-place editing and duplicate.** Edit is implemented as cancel-then-open, so
   the queue no longer owns the draft while its content is changed. Editing content
   while the row stays actively scheduled, and a duplicate action, are deferred.
-- **Drip scheduling and batches.** Batch pacing, reorder, pause/resume/cancel,
-  overdue re-pacing and the 30-email worked example.
+- **Drip scheduling UI, management and remaining batch controls.** Creation and
+  late-send re-pacing are backend-only in `docs/phase-8-drip-batches.md`. The
+  composer flow, reorder, pause/resume/cancel, spacing changes, progress and
+  calendar grouping are deferred.
 - **Calendar grouping and a calendar strip.** Rows are a flat ordered list.
 - **Per-account quota settings UI.** The owner-wide daily cap is configurable in
   Scheduling; `SEND_MIN_INTERVAL_SECONDS` remains environment-only. There is no
