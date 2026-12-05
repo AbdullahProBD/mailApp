@@ -25,9 +25,11 @@ export interface SendQuotaReservation {
  *
  * The `(account_id, quota_date)` row is inserted on first use and then locked
  * with `FOR UPDATE`, so concurrent sends from overlapping requests or
- * dispatchers cannot both pass the cap or the pacing check. An existing row
- * keeps the `daily_cap` captured when it was created; a new UTC day uses the
- * current environment cap.
+ * dispatchers cannot both pass the cap or the pacing check. The clamped
+ * `dailyCap` is written under that lock on every reservation, so changing the
+ * owner setting applies to the current UTC day and every account immediately.
+ * Lowering the cap below the day's `sent_count` still stores the tighter value
+ * while rejecting this reservation.
  *
  * A successful reservation increments `sent_count` and moves
  * `next_allowed_send_at` forward by the configured minimum interval. `retryAt`
@@ -76,7 +78,18 @@ export async function reserveSendQuota(
       throw new Error("Send quota row disappeared during reservation");
     }
 
-    if (row.sentCount >= row.dailyCap) {
+    // Adopt the current cap before the counter check. The row lock serializes
+    // this with every other reservation, so a mid-day settings change applies
+    // to the next send and the stored cap always reflects the latest owner
+    // choice, even when the tighter limit rejects this reservation.
+    await tx
+      .update(accountSendQuota)
+      .set({ dailyCap: cap })
+      .where(
+        and(eq(accountSendQuota.accountId, accountId), eq(accountSendQuota.quotaDate, quotaDate)),
+      );
+
+    if (row.sentCount >= cap) {
       return { ok: false, error: "daily-limit" } as const;
     }
 
