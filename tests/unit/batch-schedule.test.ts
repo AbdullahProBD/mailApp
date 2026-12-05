@@ -50,7 +50,7 @@ beforeEach(async () => {
   await database.db.delete(mailAccounts);
   await database.db
     .update(ownerProfile)
-    .set({ maxBatchSize: 500 })
+    .set({ maxBatchSize: 500, sendPaused: false })
     .where(eq(ownerProfile.email, "owner@example.com"));
   resetServerEnvForTesting();
 });
@@ -418,6 +418,41 @@ describe("drip batch creation", () => {
     );
     expect(result).toEqual({ ok: false, error: "cap-exceeded", status: 422 });
     expect(await database.db.select().from(scheduledEmails)).toEqual([]);
+  });
+
+  it("rejects a new batch while sending is paused but still replays an existing key", async () => {
+    const account = await seedAccount();
+    const draftId = await seedDraft(account.id);
+    const key = randomUUID();
+
+    const created = await createDripBatch(
+      body(draftId, [{ address: "ada@example.com", name: "Ada" }], { idempotencyKey: key }),
+      { now: NOW, db: database.db },
+    );
+    expect(created.ok).toBe(true);
+
+    await database.db
+      .update(ownerProfile)
+      .set({ sendPaused: true })
+      .where(eq(ownerProfile.email, "owner@example.com"));
+
+    // A retry of an already-created intent returns the original batch, even
+    // while paused; no second fan-out and no pause error.
+    const replay = await createDripBatch(
+      body(draftId, [{ address: "grace@example.com", name: "Grace" }], { idempotencyKey: key }),
+      { now: NOW, db: database.db },
+    );
+    expect(replay).toMatchObject({ ok: true, total: 1 });
+
+    const rejected = await createDripBatch(
+      body(draftId, [{ address: "linus@example.com", name: "Linus" }], {
+        idempotencyKey: randomUUID(),
+      }),
+      { now: NOW, db: database.db },
+    );
+    expect(rejected).toEqual({ ok: false, error: "send-paused", status: 423 });
+    expect(await database.db.select().from(scheduleBatches)).toHaveLength(1);
+    expect(await database.db.select().from(scheduledEmails)).toHaveLength(1);
   });
 
   it("rejects the eleventh active batch", async () => {

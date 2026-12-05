@@ -223,6 +223,7 @@ describe("batch creation route", () => {
     ["account-unavailable", 409],
     ["cap-exceeded", 422],
     ["invalid", 422],
+    ["send-paused", 423],
   ])("maps the stable %s error to %i", async (error, status) => {
     state.result = { ok: false, error, status };
     const response = await POST(request(BODY));

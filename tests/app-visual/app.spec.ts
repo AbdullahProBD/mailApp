@@ -546,6 +546,104 @@ test("owner setup and authenticated screens", async ({ page }) => {
   await page.getByRole("button", { name: "Drafts", exact: true }).click();
   await expect(page.getByRole("button", { name: /To ada@example.com/ })).toBeVisible();
 
+  // A drip batch uses the saved draft as a template and deletes it after the
+  // server clones it per recipient. The pasted list deliberately contains a
+  // duplicate and an invalid fragment: the dialog previews both, while the
+  // request carries only the two deduplicated addresses. No provider is called.
+  await page.getByRole("button", { name: "Compose", exact: true }).click();
+  await page.getByLabel("To", { exact: true }).fill("template@example.com");
+  await page.getByLabel("To", { exact: true }).press("Enter");
+  await page.getByRole("textbox", { name: "Subject", exact: true }).fill("Batch template");
+  await page.getByRole("textbox", { name: "Message body" }).click();
+  await page.keyboard.type("A private note for each batch recipient.");
+  await expect(page.getByText("Saved", { exact: true })).toBeVisible();
+
+  const batchSql = postgres(
+    process.env.DATABASE_URL ?? "postgresql://e2e:e2e@127.0.0.1:5434/mailapp",
+    {
+      prepare: false,
+      max: 1,
+    },
+  );
+  const [batchTemplate] = await batchSql`
+    SELECT id FROM drafts WHERE subject = 'Batch template' ORDER BY created_at DESC LIMIT 1
+  `;
+  if (!batchTemplate) throw new Error("Batch template draft seed failed");
+  const sourceDraftId = String(batchTemplate.id);
+
+  await page.getByRole("button", { name: "Send as batch", exact: true }).click();
+  const batchDialog = page.getByRole("dialog", { name: "Send as batch" });
+  await expect(batchDialog).toBeVisible();
+  await batchDialog
+    .getByLabel("Recipients", { exact: true })
+    .fill(
+      "ada.batch@example.com, Grace <grace@example.com>\nADA.batch@example.com, not-an-address",
+    );
+  await expect(batchDialog.getByText(/2 valid recipients/)).toBeVisible();
+  await expect(batchDialog.getByText(/1 duplicate address removed/)).toBeVisible();
+  await expect(batchDialog.getByText(/1 entry could not be read/)).toBeVisible();
+  await expect(batchDialog.getByText(/2 messages,/)).not.toContainText(/\b\d{1,2}:\d{2}:\d{2}\b/);
+
+  await batchDialog.getByRole("button", { name: "Tomorrow morning" }).click();
+  await batchDialog.getByRole("button", { name: /Spacing between messages:/ }).click();
+  await page.getByRole("option", { name: "1 minute" }).click();
+  await expect(batchDialog.getByText(/1 per minute/)).toBeVisible();
+  await expect(batchDialog.getByText(/2 messages,/)).not.toContainText(/\b\d{1,2}:\d{2}:\d{2}\b/);
+  await batchDialog.getByRole("button", { name: "Create batch" }).click();
+  await expect(page.getByRole("status").filter({ hasText: "2 messages scheduled" })).toBeVisible();
+  await expect(batchDialog).toBeHidden();
+  await expect(page.getByRole("dialog", { name: /Batch template/ })).toBeHidden();
+
+  const [batch] = await batchSql`
+    SELECT id, total_count, interval_seconds, state
+    FROM schedule_batches
+    ORDER BY created_at DESC
+    LIMIT 1
+  `;
+  if (!batch) throw new Error("Batch creation query failed");
+  expect(batch.total_count).toBe(2);
+  expect(batch.interval_seconds).toBe(60);
+  expect(batch.state).toBe("scheduled");
+  const batchId = String(batch.id);
+  interface BatchScheduledRow {
+    batch_position: number;
+    send_at_utc: Date;
+    state: string;
+    to_addresses: { address: string; name: string | null }[];
+    cc_addresses: unknown[];
+    bcc_addresses: unknown[];
+  }
+  const scheduledBatchRows = await batchSql<BatchScheduledRow[]>`
+    SELECT s.batch_position, s.send_at_utc, s.state,
+           d.to_addresses, d.cc_addresses, d.bcc_addresses
+    FROM scheduled_emails s
+    JOIN drafts d ON d.id = s.draft_id
+    WHERE s.batch_id = ${batchId}
+    ORDER BY s.batch_position
+  `;
+  expect(scheduledBatchRows).toHaveLength(2);
+  expect(scheduledBatchRows.map((row) => row.batch_position)).toEqual([0, 1]);
+  expect(scheduledBatchRows.map((row) => row.state)).toEqual(["scheduled", "scheduled"]);
+  const firstScheduled = scheduledBatchRows[0];
+  const secondScheduled = scheduledBatchRows[1];
+  if (!firstScheduled || !secondScheduled) throw new Error("Batch rows are missing");
+  expect(secondScheduled.send_at_utc.getTime() - firstScheduled.send_at_utc.getTime()).toBe(60_000);
+  for (const row of scheduledBatchRows) {
+    // Every generated draft has exactly one private To address and no Cc/Bcc.
+    expect(row.to_addresses).toHaveLength(1);
+    expect(row.cc_addresses).toEqual([]);
+    expect(row.bcc_addresses).toEqual([]);
+  }
+  const [sourceDraft] = await batchSql`SELECT id FROM drafts WHERE id = ${sourceDraftId}`;
+  expect(sourceDraft).toBeUndefined();
+  await batchSql.end({ timeout: 5 });
+
+  // The template is gone from Drafts; the queued private copies stay hidden.
+  await page.goto("/");
+  await page.getByRole("button", { name: "Drafts", exact: true }).click();
+  await expect(page.getByRole("button", { name: /Batch template/ })).toBeHidden();
+  await expect(page.getByRole("button", { name: /To ada@example.com/ })).toBeVisible();
+
   // Seed a received message so the reader reply path has a real parent. The
   // sender has no credentials, so this also proves the header-only quote
   // fallback when the original body cannot be fetched.
