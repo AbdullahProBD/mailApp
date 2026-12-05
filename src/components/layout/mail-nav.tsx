@@ -3,15 +3,16 @@ import Link from "next/link";
 import { Icon, type IconName } from "@/components/icons/icon";
 import { cn } from "@/lib/utils/cn";
 
-export type MailNavSection = "inbox" | "scheduled";
+export type MailNavSection = "inbox" | "scheduled" | "batches";
 
 const SECTIONS: ReadonlyArray<{ id: MailNavSection; href: string; label: string; icon: IconName }> =
   [
     { id: "inbox", href: "/", label: "Inbox", icon: "inbox" },
     { id: "scheduled", href: "/scheduled", label: "Scheduled", icon: "clock" },
+    { id: "batches", href: "/scheduled/batches", label: "Batches", icon: "list" },
   ];
 
-/** Primary mail navigation shared by the inbox and the scheduled list. */
+/** Primary mail navigation shared by the inbox, scheduled list and batches. */
 export function MailNav({ active }: { active: MailNavSection }) {
   return (
     <nav aria-label="Mail" className="flex items-center gap-1">

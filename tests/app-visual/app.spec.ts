@@ -669,9 +669,65 @@ test("owner setup and authenticated screens", async ({ page }) => {
   }
   const [sourceDraft] = await batchSql`SELECT id FROM drafts WHERE id = ${sourceDraftId}`;
   expect(sourceDraft).toBeUndefined();
+
+  // Batch management: the page lists progress, pauses, resumes and cancels the
+  // remaining private messages. Clock values never show seconds.
+  await page.goto("/scheduled/batches");
+  await expect(page.getByRole("heading", { name: "Batches", exact: true })).toBeVisible();
+  const activeBatches = page.getByRole("list", { name: "Active batches" });
+  await expect(activeBatches).toContainText("Composer Test");
+  await expect(activeBatches).toContainText("2 messages");
+  await expect(activeBatches).toContainText("0 of 2 messages sent");
+  await expect(activeBatches).toContainText("2 remaining");
+  await expect(activeBatches).toContainText("1 per minute");
+  await expect(activeBatches.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "0");
+  await expect(page.locator("body")).not.toContainText(/\b\d{1,2}:\d{2}:\d{2}\b/);
+  await expect(page).toHaveScreenshot("batches-list.png", {
+    fullPage: true,
+    mask: [page.locator("[data-batch-time]"), page.locator("[data-batch-summary]")],
+  });
+
+  await page.getByRole("button", { name: /Pause batch for/ }).click();
+  await expect(page.getByRole("status").filter({ hasText: "Batch paused" })).toBeVisible();
+  await expect(activeBatches.getByText("Paused", { exact: true })).toBeVisible();
+
+  await page.getByRole("button", { name: /Resume batch for/ }).click();
+  await expect(page.getByRole("status").filter({ hasText: "Batch resumed" })).toBeVisible();
+  await expect(activeBatches.getByText("Scheduled", { exact: true })).toBeVisible();
+
+  await page.getByRole("button", { name: /Cancel remaining messages for/ }).click();
+  const cancelBatchDialog = page.getByRole("dialog", { name: "Cancel remaining messages" });
+  await expect(cancelBatchDialog).toBeVisible();
+  await expect(cancelBatchDialog).toContainText("2 messages will be cancelled");
+  await cancelBatchDialog.getByRole("button", { name: "Cancel remaining" }).click();
+  await expect(page.getByRole("status").filter({ hasText: "Batch cancelled" })).toBeVisible();
+
+  const finishedBatches = page.getByRole("list", { name: "Finished batches" });
+  await expect(finishedBatches.getByText("Cancelled", { exact: true })).toBeVisible();
+  await expect(finishedBatches).toContainText("2 messages");
+  await expect(finishedBatches.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "0");
+  await expect(page.locator("body")).not.toContainText(/\b\d{1,2}:\d{2}:\d{2}\b/);
+
+  const [cancelledBatch] = await batchSql`
+    SELECT state FROM schedule_batches WHERE id = ${batchId}
+  `;
+  expect(cancelledBatch?.state).toBe("cancelled");
+  const cancelledBatchRows = await batchSql<{ state: string; draft_id: string | null }[]>`
+    SELECT state, draft_id
+    FROM scheduled_emails
+    WHERE batch_id = ${batchId}
+    ORDER BY batch_position
+  `;
+  expect(cancelledBatchRows.map((row) => row.state)).toEqual(["cancelled", "cancelled"]);
+  expect(cancelledBatchRows.map((row) => row.draft_id)).toEqual([null, null]);
+  // Every private batch draft is gone. The source template was already deleted.
+  const [leftoverBatchDrafts] = await batchSql`
+    SELECT count(*)::int AS count FROM drafts WHERE subject = 'Batch template'
+  `;
+  expect(leftoverBatchDrafts?.count).toBe(0);
   await batchSql.end({ timeout: 5 });
 
-  // The template is gone from Drafts; the queued private copies stay hidden.
+  // The template and every cancelled private copy are gone from Drafts.
   await page.goto("/");
   await page.getByRole("button", { name: "Drafts", exact: true }).click();
   await expect(page.getByRole("button", { name: /Batch template/ })).toBeHidden();
