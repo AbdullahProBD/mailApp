@@ -579,12 +579,21 @@ scheduled/running ──last sent row drains──> completed
 | `completed` | Every scheduled/claimed row finished; read-only.             |
 | `cancelled` | Remaining scheduled rows cancelled; read-only.               |
 
-After a successful send, if the batch has no `scheduled` or `sending` rows
-left, the dispatcher locks the batch row and moves an active batch to
-`completed`. Failed and cancelled rows do not keep a drained batch active. A
-paused batch whose last in-flight message finishes also completes. A cancelled
-batch is never auto-completed; its one possible in-flight row is allowed to
-finish without changing the batch state.
+Completion is checked whenever a batch may have drained: after a successful
+send, after an individual `/scheduled` cancel whose row belongs to a batch, and
+after a batch row is dead-lettered (definitive failure, missing draft or an
+exhausted retry budget). The check locks the batch row and moves an active
+batch with no `scheduled`/`sending` rows left to `completed`. Failed and
+cancelled rows do not keep a drained batch active. A transient retry with rows
+still scheduled leaves the batch active. A paused batch whose last in-flight
+message finishes also completes. A cancelled batch is never auto-completed; its
+one possible in-flight row is allowed to finish without changing the batch
+state.
+
+The individual-cancel and dead-letter completion calls are best-effort. A
+failure logs `mail.schedule.batch_complete_failed` with the batch id and never
+changes the cancel or send outcome. This prevents a drained batch from consuming
+one of the ten active-batch slots forever.
 
 ## Deferred
 
@@ -650,6 +659,9 @@ threading, strict body shape, the 512 KB bound (including a maximal
 - cancel moves only still-`scheduled` rows, deletes exactly those private
   drafts, leaves sent/failed rows and their drafts untouched, supports a paused
   batch, and leaves a concurrently claimed `sending` row to finish;
+- individually cancelling every row completes the batch, every row
+  dead-lettering completes it, and one failed row beside a still-scheduled row
+  leaves the batch active;
 - the dispatcher counts/claims zero rows while a batch is paused and sends one
   overdue row after resume, re-pacing the next at least one interval later;
 - pause/resume/cancel audit entries carry only counts and an audit failure does

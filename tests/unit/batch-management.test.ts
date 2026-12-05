@@ -28,6 +28,7 @@ import {
   resumeDripBatch,
 } from "@/server/services/mail-send/batch-actions.service";
 import { createDripBatch } from "@/server/services/mail-send/batch.service";
+import { cancelScheduledSend } from "@/server/services/mail-send/scheduled-actions.service";
 import { runScheduledSendTick } from "@/server/services/mail-send/scheduled-send.service";
 import { createTestDatabase, type TestDatabase } from "../helpers/test-database";
 
@@ -356,6 +357,58 @@ describe("drip batch cancel remaining", () => {
       ok: false,
       error: "conflict",
     });
+  });
+
+  it("completes a batch when every row is cancelled individually", async () => {
+    const batchId = await createBatch(2);
+    const rows = await rowsFor(batchId);
+
+    for (const row of rows) {
+      expect(await cancelScheduledSend(row.id, { db: database.db })).toEqual({ ok: true });
+    }
+
+    expect((await findScheduleBatchById(batchId, database.db))?.state).toBe("completed");
+    const [item] = await listScheduleBatchSummaries(database.db);
+    expect(item).toMatchObject({
+      id: batchId,
+      state: "completed",
+      cancelledCount: 2,
+      remainingCount: 0,
+    });
+  });
+});
+
+describe("drip batch drained without a successful send", () => {
+  it("completes a batch when every row dead-letters", async () => {
+    const batchId = await createBatch(2);
+    const late = new Date(BATCH_START.getTime() + 20_000);
+
+    const summary = await runScheduledSendTick({
+      now: late,
+      limit: 10,
+      db: database.db,
+      sendDraftImpl: () => Promise.resolve({ ok: false, error: "provider-rejected", status: 422 }),
+    });
+
+    expect(summary).toMatchObject({ attempted: 2, sent: 0, retried: 0, failed: 2 });
+    expect((await findScheduleBatchById(batchId, database.db))?.state).toBe("completed");
+    expect((await rowsFor(batchId)).map((row) => row.state)).toEqual(["failed", "failed"]);
+  });
+
+  it("keeps a batch active while a failed row still has scheduled work", async () => {
+    const batchId = await createBatch(2);
+    const late = new Date(BATCH_START.getTime() + 20_000);
+
+    const summary = await runScheduledSendTick({
+      now: late,
+      limit: 1,
+      db: database.db,
+      sendDraftImpl: () => Promise.resolve({ ok: false, error: "provider-rejected", status: 422 }),
+    });
+
+    expect(summary).toMatchObject({ attempted: 1, failed: 1 });
+    expect((await findScheduleBatchById(batchId, database.db))?.state).toBe("scheduled");
+    expect((await rowsFor(batchId)).map((row) => row.state)).toEqual(["failed", "scheduled"]);
   });
 });
 
