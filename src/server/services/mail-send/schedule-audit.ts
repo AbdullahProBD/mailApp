@@ -9,7 +9,10 @@ export type ScheduleAuditAction =
   | "mail.schedule.reschedule"
   | "mail.schedule.send_now"
   | "mail.schedule.cancel"
-  | "mail.schedule.batch_create";
+  | "mail.schedule.batch_create"
+  | "mail.schedule.batch_pause"
+  | "mail.schedule.batch_resume"
+  | "mail.schedule.batch_cancel";
 
 /** Test seam for the best-effort audit append. */
 export type ScheduleAuditWriter = (entry: AuditEntryInput) => Promise<void>;
@@ -93,6 +96,53 @@ export async function appendScheduleBatchAudit(
     logger.warn(
       { event: "mail.schedule.batch_audit_failed", action: entry.action },
       "Could not append drip-batch audit entry",
+    );
+  }
+}
+
+export type ScheduleBatchActionAuditAction =
+  "mail.schedule.batch_pause" | "mail.schedule.batch_resume" | "mail.schedule.batch_cancel";
+
+export interface ScheduleBatchActionAuditInput {
+  action: ScheduleBatchActionAuditAction;
+  actor: string;
+  batchId: string;
+  /** Counts only: no recipient, subject, body, draft id or provider text. */
+  total: number;
+  remaining: number;
+  /** Present only for `batch_cancel`; the rows moved by this action. */
+  cancelled?: number;
+}
+
+/**
+ * Appends one pause/resume/cancel audit entry after the state change.
+ *
+ * The metadata is deliberately limited to counts. A failed write logs the same
+ * fixed event used by creation and never rolls back the committed transition.
+ */
+export async function appendScheduleBatchActionAudit(
+  input: ScheduleBatchActionAuditInput,
+  db: DbExecutor,
+  writer?: ScheduleAuditWriter,
+): Promise<void> {
+  const entry: AuditEntryInput = {
+    action: input.action,
+    actor: input.actor,
+    targetType: "schedule_batch",
+    targetId: input.batchId,
+    metadata: {
+      total: input.total,
+      remaining: input.remaining,
+      ...(input.cancelled === undefined ? {} : { cancelled: input.cancelled }),
+    },
+  };
+
+  try {
+    await (writer ?? ((value) => appendAuditEntry(value, db)))(entry);
+  } catch {
+    logger.warn(
+      { event: "mail.schedule.batch_audit_failed", action: entry.action },
+      "Could not append drip-batch action audit entry",
     );
   }
 }

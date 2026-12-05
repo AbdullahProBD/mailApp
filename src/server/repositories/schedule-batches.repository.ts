@@ -1,11 +1,25 @@
 import "server-only";
 
-import { and, eq, gt, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, sql } from "drizzle-orm";
 
 import { getDb, withTransaction, type DbExecutor } from "@/lib/db/client";
-import { scheduleBatches, scheduledEmails } from "@/lib/db/schema";
+import {
+  ACTIVE_SCHEDULE_BATCH_STATES,
+  type BatchProgressItem,
+  type ScheduleBatchState,
+} from "@/lib/mail/batches";
+import { drafts, mailAccounts, scheduleBatches, scheduledEmails } from "@/lib/db/schema";
 
-export const ACTIVE_SCHEDULE_BATCH_STATES = ["scheduled", "running", "paused"] as const;
+export { ACTIVE_SCHEDULE_BATCH_STATES };
+
+export interface ScheduleBatchStateCounts {
+  totalCount: number;
+  sentCount: number;
+  failedCount: number;
+  cancelledCount: number;
+  /** Still `scheduled` or already claimed as `sending`. */
+  remainingCount: number;
+}
 
 export interface ScheduleBatch {
   id: string;
@@ -112,6 +126,273 @@ export async function countActiveScheduleBatches(db: DbExecutor = getDb()): Prom
     .from(scheduleBatches)
     .where(inArray(scheduleBatches.state, ACTIVE_SCHEDULE_BATCH_STATES));
   return rows[0]?.count ?? 0;
+}
+
+interface StateCountBuckets {
+  sent: number;
+  failed: number;
+  cancelled: number;
+  remaining: number;
+}
+
+/** Groups one batch's queue rows by state, folding `sending` into remaining. */
+async function countBatchStates(batchId: string, db: DbExecutor): Promise<StateCountBuckets> {
+  const rows = await db
+    .select({ state: scheduledEmails.state, count: sql<number>`count(*)::int` })
+    .from(scheduledEmails)
+    .where(eq(scheduledEmails.batchId, batchId))
+    .groupBy(scheduledEmails.state);
+
+  const buckets: StateCountBuckets = { sent: 0, failed: 0, cancelled: 0, remaining: 0 };
+  for (const row of rows) {
+    if (row.state === "sent") buckets.sent = row.count;
+    else if (row.state === "failed") buckets.failed = row.count;
+    else if (row.state === "cancelled") buckets.cancelled = row.count;
+    else if (row.state === "scheduled" || row.state === "sending") {
+      buckets.remaining += row.count;
+    }
+  }
+  return buckets;
+}
+
+/**
+ * `GET /api/mail/batches` rows, newest first and capped at 100.
+ *
+ * Counts are derived from `scheduled_emails` grouped by state. No recipient,
+ * subject, body, draft id or provider value crosses this boundary. Every mail
+ * account belongs to the authenticated owner, so route authentication is the
+ * owner scope.
+ */
+export async function listScheduleBatchSummaries(
+  db: DbExecutor = getDb(),
+  limit = 100,
+): Promise<BatchProgressItem[]> {
+  const safeLimit = Math.min(Math.max(Math.trunc(limit), 1), 100);
+  const batches = await db
+    .select({
+      id: scheduleBatches.id,
+      state: scheduleBatches.state,
+      startAtUtc: scheduleBatches.startAtUtc,
+      intervalSeconds: scheduleBatches.intervalSeconds,
+      totalCount: scheduleBatches.totalCount,
+      accountName: mailAccounts.displayName,
+      accountColor: mailAccounts.iconColor,
+    })
+    .from(scheduleBatches)
+    .innerJoin(mailAccounts, eq(mailAccounts.id, scheduleBatches.accountId))
+    .orderBy(desc(scheduleBatches.createdAt), desc(scheduleBatches.id))
+    .limit(safeLimit);
+
+  if (batches.length === 0) return [];
+
+  const countRows = await db
+    .select({
+      batchId: scheduledEmails.batchId,
+      state: scheduledEmails.state,
+      count: sql<number>`count(*)::int`,
+    })
+    .from(scheduledEmails)
+    .where(
+      inArray(
+        scheduledEmails.batchId,
+        batches.map((batch) => batch.id),
+      ),
+    )
+    .groupBy(scheduledEmails.batchId, scheduledEmails.state);
+
+  const countsByBatch = new Map<string, StateCountBuckets>();
+  for (const row of countRows) {
+    if (!row.batchId) continue;
+    const buckets = countsByBatch.get(row.batchId) ?? {
+      sent: 0,
+      failed: 0,
+      cancelled: 0,
+      remaining: 0,
+    };
+    if (row.state === "sent") buckets.sent += row.count;
+    else if (row.state === "failed") buckets.failed += row.count;
+    else if (row.state === "cancelled") buckets.cancelled += row.count;
+    else if (row.state === "scheduled" || row.state === "sending") {
+      buckets.remaining += row.count;
+    }
+    countsByBatch.set(row.batchId, buckets);
+  }
+
+  return batches.map((batch) => {
+    const counts = countsByBatch.get(batch.id) ?? {
+      sent: 0,
+      failed: 0,
+      cancelled: 0,
+      remaining: 0,
+    };
+    return {
+      id: batch.id,
+      state: batch.state as ScheduleBatchState,
+      accountName: batch.accountName,
+      accountColor: batch.accountColor ?? null,
+      startAtUtc: batch.startAtUtc.toISOString(),
+      intervalSeconds: batch.intervalSeconds,
+      totalCount: batch.totalCount,
+      sentCount: counts.sent,
+      failedCount: counts.failed,
+      cancelledCount: counts.cancelled,
+      remainingCount: counts.remaining,
+    };
+  });
+}
+
+/** Current counters for one batch, used by action audit metadata. */
+export async function getScheduleBatchStateCounts(
+  batchId: string,
+  db: DbExecutor = getDb(),
+): Promise<ScheduleBatchStateCounts | null> {
+  const rows = await db
+    .select({ totalCount: scheduleBatches.totalCount })
+    .from(scheduleBatches)
+    .where(eq(scheduleBatches.id, batchId))
+    .limit(1);
+  const batch = rows[0];
+  if (!batch) return null;
+  const counts = await countBatchStates(batchId, db);
+  return {
+    totalCount: batch.totalCount,
+    sentCount: counts.sent,
+    failedCount: counts.failed,
+    cancelledCount: counts.cancelled,
+    remainingCount: counts.remaining,
+  };
+}
+
+/**
+ * Pauses only a batch that is still waiting or running.
+ *
+ * The predicate is the guard: a concurrent completion or cancellation turns
+ * this into a stable conflict instead of overwriting a terminal state. A row
+ * already claimed by the dispatcher is not recalled; it is the one in-flight
+ * message that may still finish after the pause.
+ */
+export async function pauseScheduleBatch(
+  batchId: string,
+  now: Date = new Date(),
+  db: DbExecutor = getDb(),
+): Promise<boolean> {
+  const rows = await db
+    .update(scheduleBatches)
+    .set({ state: "paused", updatedAt: now })
+    .where(
+      and(
+        eq(scheduleBatches.id, batchId),
+        inArray(scheduleBatches.state, ["scheduled", "running"]),
+      ),
+    )
+    .returning({ id: scheduleBatches.id });
+  return rows.length === 1;
+}
+
+/** Resumes only a paused batch. Stored row times are deliberately untouched. */
+export async function resumeScheduleBatch(
+  batchId: string,
+  now: Date = new Date(),
+  db: DbExecutor = getDb(),
+): Promise<boolean> {
+  const rows = await db
+    .update(scheduleBatches)
+    .set({ state: "scheduled", updatedAt: now })
+    .where(and(eq(scheduleBatches.id, batchId), eq(scheduleBatches.state, "paused")))
+    .returning({ id: scheduleBatches.id });
+  return rows.length === 1;
+}
+
+export type CancelScheduleBatchOutcome =
+  | {
+      outcome: "cancelled";
+      totalCount: number;
+      cancelledCount: number;
+      remainingCount: number;
+    }
+  | { outcome: "not-found" }
+  | { outcome: "conflict"; state: ScheduleBatchState };
+
+/**
+ * Cancels every not-yet-claimed row in one transaction and removes its private
+ * drafts so a cancelled batch cannot flood Drafts.
+ *
+ * The batch row is locked first and re-checked against the active states. Then
+ * each `scheduled` row is locked with `FOR UPDATE`. A dispatcher that claimed a
+ * row concurrently has already moved it to `sending`; after the lock wait the
+ * row no longer matches and is left to finish. Sent and failed rows are never
+ * touched. Deleting a draft sets the cancelled row's `draft_id` to null through
+ * the existing foreign key.
+ */
+export async function cancelScheduleBatchRemaining(
+  batchId: string,
+  now: Date = new Date(),
+  db: DbExecutor = getDb(),
+): Promise<CancelScheduleBatchOutcome> {
+  return withTransaction(db, async (transaction) => {
+    const batchRows = await transaction
+      .select({
+        id: scheduleBatches.id,
+        state: scheduleBatches.state,
+        totalCount: scheduleBatches.totalCount,
+      })
+      .from(scheduleBatches)
+      .where(eq(scheduleBatches.id, batchId))
+      .limit(1)
+      .for("update");
+    const batch = batchRows[0];
+    if (!batch) return { outcome: "not-found" };
+    if (!(ACTIVE_SCHEDULE_BATCH_STATES as readonly string[]).includes(batch.state)) {
+      return { outcome: "conflict", state: batch.state as ScheduleBatchState };
+    }
+
+    const remaining = await transaction
+      .select({ id: scheduledEmails.id, draftId: scheduledEmails.draftId })
+      .from(scheduledEmails)
+      .where(and(eq(scheduledEmails.batchId, batchId), eq(scheduledEmails.state, "scheduled")))
+      .for("update");
+
+    if (remaining.length > 0) {
+      const ids = remaining.map((row) => row.id);
+      await transaction
+        .update(scheduledEmails)
+        .set({ state: "cancelled", leaseExpiresAt: null, updatedAt: now })
+        .where(and(inArray(scheduledEmails.id, ids), eq(scheduledEmails.state, "scheduled")));
+
+      const draftIds = remaining
+        .map((row) => row.draftId)
+        .filter((draftId): draftId is string => draftId !== null);
+      if (draftIds.length > 0) {
+        // Attachments and send claims cascade from the draft. Removing the
+        // private copy is the point: a cancelled message must not reappear as
+        // an editable draft.
+        await transaction.delete(drafts).where(inArray(drafts.id, draftIds));
+      }
+    }
+
+    await transaction
+      .update(scheduleBatches)
+      .set({ state: "cancelled", updatedAt: now })
+      .where(eq(scheduleBatches.id, batchId));
+
+    // A concurrent claim may still be `sending`; it is the only work left.
+    const stillRemaining = await transaction
+      .select({ count: sql<number>`count(*)::int` })
+      .from(scheduledEmails)
+      .where(
+        and(
+          eq(scheduledEmails.batchId, batchId),
+          inArray(scheduledEmails.state, ["scheduled", "sending"]),
+        ),
+      );
+
+    return {
+      outcome: "cancelled",
+      totalCount: batch.totalCount,
+      cancelledCount: remaining.length,
+      remainingCount: stillRemaining[0]?.count ?? 0,
+    };
+  });
 }
 
 /**

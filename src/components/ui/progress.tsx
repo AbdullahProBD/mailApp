@@ -1,8 +1,9 @@
 import { cn } from "@/lib/utils/cn";
 
-export type ProgressTone = "accent" | "success" | "warning" | "danger";
+export type ProgressTone = "neutral" | "accent" | "success" | "warning" | "danger";
 
 const TONES: Record<ProgressTone, string> = {
+  neutral: "bg-muted-foreground",
   accent: "bg-accent",
   success: "bg-success",
   warning: "bg-warning",

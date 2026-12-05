@@ -1,11 +1,12 @@
-# Phase 8 — Drip batches (creation and re-pacing)
+# Phase 8 — Drip batches (creation, re-pacing and management)
 
-Status: creation slice. One saved draft and an ordered recipient list can create
-an idempotent drip batch with a private draft and one queue row per recipient,
-the dispatcher re-paces the unsent remainder after a late send so an overdue
-batch never bursts, and the composer can create a batch from **Send as batch**.
-Batch management (pause/resume/cancel/reorder/remove), calendar grouping, batch
-attachments and batch listing are deferred.
+Status: creation and management slice. One saved draft and an ordered recipient
+list can create an idempotent drip batch with a private draft and one queue row
+per recipient, the dispatcher re-paces the unsent remainder after a late send so
+an overdue batch never bursts, and the composer can create a batch from **Send
+as batch**. `/scheduled/batches` lists progress and supports pause, resume and
+cancel remaining. Reordering, removing one message, editing content, changing
+spacing, calendar grouping and batch attachments are deferred.
 
 ## Scope
 
@@ -30,9 +31,17 @@ Implemented:
 - A composer **Send as batch** dialog: recipient paste/preview, start time,
   spacing, seconds-free summary and idempotent creation.
 - Template deletion after creation, and a `send-paused` guard on creation.
+- `GET /api/mail/batches`: newest-first progress rows derived from queue states,
+  with no addresses, subjects, bodies, draft ids or provider data.
+- `POST /api/mail/batches/[id]/pause|resume|cancel`: guarded state transitions,
+  one transaction for cancel-remaining plus private-draft deletion, and
+  best-effort audit entries with counts only.
+- Dispatcher claim/count queries exclude rows in paused or cancelled batches.
+- `/scheduled/batches` with progress, account label, seconds-free timing,
+  pause/resume/cancel remaining, confirmations, skeletons and empty/error states.
 
-Not implemented: editing or removing one batch message, pause/resume/cancel,
-spacing changes after creation, batch listing/progress, calendar grouping,
+Not implemented: editing or removing one batch message, reordering, changing
+spacing or shifting the remainder after creation, calendar grouping,
 notifications, provider-side rate-limit feedback beyond the existing quota
 path, and copying attachments from the source draft. See **Deferred**.
 
@@ -156,6 +165,100 @@ A replay of the idempotency key is checked before the pause guard, so a retry
 after the owner pauses still returns the original batch. A fresh intent while
 paused returns `send-paused` and inserts nothing.
 
+## Batch management API
+
+### List
+
+`GET /api/mail/batches`
+
+Owner authentication only; no body. At most 100 batches, ordered by
+`created_at DESC` (id as a deterministic tie-break). Every mail account belongs
+to the single owner, so authentication is the owner scope.
+
+```json
+{
+  "ok": true,
+  "items": [
+    {
+      "id": "<uuid>",
+      "state": "scheduled",
+      "accountName": "Composer Test",
+      "accountColor": "#16a34a",
+      "startAtUtc": "2026-03-10T15:00:00.000Z",
+      "intervalSeconds": 20,
+      "totalCount": 30,
+      "sentCount": 12,
+      "failedCount": 1,
+      "cancelledCount": 0,
+      "remainingCount": 17
+    }
+  ]
+}
+```
+
+Counts come from `scheduled_emails` grouped by state for each listed batch:
+
+| Field            | Rows counted                                       |
+| ---------------- | -------------------------------------------------- |
+| `sentCount`      | `sent`                                             |
+| `failedCount`    | `failed`                                           |
+| `cancelledCount` | `cancelled`                                        |
+| `remainingCount` | `scheduled` plus `sending` (claimed, not finished) |
+
+`totalCount` is the stored creation count. The response deliberately omits
+recipient addresses, subjects, bodies, draft ids and provider data. The route
+returns the same no-store/nosniff/DENY/no-referrer hardening headers as the
+creation route.
+
+### Actions
+
+`POST /api/mail/batches/{id}/pause|resume|cancel`
+
+Same-origin, owner authentication and a UUID batch id are required before the
+service is called. No request body is read. Success returns only safe counts:
+
+```json
+{ "ok": true, "state": "cancelled", "cancelledCount": 17, "remainingCount": 0 }
+```
+
+| Action   | Allowed source states            | Destination |
+| -------- | -------------------------------- | ----------- |
+| `pause`  | `scheduled`, `running`           | `paused`    |
+| `resume` | `paused`                         | `scheduled` |
+| `cancel` | `scheduled`, `running`, `paused` | `cancelled` |
+
+Every transition is guarded in the `UPDATE`/transaction predicate. A repeated or
+terminal action returns `409 conflict`; a missing or malformed batch id returns
+`404 not-found` (the route maps a malformed UUID to the same body). A
+cross-origin request is `403 invalid` and a missing session is `401
+unauthorized`.
+
+**Pause.** Pausing stops future claims. A dispatcher row already claimed as
+`sending` is not recalled; that one in-flight message may still finish. A
+dispatcher that selected the batch after the pause commit sees `paused` and
+claims nothing.
+
+**Resume.** Only the batch state flips back to `scheduled`. Row times are not
+rewritten, so the stored schedule is preserved. If the pause made the head
+overdue, the dispatcher sends that one row and the existing re-pacing moves the
+remainder at least one interval after the actual send. Resume never
+fast-forwards or bursts.
+
+**Cancel remaining.** One transaction:
+
+1. locks the batch row and re-checks it is still active;
+2. locks every still-`scheduled` row for the batch with `FOR UPDATE`;
+3. moves those rows to `cancelled`;
+4. deletes their private drafts (attachments cascade), so a cancelled message
+   cannot reappear in Drafts;
+5. sets the batch to `cancelled` and recounts any still-`sending` row.
+
+Sent and failed rows are never touched, and their drafts are not deleted. If a
+dispatcher claimed a row concurrently, the row is already `sending` when the
+cancel transaction acquires its lock and is left to finish; the batch still
+becomes `cancelled` and `remainingCount` may briefly be one. This is the
+documented race outcome. A second cancel returns `409 conflict`.
+
 ## Composer flow
 
 The composer footer has **Send as batch** beside **Send later** and **Send**.
@@ -222,6 +325,53 @@ Safe error copy covers `cap-exceeded`, `recipients-required`, `invalid`,
 `send-paused`; provider text, addresses and draft content are never
 interpolated. Network and unknown failures keep the dialog open with the draft
 saved and the retry key intact.
+
+## Management page
+
+`/scheduled/batches` is linked from the shared **Inbox / Scheduled / Batches**
+navigation and rendered on the server for the owner. The client list owns the
+actions and refreshes through `GET /api/mail/batches` after each mutation.
+
+Each batch card shows:
+
+- the account colour and name, plus a state badge (`Scheduled`, `Sending`,
+  `Paused`, `Completed`, `Cancelled`);
+- the start time in the owner's profile zone and locale, using the shared
+  date/time formatters only;
+- the message count, spacing rate (`3 per minute`, `1 per minute`) and a
+  seconds-free range summary such as “30 messages, 8:00 PM to 8:09 PM, 3 per
+  minute”;
+- `sent / total` progress with a progress bar and counts for sent, failed,
+  cancelled and remaining.
+
+Actions are **Pause** (active batches), **Resume** (paused batches) and
+**Cancel remaining** (every active state). All action buttons disable while a
+request is in flight. Cancel opens a confirmation dialog with the number of
+remaining messages and the account; success refreshes the list and reports the
+cancelled count. A `409` refreshes the list instead of pretending the action
+succeeded. Completed and cancelled batches are read-only and shown in a
+limited “Recent finished” section (five rows, with a show-all control).
+
+The page includes a route-level skeleton, a client refresh skeleton, the empty
+state **No batches yet** with a link to the inbox, and an error state with
+**Try again**. Native buttons, links, `<dialog>` focus trapping and the
+progressbar's accessible value keep the screen keyboard- and screen-reader
+usable.
+
+### Duration
+
+A batch's nominal duration is:
+
+```
+(totalCount - 1) × intervalSeconds
+```
+
+The UI never renders that duration in seconds. It shows only the first and last
+clock times at minute precision, so the 30-message / 20-second example ends at
+8:09 PM even though the final stored instant is 8:09:40 PM. Re-pacing after a
+late or resumed send can move the real finish later without changing the
+displayed spacing rate. The card always shows the stored start, total and
+interval, not a fabricated new end time.
 
 ## Caps
 
@@ -374,6 +524,20 @@ The existing per-account daily cap and `SEND_MIN_INTERVAL_SECONDS` reservation
 still run inside `sendDraft`, so re-pacing is defence in depth rather than the
 only pacing control.
 
+### Paused and cancelled batches
+
+`countDueScheduledEmails` and `claimDueScheduledEmails` add a null-safe
+`NOT EXISTS` against `schedule_batches`: a row whose batch is `paused` or
+`cancelled` is never counted or claimed. Standalone scheduled rows (no batch)
+are unaffected, and the owner-wide emergency stop remains a separate global
+check before any maintenance or claim.
+
+Pause does not rewrite `send_at_utc`, `next_attempt_at` or the attempt count.
+Resume only flips the batch back to `scheduled`; the next dispatcher tick sees
+the overdue head and sends it, then the normal re-pacing moves the rest. A row
+already `sending` when pause/cancel commits may still finish; it is the single
+in-flight message outside the batch-state guard.
+
 ## Audit trail
 
 Every real batch insert appends one best-effort entry after the transaction
@@ -383,28 +547,62 @@ write a second entry.
 | Action                       | Target type      | Target id | Metadata                               |
 | ---------------------------- | ---------------- | --------- | -------------------------------------- |
 | `mail.schedule.batch_create` | `schedule_batch` | batch id  | `{ total, intervalSeconds, timeZone }` |
+| `mail.schedule.batch_pause`  | `schedule_batch` | batch id  | `{ total, remaining }`                 |
+| `mail.schedule.batch_resume` | `schedule_batch` | batch id  | `{ total, remaining }`                 |
+| `mail.schedule.batch_cancel` | `schedule_batch` | batch id  | `{ total, cancelled, remaining }`      |
 
 The actor is the authenticated owner id threaded from the route. Metadata
-contains no addresses, subjects, bodies, draft ids or provider text. A failed
-audit write logs `mail.schedule.batch_audit_failed` and never fails the request
-or rolls back the committed batch.
+contains no addresses, subjects, bodies, draft ids or provider text. Actions are
+audited only after a real transition; a conflict, not-found or no-op writes
+nothing. A failed audit write logs `mail.schedule.batch_audit_failed` and never
+fails the request or rolls back the committed state change.
 
-## Batch state
+## Batch state machine
 
-Creation inserts `state = 'scheduled'`. This slice does not implement
-pause/resume/cancel management. After a successful send, if the batch has no
-`scheduled` or `sending` rows left, the dispatcher locks the batch row and moves
-it to `completed`. Failed and cancelled rows do not keep a drained batch active.
+Creation inserts `state = 'scheduled'`. `running` is accepted by every active
+guard and by the list/UI, but the dispatcher does not currently write it; the
+`paused` and `cancelled` states are the management states this slice uses.
+
+```
+scheduled ──pause──> paused ──resume──> scheduled
+    │                   │
+    └────cancel─────────┴────cancel────> cancelled
+
+scheduled/running ──last sent row drains──> completed
+```
+
+| State       | Meaning                                                      |
+| ----------- | ------------------------------------------------------------ |
+| `scheduled` | Waiting for the dispatcher; pause or cancel may move it.     |
+| `running`   | Reserved active state accepted by pause/cancel and the list. |
+| `paused`    | Not claimed; resume flips it back to `scheduled`.            |
+| `completed` | Every scheduled/claimed row finished; read-only.             |
+| `cancelled` | Remaining scheduled rows cancelled; read-only.               |
+
+Completion is checked whenever a batch may have drained: after a successful
+send, after an individual `/scheduled` cancel whose row belongs to a batch, and
+after a batch row is dead-lettered (definitive failure, missing draft or an
+exhausted retry budget). The check locks the batch row and moves an active
+batch with no `scheduled`/`sending` rows left to `completed`. Failed and
+cancelled rows do not keep a drained batch active. A transient retry with rows
+still scheduled leaves the batch active. A paused batch whose last in-flight
+message finishes also completes. A cancelled batch is never auto-completed; its
+one possible in-flight row is allowed to finish without changing the batch
+state.
+
+The individual-cancel and dead-letter completion calls are best-effort. A
+failure logs `mail.schedule.batch_complete_failed` with the batch id and never
+changes the cancel or send outcome. This prevents a drained batch from consuming
+one of the ten active-batch slots forever.
 
 ## Deferred
 
-- **Batch management.** Pause, resume, cancel remaining, change spacing, shift
-  the remainder, send next now, edit/remove one message, reorder and progress
-  counts. Sent messages stay immutable. There is no management page in this
-  slice; batches can only be created.
-- **Batch listing and calendar grouping.** No `/scheduled/batches` page or
-  one-block-per-batch calendar entry. The existing `/scheduled` list shows
-  individual queued rows, not batches.
+- **Per-message batch editing.** Change spacing for the remainder, shift the
+  start, send next now, edit or remove one message, reorder remaining messages,
+  and choose whether a removed slot stays a gap or closes. Sent messages remain
+  immutable. No reorder/remove-one/content edit is exposed in this slice.
+- **Calendar grouping.** A batch still appears as individual rows in
+  `/scheduled`; there is no one-block-per-batch calendar entry or timeline.
 - **Attachments.** Attachments on the source draft are not copied. Generated
   drafts start without attachments, and the composer blocks batch creation
   while the template still has files.
@@ -415,6 +613,9 @@ it to `completed`. Failed and cancelled rows do not keep a drained batch active.
   the confirmation/step-up and dedicated endpoint rate limit are deferred.
 - **Copying the source draft's recipients.** The request recipient list is the
   only recipient source; the source draft is a content template.
+- **Batch retention and history export.** Cancelled/completed batches and their
+  cancelled queue rows remain in the database. There is no prune, archive or
+  audit-viewer screen for them yet.
 
 ## Tests
 
@@ -449,6 +650,28 @@ threading, strict body shape, the 512 KB bound (including a maximal
 500-recipient request that fits), hardening headers, stable error mapping
 (including `send-paused`) and the absence of addresses/content in failures.
 
+`tests/unit/batch-management.test.ts` runs against PGlite:
+
+- listing derives sent/failed/cancelled/remaining counts, returns newest first,
+  caps at 100 and never includes recipient, subject or draft data;
+- pause moves only `scheduled`/`running`, resume moves only `paused`, and
+  repeated/terminal/missing actions map to stable conflict/not-found;
+- cancel moves only still-`scheduled` rows, deletes exactly those private
+  drafts, leaves sent/failed rows and their drafts untouched, supports a paused
+  batch, and leaves a concurrently claimed `sending` row to finish;
+- individually cancelling every row completes the batch, every row
+  dead-lettering completes it, and one failed row beside a still-scheduled row
+  leaves the batch active;
+- the dispatcher counts/claims zero rows while a batch is paused and sends one
+  overdue row after resume, re-pacing the next at least one interval later;
+- pause/resume/cancel audit entries carry only counts and an audit failure does
+  not undo a committed transition.
+
+`tests/unit/batch-actions-route.test.ts` covers the list and three action
+routes: owner auth, same-origin, UUID validation, actor threading, safe success
+counts, 404/409 mapping, hardening headers, and the absence of content in
+errors. It also proves the action routes do not depend on a request body.
+
 `tests/unit/batch-ui.test.ts` covers the composer-side pure helpers:
 comma/semicolon/newline recipient parsing with names, invalid fragments,
 case-insensitive dedupe counts, owner-default spacing and the custom-value
@@ -466,7 +689,13 @@ summary, chooses a preset and 1-minute spacing, confirms, sees the success
 toast and verifies the source draft disappeared from Drafts. It queries the app
 database for the `schedule_batches` row and its two `scheduled_emails` rows,
 asserting count, spacing, positions, private one-recipient drafts, empty
-Cc/Bcc and the deleted template. No provider is called.
+Cc/Bcc and the deleted template.
+
+The suite then opens `/scheduled/batches`, asserts the progress card and
+seconds-free summary, pauses and resumes the batch, and confirms **Cancel
+remaining**. It verifies the cancelled state in the UI and database, both rows
+are `cancelled`, both private drafts are gone, and Drafts contains no batch
+copy. No provider is called.
 
 `tests/unit/migrations.test.ts` covers the unique batch key, the new indexes and
 the existing interval/position constraints.

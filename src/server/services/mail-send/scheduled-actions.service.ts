@@ -8,6 +8,7 @@ import {
   markScheduledEmailSendNow,
   rescheduleScheduledEmail,
 } from "@/server/repositories/scheduled-emails.repository";
+import { safeCompleteScheduleBatchIfFinished } from "@/server/services/mail-send/batch-completion";
 import {
   appendScheduleAudit,
   type ScheduleAuditWriter,
@@ -56,13 +57,19 @@ function failure(error: ScheduledActionError): ScheduledActionResult {
  * an already-cancelled/sent/failed row is terminal, so both are a stable
  * `conflict`. Cancelling makes the draft visible in Drafts again because the
  * Drafts list excludes only `scheduled`/`sending` queue rows.
+ *
+ * The row's batch id is read before the guarded update. When this cancel drains
+ * the last scheduled/claimed row, the batch is completed best-effort; a failed
+ * completion write never undoes the cancel.
  */
 export async function cancelScheduledSend(
   emailId: string,
   options: Pick<ScheduledActionOptions, "db" | "actor" | "audit"> = {},
 ): Promise<ScheduledActionResult> {
   const db = options.db ?? getDb();
+  const row = await findScheduledEmailById(emailId, db);
   if (await cancelScheduledEmail(emailId, db)) {
+    await safeCompleteScheduleBatchIfFinished(row?.batchId ?? null, db);
     await appendScheduleAudit(
       {
         action: "mail.schedule.cancel",
@@ -75,7 +82,6 @@ export async function cancelScheduledSend(
     return { ok: true };
   }
 
-  const row = await findScheduledEmailById(emailId, db);
   return failure(row ? "conflict" : "not-found");
 }
 

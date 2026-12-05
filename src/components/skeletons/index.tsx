@@ -153,6 +153,38 @@ export function ScheduledListSkeleton({ rows = 4 }: { rows?: number }) {
   );
 }
 
+/** Drip batches: account, state, progress bar and counts. */
+export function BatchListSkeleton({ rows = 3 }: { rows?: number }) {
+  return (
+    <div
+      role="status"
+      aria-busy="true"
+      aria-label="Loading batches"
+      className="flex flex-col gap-3"
+    >
+      {Array.from({ length: rows }, (_, index) => (
+        <div key={index} className="rounded-xl border border-border bg-surface p-4">
+          <div className="flex items-start justify-between gap-4">
+            <div className="space-y-2">
+              <Skeleton className="h-3.5 w-40" />
+              <Skeleton className="h-3 w-56" />
+            </div>
+            <Skeleton className="h-6 w-20 rounded-full" />
+          </div>
+          <Skeleton className="mt-4 h-1.5 w-full rounded-full" />
+          <div className="mt-3 flex items-center justify-between gap-4">
+            <Skeleton className="h-3 w-52" />
+            <div className="flex gap-2">
+              <Skeleton className="h-8 w-20 rounded-md" />
+              <Skeleton className="h-8 w-28 rounded-md" />
+            </div>
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 /** Settings page: section blocks with rows. */
 export function SettingsSkeleton() {
   return (

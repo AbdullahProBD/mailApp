@@ -20,6 +20,7 @@ import {
   type ScheduledEmail,
   type ScheduledEmailState,
 } from "@/server/repositories/scheduled-emails.repository";
+import { safeCompleteScheduleBatchIfFinished } from "./batch-completion";
 import { isSendPaused } from "./send-pause.service";
 import { sendDraft, type SendDraftOptions, type SendDraftServiceResult } from "./send.service";
 
@@ -323,7 +324,13 @@ export async function runScheduledSendTick(
         // already back in `scheduled` for the next tick after resume.
         paused = true;
         break;
-      } else failed += 1;
+      } else {
+        failed += 1;
+        // A definitive failure, an exhausted retry budget or a missing draft
+        // can be the last row in a batch. Complete a drained batch here as well
+        // as after a successful send, without changing the failed outcome.
+        await safeCompleteScheduleBatchIfFinished(row.batchId, db);
+      }
     } catch {
       // A database failure while recording the outcome must not abort the tick.
       // Leaving the row leased is safe: it is reclaimed after the lease expires
