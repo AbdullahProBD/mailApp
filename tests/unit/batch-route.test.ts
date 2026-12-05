@@ -19,11 +19,16 @@ interface BatchLike {
   recipients?: unknown;
 }
 
+interface BatchOptionsLike {
+  actor?: unknown;
+}
+
 const state = vi.hoisted(() => ({
   authenticated: true,
   result: null as MockResult | null,
   calls: 0,
   lastInput: null as BatchLike | null,
+  lastOptions: null as BatchOptionsLike | null,
 }));
 
 vi.mock("@/server/services/auth.service", () => ({
@@ -34,9 +39,10 @@ vi.mock("@/server/services/auth.service", () => ({
 }));
 
 vi.mock("@/server/services/mail-send/batch.service", () => ({
-  createDripBatch: (input: BatchLike) => {
+  createDripBatch: (input: BatchLike, options?: BatchOptionsLike) => {
     state.calls += 1;
     state.lastInput = input;
+    state.lastOptions = options ?? null;
     const result = state.result;
     if (!result) throw new Error("Batch route test result was not set");
     return Promise.resolve(result);
@@ -98,6 +104,7 @@ beforeEach(() => {
   };
   state.calls = 0;
   state.lastInput = null;
+  state.lastOptions = null;
 });
 
 describe("batch creation route", () => {
@@ -120,6 +127,31 @@ describe("batch creation route", () => {
       intervalSeconds: 20,
       recipients: [{ address: "ada@example.com", name: "Ada" }],
     });
+    expect(state.lastOptions).toEqual({ actor: "owner" });
+  });
+
+  it("accepts a maximal 500-recipient body and rejects one over the 512 KB bound", async () => {
+    const domain = `${"b".repeat(63)}.${"c".repeat(63)}.${"d".repeat(63)}.${"e".repeat(63)}`;
+    const recipients = Array.from({ length: 500 }, (_, index) => ({
+      address: `u${String(index).padStart(3, "0")}${"a".repeat(60)}@${domain}`,
+      name: "N".repeat(120),
+    }));
+    // Every field is at its schema maximum; the serialized request must fit.
+    const maximal = { ...BODY, recipients };
+    const serialized = JSON.stringify(maximal);
+    expect(new TextEncoder().encode(serialized).byteLength).toBeLessThan(MAX_BATCH_BODY_BYTES);
+
+    const accepted = await POST(request(null, { rawBody: serialized }));
+    expect(accepted.status).toBe(200);
+    expect(state.calls).toBe(1);
+
+    const oversized = await POST(
+      request(null, {
+        rawBody: JSON.stringify({ ...maximal, padding: "x".repeat(MAX_BATCH_BODY_BYTES) }),
+      }),
+    );
+    expect(oversized.status).toBe(400);
+    expect(state.calls).toBe(1);
   });
 
   it("rejects a missing session before reading the body", async () => {

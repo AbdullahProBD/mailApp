@@ -21,7 +21,10 @@ Implemented:
 - One transaction that creates the batch, every private draft and every queue
   row, with exact second-precision instants.
 - Idempotent replay through the batch key.
+- Serialized cap checks on the owner singleton, with an advisory-lock fallback
+  for an unclaimed installation.
 - Active-batch and pending-queue caps.
+- Best-effort `mail.schedule.batch_create` audit entries after a real insert.
 - `repaceBatchRemainder` in the dispatcher after every successful batch send,
   plus automatic `completed` state when a batch drains.
 
@@ -81,7 +84,14 @@ The route rejects a non-same-origin request with `403`, a missing owner session
 with `401` and a malformed or oversized body with `400`. It returns
 `cache-control: no-store`, `nosniff`, `DENY` framing, a deny-all CSP and
 `referrer-policy: no-referrer` on every response. The body is capped at
-**128 KB**; the recipient list is still bounded independently.
+**512 KB**; the recipient list is still bounded independently.
+
+The body bound must fit 500 recipients at the schema maxima (320-character
+address plus 120-character name, plus JSON escaping and the request fields).
+That worst case is roughly 250 KB, so 128 KB was too small; 512 KB leaves
+headroom while remaining a hard ceiling. The route enforces the actual text
+length before parsing or touching the database, and the schema still bounds
+every field independently.
 
 ### Server rules
 
@@ -101,9 +111,14 @@ with `401` and a malformed or oversized body with `400`. It returns
    profile email, every mail account address and every account alias. The
    request must still contain at least one recipient after filtering.
 7. `intervalSeconds` is an integer in **5–3600**.
-8. The active-batch and pending-queue caps are checked before any insert.
-9. Every subject is rendered and checked before any insert, so a
-   header-injection value cannot leave a partially created batch behind.
+8. The transaction takes `SELECT … FOR UPDATE` on the owner singleton before
+   reading either cap. Concurrent different-key creations therefore serialize:
+   only one can observe the last active-batch or pending-row slot. If the owner
+   row is missing (an unclaimed installation), the transaction uses
+   `pg_advisory_xact_lock` as the same-scope fallback.
+9. The active-batch and pending-queue caps are checked before any insert.
+10. Every subject is rendered and checked before any insert, so a
+    header-injection value cannot leave a partially created batch behind.
 
 ### Response
 
@@ -260,7 +275,10 @@ by the same elapsed delta as the UTC instant.
 After a successful send of a row with a `batch_id`, `runScheduledSendTick` looks
 up the batch row and applies this operation with the batch interval. If the
 batch row is missing, it skips re-pacing; the message that already left is not
-affected. Consequently:
+affected. A database error during re-pacing is logged as
+`mail.schedule.batch_repace_failed` and does not turn the already-marked sent
+message into a failed delivery: the durable send receipt wins, and the next tick
+resumes from the stored times. Consequently:
 
 - a tick that wakes up late sends the first overdue row, then moves every
   remaining row to at least one interval after the actual send instant;
@@ -278,6 +296,21 @@ operation repeats from that actual send time.
 The existing per-account daily cap and `SEND_MIN_INTERVAL_SECONDS` reservation
 still run inside `sendDraft`, so re-pacing is defence in depth rather than the
 only pacing control.
+
+## Audit trail
+
+Every real batch insert appends one best-effort entry after the transaction
+commits. A replay or concurrent loser returns the original batch and does not
+write a second entry.
+
+| Action                       | Target type      | Target id | Metadata                               |
+| ---------------------------- | ---------------- | --------- | -------------------------------------- |
+| `mail.schedule.batch_create` | `schedule_batch` | batch id  | `{ total, intervalSeconds, timeZone }` |
+
+The actor is the authenticated owner id threaded from the route. Metadata
+contains no addresses, subjects, bodies, draft ids or provider text. A failed
+audit write logs `mail.schedule.batch_audit_failed` and never fails the request
+or rolls back the committed batch.
 
 ## Batch state
 
@@ -298,9 +331,6 @@ it to `completed`. Failed and cancelled rows do not keep a drained batch active.
   precision; the future UI must use the shared hours/minutes formatters only.
 - **Attachments.** Attachments on the source draft are not copied. Generated
   drafts start without attachments.
-- **Audit entries.** Batch creation does not append an audit entry in this
-  slice; the existing schedule create/reschedule/cancel audit paths are
-  unchanged.
 - **Notifications, provider Retry-After handling and auto-pause after repeated
   failures inside a batch.** These reuse the existing dispatcher failure rules
   only.
@@ -324,17 +354,23 @@ it to `completed`. Failed and cancelled rows do not keep a drained batch active.
   invalid-recipient rejection;
 - a forced mid-transaction draft failure rolls back the batch and every draft
   already created;
-- owner `maxBatchSize`, the tenth active batch and the pending queue cap;
+- owner `maxBatchSize`, the tenth active batch, the pending queue cap, and two
+  concurrent creations at the active boundary producing exactly one success;
+- the owner-row lock and the advisory-lock fallback when the profile is missing;
 - idempotent replay, including changed inputs with the same key;
+- one audit entry per real creation, none for a replay, the exact metadata,
+  and a failing audit writer not failing the request;
 - DST gap and overlap dates in five zones with exact UTC spacing;
 - re-pacing only the scheduled remainder, never moving earlier, preserving
   spacing and leaving sent/cancelled rows alone;
 - dispatcher integration: a late tick sends one message, shifts the remainder,
-  the next tick cannot burst, and the batch completes when drained.
+  the next tick cannot burst, the batch completes when drained, and a failing
+  re-pacing write is logged without marking the sent row failed.
 
-`tests/unit/batch-route.test.ts` covers owner auth, same-origin, strict body
-shape, body-size bounds, hardening headers, stable error mapping and the absence
-of addresses/content in failures.
+`tests/unit/batch-route.test.ts` covers owner auth, same-origin, actor
+threading, strict body shape, the 512 KB bound (including a maximal
+500-recipient request that fits), hardening headers, stable error mapping and
+the absence of addresses/content in failures.
 
 `tests/unit/migrations.test.ts` covers the unique batch key, the new indexes and
 the existing interval/position constraints.
@@ -343,5 +379,7 @@ the existing interval/position constraints.
 
 Apply migrations through `0031` before enabling batch creation. The pending cap
 comes from `MAX_PENDING_SCHEDULED_EMAILS` (default 2,000) and the per-batch cap
-from the owner profile (default 500) bounded by `MAX_BATCH_SIZE`. See
-`docs/ops/scheduler.md` for the dispatcher setup.
+from the owner profile (default 500) bounded by `MAX_BATCH_SIZE`. Batch creation
+serializes on the singleton owner row; this is one short row-lock wait per
+creation, not a table-wide lock. See `docs/ops/scheduler.md` for the dispatcher
+setup.

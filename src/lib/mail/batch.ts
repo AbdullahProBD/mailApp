@@ -19,7 +19,10 @@ export const MAX_BATCH_RECIPIENTS = 500;
 /** Active batches across the installation (`scheduled`/`running`/`paused`). */
 export const MAX_ACTIVE_BATCHES = 10;
 /** Request body ceiling for the creation route. */
-export const MAX_BATCH_BODY_BYTES = 128 * 1024;
+// 500 recipients at the schema maxima (320-char address + 120-char name) plus
+// JSON escaping and request fields stay well under this; the route enforces the
+// actual text length and the schema still bounds every field independently.
+export const MAX_BATCH_BODY_BYTES = 512 * 1024;
 
 const batchRecipientSchema = z
   .object({

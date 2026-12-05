@@ -47,7 +47,8 @@ export async function POST(request: Request) {
   if (!sameOrigin(request)) {
     return NextResponse.json({ ok: false, error: "invalid" }, { status: 403, headers: HEADERS });
   }
-  if (!(await getOwner())) {
+  const authenticated = await getOwner();
+  if (!authenticated) {
     return NextResponse.json(
       { ok: false, error: "unauthorized" },
       { status: 401, headers: HEADERS },
@@ -59,7 +60,7 @@ export async function POST(request: Request) {
     return NextResponse.json({ ok: false, error: "invalid" }, { status: 400, headers: HEADERS });
   }
 
-  const result = await createDripBatch(parsed.data);
+  const result = await createDripBatch(parsed.data, { actor: authenticated.owner.id });
   if (!result.ok) {
     return NextResponse.json(
       { ok: false, error: result.error },

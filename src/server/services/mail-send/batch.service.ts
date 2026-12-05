@@ -2,6 +2,8 @@ import "server-only";
 
 import { randomUUID } from "node:crypto";
 
+import { sql } from "drizzle-orm";
+
 import { getDb, withTransaction, type DbExecutor } from "@/lib/db/client";
 import { getServerEnv } from "@/lib/env";
 import {
@@ -23,7 +25,10 @@ import { resolveScheduledSend } from "@/lib/mail/schedule";
 import { createDraftWithFields, getDraft } from "@/server/repositories/drafts.repository";
 import { listAllAliases } from "@/server/repositories/mail-account-aliases.repository";
 import { getMailAccount, listMailAccounts } from "@/server/repositories/mail-accounts.repository";
-import { getOwnerProfile } from "@/server/repositories/owner-profile.repository";
+import {
+  lockOwnerProfile,
+  type OwnerProfile,
+} from "@/server/repositories/owner-profile.repository";
 import {
   countActiveScheduleBatches,
   countPendingScheduledEmails,
@@ -32,6 +37,10 @@ import {
   type ScheduleBatch,
 } from "@/server/repositories/schedule-batches.repository";
 import { enqueueScheduledEmail } from "@/server/repositories/scheduled-emails.repository";
+import {
+  appendScheduleBatchAudit,
+  type ScheduleAuditWriter,
+} from "@/server/services/mail-send/schedule-audit";
 
 export type CreateDripBatchError =
   | "invalid"
@@ -59,6 +68,10 @@ export interface CreateDripBatchOptions {
   now?: Date;
   /** Database override used by tests; production uses the shared client. */
   db?: DbExecutor;
+  /** Authenticated owner recorded on the audit entry. */
+  actor?: string;
+  /** Test seam for the best-effort audit append. */
+  audit?: ScheduleAuditWriter;
   /** Test seam for forcing a mid-transaction draft failure. */
   createDraftImpl?: typeof createDraftWithFields;
 }
@@ -173,9 +186,9 @@ function toDisplayName(name: string | null): string | null {
 async function filterRecipients(
   recipients: { address: string; name?: string | null | undefined }[],
   accountAddress: string,
+  profile: OwnerProfile | null,
   db: DbExecutor,
 ): Promise<BatchRecipient[]> {
-  const profile = await getOwnerProfile(db);
   const accounts = await listMailAccounts(db);
   const aliases = await listAllAliases(db);
 
@@ -244,9 +257,23 @@ export async function createDripBatch(
   const db = options.db ?? getDb();
   const env = getServerEnv();
   const createDraft = options.createDraftImpl ?? createDraftWithFields;
+  const createdBatch: { batch: ScheduleBatch | null } = { batch: null };
 
   try {
-    return await withTransaction(db, async (transaction) => {
+    const result = await withTransaction(db, async (transaction) => {
+      // Serialize every batch creation on the owner singleton before either cap
+      // counter is read. Without this lock two different keys could both see the
+      // last active-batch or pending-row slot and overshoot the limit.
+      const profile = await lockOwnerProfile(transaction);
+      if (!profile) {
+        // An unclaimed installation has no owner row to lock. A transaction-
+        // scoped advisory lock gives the same mutual exclusion for this narrow
+        // fallback and is released automatically on commit or rollback.
+        await transaction.execute(
+          sql`SELECT pg_advisory_xact_lock(hashtext('mailapp:schedule_batch_create'))`,
+        );
+      }
+
       // Replay before validation: a lost response may be retried after the draft
       // was edited or its account changed. The original batch wins.
       const existing = await findScheduleBatchByIdempotencyKey(request.idempotencyKey, transaction);
@@ -262,12 +289,17 @@ export async function createDripBatch(
       }
 
       const maxBatchSize = Math.min(
-        (await getOwnerProfile(transaction))?.maxBatchSize ?? env.MAX_BATCH_SIZE,
+        profile?.maxBatchSize ?? env.MAX_BATCH_SIZE,
         env.MAX_BATCH_SIZE,
       );
       if (request.recipients.length > maxBatchSize) return failure("cap-exceeded");
 
-      const recipients = await filterRecipients(request.recipients, account.address, transaction);
+      const recipients = await filterRecipients(
+        request.recipients,
+        account.address,
+        profile,
+        transaction,
+      );
       if (recipients.length === 0) return failure("recipients-required");
 
       const rendered = renderRecipients(recipients, draft);
@@ -297,6 +329,7 @@ export async function createDripBatch(
       );
       // A concurrent creator won the key. Return its batch; do not fan out again.
       if (!inserted.created) return summary(inserted.batch);
+      createdBatch.batch = inserted.batch;
 
       const timeline = batchTimeline(
         resolved.sendAtUtc,
@@ -362,6 +395,25 @@ export async function createDripBatch(
 
       return summary(inserted.batch);
     });
+
+    // Written only after the transaction commits and only for a real insert.
+    // A replay or concurrent loser returns the original summary without a
+    // second audit entry, and an audit failure never fails the request.
+    if (result.ok && createdBatch.batch !== null) {
+      await appendScheduleBatchAudit(
+        {
+          actor: options.actor ?? "owner",
+          batchId: result.batchId,
+          total: result.total,
+          intervalSeconds: createdBatch.batch.intervalSeconds,
+          timeZone: request.timeZone,
+        },
+        db,
+        options.audit,
+      );
+    }
+
+    return result;
   } catch (error) {
     if (error instanceof BatchCreationRollback) return failure(error.code);
     throw error;

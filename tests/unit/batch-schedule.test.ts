@@ -14,6 +14,7 @@ import {
 } from "@/lib/db/schema";
 import { createDripBatchSchema, type CreateDripBatchInput } from "@/lib/mail/batch";
 import type { DraftFields } from "@/lib/mail/compose";
+import { listAuditEntries, type AuditEntryInput } from "@/server/repositories/audit-log.repository";
 import { createAlias } from "@/server/repositories/mail-account-aliases.repository";
 import { createMailAccount } from "@/server/repositories/mail-accounts.repository";
 import { createDraftWithFields, listDrafts } from "@/server/repositories/drafts.repository";
@@ -276,6 +277,81 @@ describe("drip batch creation", () => {
     expect(changed).toEqual(first);
   });
 
+  it("audits a real creation once and never audits a replay", async () => {
+    const account = await seedAccount();
+    const draftId = await seedDraft(account.id);
+    const entries: AuditEntryInput[] = [];
+    const request = body(draftId, [{ address: "ada@example.com", name: "Ada" }]);
+
+    const first = await createDripBatch(request, {
+      now: NOW,
+      db: database.db,
+      actor: "owner-123",
+      audit: (entry) => {
+        entries.push(entry);
+        return Promise.resolve();
+      },
+    });
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+    expect(entries).toEqual([
+      {
+        action: "mail.schedule.batch_create",
+        actor: "owner-123",
+        targetType: "schedule_batch",
+        targetId: first.batchId,
+        metadata: { total: 1, intervalSeconds: 20, timeZone: "Asia/Karachi" },
+      },
+    ]);
+
+    const replay = await createDripBatch(request, {
+      now: NOW,
+      db: database.db,
+      actor: "owner-123",
+      audit: (entry) => {
+        entries.push(entry);
+        return Promise.resolve();
+      },
+    });
+    expect(replay).toEqual(first);
+    expect(entries).toHaveLength(1);
+  });
+
+  it("writes the default audit entry and survives an audit failure", async () => {
+    const account = await seedAccount();
+    const draftId = await seedDraft(account.id);
+
+    const created = await createDripBatch(
+      body(draftId, [{ address: "ada@example.com", name: "Ada" }]),
+      { now: NOW, db: database.db, actor: "owner-default" },
+    );
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+
+    const audit = (await listAuditEntries(100, database.db)).find(
+      (entry) => entry.targetId === created.batchId,
+    );
+    expect(audit).toMatchObject({
+      action: "mail.schedule.batch_create",
+      actor: "owner-default",
+      targetType: "schedule_batch",
+      metadata: { total: 1, intervalSeconds: 20, timeZone: "Asia/Karachi" },
+    });
+    expect(JSON.stringify(audit?.metadata)).not.toContain("ada@example.com");
+
+    const tolerated = await createDripBatch(
+      body(draftId, [{ address: "grace@example.com", name: "Grace" }]),
+      {
+        now: NOW,
+        db: database.db,
+        actor: "owner-default",
+        audit: () => Promise.reject(new Error("audit store unavailable")),
+      },
+    );
+    expect(tolerated.ok).toBe(true);
+    expect(await database.db.select().from(scheduledEmails)).toHaveLength(2);
+  });
+
   it("rejects an invalid recipient before creating any rows", async () => {
     const account = await seedAccount();
     const draftId = await seedDraft(account.id);
@@ -410,6 +486,51 @@ describe("drip batch creation", () => {
       { now: NOW, db: database.db },
     );
     expect(disconnected).toEqual({ ok: false, error: "account-unavailable", status: 409 });
+  });
+
+  it("falls back to a transaction advisory lock when the owner profile is missing", async () => {
+    const account = await seedAccount();
+    const draftId = await seedDraft(account.id);
+    await database.db.delete(ownerProfile);
+
+    try {
+      const result = await createDripBatch(
+        body(draftId, [{ address: "ada@example.com", name: "Ada" }]),
+        { now: NOW, db: database.db },
+      );
+      expect(result.ok).toBe(true);
+    } finally {
+      await database.db.insert(ownerProfile).values({ email: "owner@example.com" });
+    }
+  });
+
+  it("serializes concurrent creations at the active-batch cap", async () => {
+    const account = await seedAccount();
+    const draftId = await seedDraft(account.id);
+
+    for (let index = 0; index < 9; index += 1) {
+      const created = await createDripBatch(
+        body(draftId, [{ address: `filled-${String(index)}@example.com`, name: null }]),
+        { now: NOW, db: database.db },
+      );
+      expect(created.ok).toBe(true);
+    }
+
+    const results = await Promise.all([
+      createDripBatch(body(draftId, [{ address: "race-a@example.com", name: null }]), {
+        now: NOW,
+        db: database.db,
+      }),
+      createDripBatch(body(draftId, [{ address: "race-b@example.com", name: null }]), {
+        now: NOW,
+        db: database.db,
+      }),
+    ]);
+
+    expect(results.filter((result) => result.ok)).toHaveLength(1);
+    expect(results.filter((result) => !result.ok)).toEqual([
+      { ok: false, error: "cap-exceeded", status: 422 },
+    ]);
   });
 
   it("rejects a stale draft version and keeps unknown variables literal", async () => {
@@ -728,6 +849,37 @@ describe("batch re-pacing", () => {
     });
     expect(last.sent).toBe(1);
     expect((await findScheduleBatchById(created.batchId, database.db))?.state).toBe("completed");
+  });
+
+  it("does not report a re-pacing failure as a failed delivery", async () => {
+    const account = await seedAccount();
+    const draftId = await seedDraft(account.id);
+    const start = new Date("2026-03-10T15:00:00Z");
+    const created = await createDripBatch(
+      body(draftId, [
+        { address: "first@example.com", name: "First" },
+        { address: "second@example.com", name: "Second" },
+      ]),
+      { now: NOW, db: database.db },
+    );
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+
+    const summary = await runScheduledSendTick({
+      now: start,
+      limit: 10,
+      db: database.db,
+      sendDraftImpl: (id) => Promise.resolve({ ok: true, messageId: `<${id}@example.com>` }),
+      repaceAfterSendImpl: () => Promise.reject(new Error("repace write failed")),
+    });
+
+    expect(summary.sent).toBe(1);
+    expect(summary.failed).toBe(0);
+    const rows = await batchRows(created.batchId);
+    expect(rows[0]?.email.state).toBe("sent");
+    // Without re-pacing the next row keeps its original slot; the next tick
+    // resumes from the stored times, and the send receipt is already durable.
+    expect(rows[1]?.email.sendAtUtc.toISOString()).toBe("2026-03-10T15:00:20.000Z");
   });
 });
 
