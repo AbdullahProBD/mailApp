@@ -26,6 +26,8 @@ export async function getComposeBootstrap(db?: DbExecutor): Promise<ComposeBoots
     timeZone: owner && isSupportedTimeZone(owner.timezone) ? owner.timezone : "UTC",
     locale: owner?.locale ?? "en-GB",
     hourCycle: owner?.hourCycle ?? 24,
+    ...(owner ? { dripIntervalSeconds: owner.dripIntervalSeconds } : {}),
+    sendPaused: owner?.sendPaused ?? false,
     accounts: accounts
       .filter((account) => account.status !== "disconnected")
       .map((account) => ({
