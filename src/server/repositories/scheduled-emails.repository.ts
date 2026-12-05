@@ -20,6 +20,8 @@ export type ScheduledEmailState = (typeof SCHEDULED_EMAIL_STATES)[number];
 export interface ScheduledEmail {
   id: string;
   accountId: string;
+  batchId: string | null;
+  batchPosition: number | null;
   draftId: string | null;
   draftVersion: number | null;
   draftPayload: Record<string, unknown>;
@@ -35,16 +37,25 @@ export interface ScheduledEmail {
   sentAt: Date | null;
 }
 
-const enqueueSchema = z.object({
-  accountId: z.uuid(),
-  draftId: z.uuid(),
-  draftVersion: z.int().min(1),
-  draftPayload: z.record(z.string(), z.unknown()),
-  sendAtUtc: z.date(),
-  timeZone: z.string().min(1).max(64),
-  localSendTime: z.date(),
-  idempotencyKey: z.string().min(8).max(200),
-});
+const enqueueSchema = z
+  .object({
+    accountId: z.uuid(),
+    batchId: z.uuid().nullable().optional(),
+    batchPosition: z.int().min(0).nullable().optional(),
+    draftId: z.uuid(),
+    draftVersion: z.int().min(1),
+    draftPayload: z.record(z.string(), z.unknown()),
+    sendAtUtc: z.date(),
+    timeZone: z.string().min(1).max(64),
+    localSendTime: z.date(),
+    idempotencyKey: z.string().min(8).max(200),
+  })
+  .refine(
+    (value) =>
+      (value.batchId === null || value.batchId === undefined) ===
+      (value.batchPosition === null || value.batchPosition === undefined),
+    { error: "batchId and batchPosition must be provided together" },
+  );
 
 export type EnqueueScheduledEmailInput = z.input<typeof enqueueSchema>;
 
@@ -52,6 +63,8 @@ function toScheduledEmail(row: typeof scheduledEmails.$inferSelect): ScheduledEm
   return {
     id: row.id,
     accountId: row.accountId,
+    batchId: row.batchId ?? null,
+    batchPosition: row.batchPosition ?? null,
     draftId: row.draftId ?? null,
     draftVersion: row.draftVersion ?? null,
     draftPayload: row.draftPayload as Record<string, unknown>,
@@ -82,6 +95,8 @@ export async function enqueueScheduledEmail(
     .insert(scheduledEmails)
     .values({
       accountId: email.accountId,
+      batchId: email.batchId ?? null,
+      batchPosition: email.batchPosition ?? null,
       draftId: email.draftId,
       draftVersion: email.draftVersion,
       draftPayload: email.draftPayload,

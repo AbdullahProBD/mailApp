@@ -165,6 +165,20 @@ export async function getOwnerProfile(db: DbExecutor = getDb()): Promise<OwnerPr
   return row ? toOwnerProfile(row) : null;
 }
 
+/**
+ * Locks the singleton owner row for the rest of the caller's transaction.
+ *
+ * Batch creation uses this as its serialization point: only one creation can
+ * read the cap counters at a time, so two concurrent batches cannot both take
+ * the last slot. Returns null when the profile is missing; the caller must use
+ * a database advisory lock in that unclaimed-installation edge case.
+ */
+export async function lockOwnerProfile(db: DbExecutor = getDb()): Promise<OwnerProfile | null> {
+  const rows = await db.select().from(ownerProfile).limit(1).for("update");
+  const row = rows[0];
+  return row ? toOwnerProfile(row) : null;
+}
+
 /** Returns the owner row or throws, for routes that cannot proceed without it. */
 export async function requireOwnerProfile(db: DbExecutor = getDb()): Promise<OwnerProfile> {
   const owner = await getOwnerProfile(db);

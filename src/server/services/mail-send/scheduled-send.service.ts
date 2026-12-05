@@ -1,8 +1,14 @@
 import "server-only";
 
 import { getDb, type DbExecutor } from "@/lib/db/client";
+import { logger } from "@/lib/logger";
 import type { MailSendErrorCode } from "@/lib/mail/send";
 import { findSendReceipt } from "@/server/repositories/draft-send.repository";
+import {
+  completeScheduleBatchIfFinished,
+  findScheduleBatchById,
+  repaceBatchRemainder,
+} from "@/server/repositories/schedule-batches.repository";
 import {
   claimDueScheduledEmails,
   countDueScheduledEmails,
@@ -64,6 +70,8 @@ export type SendScheduledDraft = (
   options: SendDraftOptions,
 ) => Promise<SendDraftServiceResult>;
 
+export type RepaceAfterSend = (row: ScheduledEmail, now: Date, db: DbExecutor) => Promise<void>;
+
 export interface RunScheduledSendOptions {
   /** Fixed clock for the queue operations. */
   now?: Date;
@@ -83,6 +91,8 @@ export interface RunScheduledSendOptions {
   sendOptions?: Omit<SendDraftOptions, "now" | "db">;
   /** Test seam: production always uses the real idempotent send service. */
   sendDraftImpl?: SendScheduledDraft;
+  /** Test seam for exercising a failing re-pacing write after a send. */
+  repaceAfterSendImpl?: RepaceAfterSend;
   /** Test seam for the wall-clock budget. Defaults to `Date.now`. */
   clock?: () => number;
 }
@@ -113,6 +123,45 @@ function failureOutcome(state: ScheduledEmailState): "retried" | "failed" {
 }
 
 /**
+ * Shifts the unsent remainder after one batch message leaves.
+ *
+ * The batch interval is the pacing authority. A late tick therefore cannot
+ * send two messages back-to-back: the first remaining row is at least one
+ * interval after `now`, and every later row keeps its position offset. A batch
+ * row that disappeared (for example after manual cleanup) is skipped; the
+ * message that was already sent is not affected.
+ */
+async function repaceAfterBatchSend(row: ScheduledEmail, now: Date, db: DbExecutor): Promise<void> {
+  if (row.batchId === null || row.batchPosition === null) return;
+  const batch = await findScheduleBatchById(row.batchId, db);
+  if (!batch) return;
+  await repaceBatchRemainder(batch.id, row.batchPosition, now, batch.intervalSeconds, db);
+  await completeScheduleBatchIfFinished(batch.id, db);
+}
+
+/**
+ * Re-pacing is best effort. The message is already marked sent and its send
+ * receipt is durable; a database error here must not turn a successful delivery
+ * into a reported failure. The next tick resumes from the stored times, and the
+ * per-account quota/pacing reservation remains the second safety net.
+ */
+async function safeRepaceAfterBatchSend(
+  row: ScheduledEmail,
+  now: Date,
+  db: DbExecutor,
+  repace: RepaceAfterSend,
+): Promise<void> {
+  try {
+    await repace(row, now, db);
+  } catch {
+    logger.warn(
+      { event: "mail.schedule.batch_repace_failed", batchId: row.batchId },
+      "Could not re-pace drip batch after a send",
+    );
+  }
+}
+
+/**
  * Sends one claimed row through the same idempotent pipeline as an immediate
  * send. The row's own lease is separate from the draft claim inside
  * `sendDraft`; together they make a reclaimed lease safe: a receipt short-
@@ -126,6 +175,7 @@ async function processScheduledEmail(
     maxAttempts: number;
     sendDraftImpl: SendScheduledDraft;
     sendOptions: Omit<SendDraftOptions, "now" | "db">;
+    repaceAfterSendImpl: RepaceAfterSend;
   },
 ): Promise<"sent" | "retried" | "failed" | "paused"> {
   if (!row.draftId) {
@@ -136,6 +186,7 @@ async function processScheduledEmail(
     const receipt = await findSendReceipt(row.idempotencyKey, options.db);
     if (receipt) {
       await markScheduledEmailSent(row.id, options.now, options.db);
+      await safeRepaceAfterBatchSend(row, options.now, options.db, options.repaceAfterSendImpl);
       return "sent";
     }
     await deadLetterScheduledEmail(row.id, MISSING_DRAFT_REASON, options.now, options.db);
@@ -168,6 +219,7 @@ async function processScheduledEmail(
 
   if (result.ok) {
     await markScheduledEmailSent(row.id, options.now, options.db);
+    await safeRepaceAfterBatchSend(row, options.now, options.db, options.repaceAfterSendImpl);
     return "sent";
   }
 
@@ -218,6 +270,7 @@ export async function runScheduledSendTick(
   const clock = options.clock ?? Date.now;
   const sendDraftImpl = options.sendDraftImpl ?? sendDraft;
   const sendOptions = options.sendOptions ?? {};
+  const repaceAfterSendImpl = options.repaceAfterSendImpl ?? repaceAfterBatchSend;
   const startedAt = clock();
 
   // Read the emergency stop before any maintenance or claim. A paused tick has
@@ -261,6 +314,7 @@ export async function runScheduledSendTick(
         maxAttempts,
         sendDraftImpl,
         sendOptions,
+        repaceAfterSendImpl,
       });
       if (outcome === "sent") sent += 1;
       else if (outcome === "retried") retried += 1;

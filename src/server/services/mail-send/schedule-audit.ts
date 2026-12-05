@@ -8,7 +8,8 @@ export type ScheduleAuditAction =
   | "mail.schedule.create"
   | "mail.schedule.reschedule"
   | "mail.schedule.send_now"
-  | "mail.schedule.cancel";
+  | "mail.schedule.cancel"
+  | "mail.schedule.batch_create";
 
 /** Test seam for the best-effort audit append. */
 export type ScheduleAuditWriter = (entry: AuditEntryInput) => Promise<void>;
@@ -20,6 +21,16 @@ export interface ScheduleAuditInput {
   scheduledEmailId: string;
   /** Only the IANA zone; addresses, subjects, bodies and provider text stay out. */
   timeZone?: string;
+}
+
+export interface ScheduleBatchAuditInput {
+  /** Authenticated owner id (or the existing `owner` service default). */
+  actor: string;
+  batchId: string;
+  total: number;
+  intervalSeconds: number;
+  /** Only the IANA zone; addresses, subjects, bodies and provider text stay out. */
+  timeZone: string;
 }
 
 /**
@@ -48,6 +59,40 @@ export async function appendScheduleAudit(
     logger.warn(
       { event: "mail.schedule.audit_failed", action: input.action },
       "Could not append scheduled-send audit entry",
+    );
+  }
+}
+
+/**
+ * Appends one batch-creation audit entry after the creation transaction.
+ *
+ * Metadata is limited to the count, spacing and zone. The actor is the
+ * authenticated owner, and a failed audit write is logged without failing the
+ * already-committed batch.
+ */
+export async function appendScheduleBatchAudit(
+  input: ScheduleBatchAuditInput,
+  db: DbExecutor,
+  writer?: ScheduleAuditWriter,
+): Promise<void> {
+  const entry: AuditEntryInput = {
+    action: "mail.schedule.batch_create",
+    actor: input.actor,
+    targetType: "schedule_batch",
+    targetId: input.batchId,
+    metadata: {
+      total: input.total,
+      intervalSeconds: input.intervalSeconds,
+      timeZone: input.timeZone,
+    },
+  };
+
+  try {
+    await (writer ?? ((value) => appendAuditEntry(value, db)))(entry);
+  } catch {
+    logger.warn(
+      { event: "mail.schedule.batch_audit_failed", action: entry.action },
+      "Could not append drip-batch audit entry",
     );
   }
 }

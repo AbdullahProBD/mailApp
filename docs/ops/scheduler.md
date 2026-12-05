@@ -189,7 +189,7 @@ the secret in the scheduler's secret store, not in SQL or source control.
   rows were dead-lettered and need owner inspection (missing draft, account
   reconnection, invalid recipient, provider rejection).
 - A 500 from either endpoint has no body by design; check the platform logs.
-- Apply migrations `0019` through `0028` before enabling either scheduler.
+- Apply migrations `0019` through `0031` before enabling either scheduler.
 
 ## Deferred
 

@@ -182,6 +182,8 @@ describe("database migrations", () => {
         "scheduled_emails_due_idx",
         "scheduled_emails_draft_idx",
         "scheduled_emails_active_draft_unique",
+        "schedule_batches_idempotency_key_unique",
+        "schedule_batches_active_state_idx",
         "sessions_token_hash_idx",
         "audit_log_created_idx",
         "draft_send_claims_lease_idx",
@@ -203,17 +205,26 @@ describe("database migrations", () => {
       const accountId = account.rows[0]?.id ?? "";
 
       const batch = await database.pglite.query<{ id: string }>(
-        `INSERT INTO schedule_batches (account_id, start_at_utc, start_time_zone, start_local_time, total_count)
-         VALUES ($1, '2026-11-18T20:00:00Z', 'UTC', '2026-11-18T20:00:00', 2) RETURNING id`,
+        `INSERT INTO schedule_batches (account_id, idempotency_key, start_at_utc, start_time_zone, start_local_time, total_count)
+         VALUES ($1, gen_random_uuid(), '2026-11-18T20:00:00Z', 'UTC', '2026-11-18T20:00:00', 2) RETURNING id`,
         [accountId],
       );
       const batchId = batch.rows[0]?.id ?? "";
 
+      // A batch key can only create one batch, even under a retry.
+      await expect(
+        database.pglite.query(
+          `INSERT INTO schedule_batches (account_id, idempotency_key, start_at_utc, start_time_zone, start_local_time, total_count)
+           SELECT $1, idempotency_key, now(), 'UTC', now(), 1 FROM schedule_batches WHERE id = $2`,
+          [accountId, batchId],
+        ),
+      ).rejects.toThrow(/schedule_batches_idempotency_key_unique|duplicate key/);
+
       // Spacing is bounded by the database, not only by the application.
       await expect(
         database.pglite.query(
-          `INSERT INTO schedule_batches (account_id, start_at_utc, start_time_zone, start_local_time, total_count, interval_seconds)
-           VALUES ($1, now(), 'UTC', now(), 1, 4)`,
+          `INSERT INTO schedule_batches (account_id, idempotency_key, start_at_utc, start_time_zone, start_local_time, total_count, interval_seconds)
+           VALUES ($1, gen_random_uuid(), now(), 'UTC', now(), 1, 4)`,
           [accountId],
         ),
       ).rejects.toThrow(/schedule_batches_interval_check|violates check constraint/);

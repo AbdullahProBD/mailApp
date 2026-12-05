@@ -525,6 +525,8 @@ export const scheduleBatches = pgTable(
     accountId: uuid("account_id")
       .notNull()
       .references(() => mailAccounts.id, { onDelete: "cascade" }),
+    /** Client-generated key that makes creating a batch retry-safe. */
+    idempotencyKey: uuid("idempotency_key").notNull(),
     /** First send instant, computed on the server. */
     startAtUtc: timestamp("start_at_utc", { withTimezone: true }).notNull(),
     startTimeZone: text("start_time_zone").notNull(),
@@ -535,7 +537,13 @@ export const scheduleBatches = pgTable(
     state: text("state").notNull().default("scheduled"),
     ...timestamps,
   },
-  (table) => [index("schedule_batches_account_idx").on(table.accountId, table.createdAt)],
+  (table) => [
+    index("schedule_batches_account_idx").on(table.accountId, table.createdAt),
+    uniqueIndex("schedule_batches_idempotency_key_unique").on(table.idempotencyKey),
+    index("schedule_batches_active_state_idx")
+      .on(table.state)
+      .where(sql`${table.state} IN ('scheduled', 'running', 'paused')`),
+  ],
 );
 
 export const scheduledEmails = pgTable(
