@@ -65,6 +65,7 @@ export interface OwnerProfile {
   quietHoursStart: string;
   quietHoursEnd: string;
   dripIntervalSeconds: number;
+  sendPaused: boolean;
   defaultDailySendCap: number;
   lateSendThresholdMinutes: number;
   maxBatchSize: number;
@@ -106,6 +107,7 @@ const profileUpdateSchema = z
       .regex(/^([01][0-9]|2[0-3]):[0-5][0-9]$/u)
       .optional(),
     dripIntervalSeconds: z.int().min(5).max(3600).optional(),
+    sendPaused: z.boolean().optional(),
     defaultDailySendCap: z.int().min(1).max(100_000).optional(),
     lateSendThresholdMinutes: z.int().min(0).max(1440).optional(),
     maxBatchSize: z.int().min(1).max(500).optional(),
@@ -146,6 +148,7 @@ function toOwnerProfile(row: typeof ownerProfile.$inferSelect): OwnerProfile {
     quietHoursStart: row.quietHoursStart,
     quietHoursEnd: row.quietHoursEnd,
     dripIntervalSeconds: row.dripIntervalSeconds,
+    sendPaused: row.sendPaused,
     defaultDailySendCap: row.defaultDailySendCap,
     lateSendThresholdMinutes: row.lateSendThresholdMinutes,
     maxBatchSize: row.maxBatchSize,

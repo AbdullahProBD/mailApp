@@ -10,9 +10,11 @@ import {
   markScheduledEmailFailed,
   markScheduledEmailSent,
   reclaimExpiredLeases,
+  returnScheduledEmailToQueue,
   type ScheduledEmail,
   type ScheduledEmailState,
 } from "@/server/repositories/scheduled-emails.repository";
+import { isSendPaused } from "./send-pause.service";
 import { sendDraft, type SendDraftOptions, type SendDraftServiceResult } from "./send.service";
 
 /** How many rows one dispatcher invocation tries before leaving the rest. */
@@ -86,6 +88,8 @@ export interface RunScheduledSendOptions {
 }
 
 export interface ScheduledSendSummary {
+  /** True when the owner-wide emergency stop skipped this tick. */
+  paused: boolean;
   /** Due rows observed at the start of the tick, capped at `limit`. */
   considered: number;
   /** Rows claimed and processed by this tick. */
@@ -123,7 +127,7 @@ async function processScheduledEmail(
     sendDraftImpl: SendScheduledDraft;
     sendOptions: Omit<SendDraftOptions, "now" | "db">;
   },
-): Promise<"sent" | "retried" | "failed"> {
+): Promise<"sent" | "retried" | "failed" | "paused"> {
   if (!row.draftId) {
     // A successful send deletes the draft, which nulls `draft_id` through the
     // FK. If the worker died before marking this row sent, the receipt for the
@@ -170,6 +174,13 @@ async function processScheduledEmail(
   // Only stable codes are stored. Provider responses, addresses and
   // attachment content never reach `last_error`.
   const code = result.error;
+  if (code === "send-paused") {
+    // The owner paused after this tick's pre-check but before the send pipeline
+    // ran. Return the row untouched instead of consuming a retry or creating a
+    // backoff that would delay it after resume.
+    await returnScheduledEmailToQueue(row.id, options.now, options.db);
+    return "paused";
+  }
   if (TRANSIENT.has(code)) {
     const updated = await markScheduledEmailFailed(
       row.id,
@@ -209,9 +220,26 @@ export async function runScheduledSendTick(
   const sendOptions = options.sendOptions ?? {};
   const startedAt = clock();
 
+  // Read the emergency stop before any maintenance or claim. A paused tick has
+  // no side effects: expired leases stay leased and due rows stay scheduled
+  // with their times, attempts and errors untouched.
+  if (await isSendPaused(db)) {
+    return {
+      paused: true,
+      considered: 0,
+      attempted: 0,
+      sent: 0,
+      retried: 0,
+      failed: 0,
+      skipped: 0,
+      durationMs: clock() - startedAt,
+    };
+  }
+
   await reclaimExpiredLeases(now, db, reclaimLimit);
   const considered = await countDueScheduledEmails(now, limit, db);
 
+  let paused = false;
   let attempted = 0;
   let sent = 0;
   let retried = 0;
@@ -236,7 +264,12 @@ export async function runScheduledSendTick(
       });
       if (outcome === "sent") sent += 1;
       else if (outcome === "retried") retried += 1;
-      else failed += 1;
+      else if (outcome === "paused") {
+        // The pause was enabled mid-tick. Stop claiming; the returned row is
+        // already back in `scheduled` for the next tick after resume.
+        paused = true;
+        break;
+      } else failed += 1;
     } catch {
       // A database failure while recording the outcome must not abort the tick.
       // Leaving the row leased is safe: it is reclaimed after the lease expires
@@ -246,6 +279,7 @@ export async function runScheduledSendTick(
   }
 
   return {
+    paused,
     considered,
     attempted,
     sent,

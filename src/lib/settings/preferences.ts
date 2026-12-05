@@ -67,6 +67,8 @@ export const schedulingPreferencesSchema = z.object({
   dailySendCap: z.int().min(1).max(100_000),
   lateSendThresholdMinutes: z.int().min(0).max(1440),
   maxBatchSize: z.int().min(1).max(500),
+  /** Owner-wide emergency stop; queued mail waits instead of failing. */
+  sendPaused: z.boolean(),
 });
 
 export type NotificationPreferences = z.infer<typeof notificationPreferencesSchema>;
