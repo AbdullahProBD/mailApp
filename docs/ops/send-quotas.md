@@ -3,7 +3,8 @@
 MailApp enforces a per-account send cap and minimum interval in the shared
 `sendDraft` pipeline. Interactive, scheduled and future drip sends all reserve
 from the same `account_send_quota` row, so switching from **Send** to **Send
-later** cannot bypass the limit.
+later** cannot bypass the limit. A separate owner-wide **Pause all sending**
+switch stops every send path before any quota is reserved.
 
 ## Configuration
 
@@ -51,6 +52,32 @@ migration or row reset is needed.
   seconds, so scheduled sends from one account may be spaced more conservatively
   than `SEND_MIN_INTERVAL_SECONDS`.
 
+## Global emergency stop
+
+**Settings → Scheduling → Pause all sending** is an owner-only emergency stop
+stored as `owner_profile.send_paused`. It is not a per-account setting and it
+does not change any quota row.
+
+- While paused, `sendDraft` returns the stable `send-paused` error with HTTP 423
+  before it claims the draft or reserves quota. No provider is called and no
+  `account_send_quota` row is created or incremented.
+- A receipt for an already-sent idempotency key is still returned; the receipt
+  check runs before the pause check.
+- `/api/cron/send` returns `paused: true` with zero counts and performs no
+  maintenance or claims. Due rows keep their `scheduled` state, send time,
+  retry time and attempt count.
+- After resume, the next interactive send and the next dispatcher tick proceed
+  normally. Overdue rows are delivered in order and still reserve one quota slot
+  each, so a backlog cannot burst past the daily cap or pacing interval.
+- An actual change appends a best-effort `mail.send.pause` or `mail.send.resume`
+  audit entry with no message content. Audit failure never blocks the save.
+- Pausing does **not** cancel, delete or rewrite queued mail. It only delays it.
+- The flag is part of the credential-free settings export; an older import
+  without it defaults to not paused.
+
+A header-menu shortcut, per-account pause and step-up before changing the switch
+are deferred.
+
 ## Date boundary
 
 `quota_date` is the UTC calendar date (`YYYY-MM-DD`) derived with
@@ -86,8 +113,9 @@ window (for example 90 days) in a maintenance job, never the current UTC day.
 
 - **Settings UI.** There is no per-account override or step-up flow for changing
   the cap or interval.
-- **Emergency stop.** There is no header-menu switch that pauses every send and
-  the dispatcher immediately.
+- **Emergency stop follow-ups.** The owner-wide pause lives in Scheduling. A
+  header-menu shortcut, per-account pause and step-up before toggling it are
+  deferred.
 - **Bounce-based suppression.** The cap does not distinguish hard bounces from
   successful deliveries, and blocked/bounced recipients are not suppressed yet.
 - **Drip-specific pacing.** `schedule_batches` and the 30-email worked example

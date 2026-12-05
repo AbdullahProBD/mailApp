@@ -532,10 +532,10 @@ body without a `Re:`/`Fwd:` prefix or quote header.
   synced correspondence; manual contacts, groups and Google/Microsoft address
   books are not built. See `docs/phase-7-contacts.md`.
 - **Bulk personalized send and drip scheduling.**
-- **Quota settings, emergency stop and bounce-based suppression.** Per-account
-  daily caps and pacing are enforced in the shared `sendDraft` pipeline
-  (`docs/phase-8-scheduled-send.md` and `docs/ops/send-quotas.md`), but there is
-  no settings UI to change them, no global emergency stop and no suppression of
-  blocked or bounced recipients yet.
+- **Bounce-based suppression and quota follow-ups.** Per-account daily caps,
+  pacing and the owner-wide emergency stop are enforced in the shared `sendDraft`
+  pipeline and configurable in Scheduling (`docs/phase-8-scheduled-send.md` and
+  `docs/ops/send-quotas.md`). Per-account overrides, step-up and suppression of
+  blocked or bounced recipients are still deferred.
 - **Graph MIME send.** The JSON `sendMail` path is implemented as specified;
   MIME delivery for reliable standard-header threading is a later slice.
