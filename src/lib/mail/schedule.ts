@@ -19,8 +19,8 @@ export const MIN_SCHEDULE_LEAD_MS = 60_000;
 export const MAX_SCHEDULE_AHEAD_DAYS = 366;
 export const MAX_SCHEDULE_AHEAD_MS = MAX_SCHEDULE_AHEAD_DAYS * 24 * 60 * 60_000;
 
-const DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/u;
-const TIME_PATTERN = /^(\d{2}):(\d{2})$/u;
+export const LOCAL_DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/u;
+export const LOCAL_TIME_PATTERN = /^(\d{2}):(\d{2})$/u;
 
 /** Strict body accepted by `POST /api/mail/drafts/[draftId]/schedule`. */
 export const scheduleDraftSchema = z
@@ -28,8 +28,8 @@ export const scheduleDraftSchema = z
     version: z.int().min(1),
     idempotencyKey: z.uuid(),
     timeZone: z.string().min(1).max(64),
-    localDate: z.string().regex(DATE_PATTERN),
-    localTime: z.string().regex(TIME_PATTERN),
+    localDate: z.string().regex(LOCAL_DATE_PATTERN),
+    localTime: z.string().regex(LOCAL_TIME_PATTERN),
   })
   .strict();
 
@@ -45,8 +45,8 @@ export type ScheduleDraftInput = z.input<typeof scheduleDraftSchema>;
 export const rescheduleScheduledEmailSchema = z
   .object({
     timeZone: z.string().min(1).max(64),
-    localDate: z.string().regex(DATE_PATTERN),
-    localTime: z.string().regex(TIME_PATTERN),
+    localDate: z.string().regex(LOCAL_DATE_PATTERN),
+    localTime: z.string().regex(LOCAL_TIME_PATTERN),
   })
   .strict();
 
@@ -68,8 +68,8 @@ export function parseLocalScheduleDateTime(
   localDate: string,
   localTime: string,
 ): LocalScheduleDateTime | null {
-  const date = DATE_PATTERN.exec(localDate);
-  const time = TIME_PATTERN.exec(localTime);
+  const date = LOCAL_DATE_PATTERN.exec(localDate);
+  const time = LOCAL_TIME_PATTERN.exec(localTime);
   if (!date || !time) return null;
 
   const year = Number(date[1]);
