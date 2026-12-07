@@ -218,6 +218,36 @@ export async function listScheduleBatchSummaries(
     countsByBatch.set(row.batchId, buckets);
   }
 
+  // The earliest waiting row is the honest "next message" after a spacing
+  // change, a shift or re-pacing. Claimed `sending` rows are excluded because
+  // their instant has already arrived and may be in flight.
+  const nextRows = await db
+    .select({
+      batchId: scheduledEmails.batchId,
+      // `min()` loses the column's Date mapping in some drivers (PGlite
+      // returns a timestamp string), so normalize below rather than assume.
+      nextSendAtUtc: sql<Date | string>`min(${scheduledEmails.sendAtUtc})`,
+    })
+    .from(scheduledEmails)
+    .where(
+      and(
+        inArray(
+          scheduledEmails.batchId,
+          batches.map((batch) => batch.id),
+        ),
+        eq(scheduledEmails.state, "scheduled"),
+      ),
+    )
+    .groupBy(scheduledEmails.batchId);
+
+  const nextByBatch = new Map<string, Date>();
+  for (const row of nextRows) {
+    if (!row.batchId) continue;
+    const instant =
+      row.nextSendAtUtc instanceof Date ? row.nextSendAtUtc : new Date(row.nextSendAtUtc);
+    if (!Number.isNaN(instant.getTime())) nextByBatch.set(row.batchId, instant);
+  }
+
   return batches.map((batch) => {
     const counts = countsByBatch.get(batch.id) ?? {
       sent: 0,
@@ -237,6 +267,7 @@ export async function listScheduleBatchSummaries(
       failedCount: counts.failed,
       cancelledCount: counts.cancelled,
       remainingCount: counts.remaining,
+      nextSendAtUtc: nextByBatch.get(batch.id)?.toISOString() ?? null,
     };
   });
 }
@@ -470,7 +501,8 @@ export async function repaceBatchRemainder(
 ): Promise<number> {
   const safePosition = Math.max(Math.trunc(sentPosition), 0);
   const safeInterval = Math.min(Math.max(Math.trunc(intervalSeconds), 5), 3600);
-  const target = sql`${now}::timestamptz + ((${scheduledEmails.batchPosition} - ${safePosition}) * ${safeInterval}) * interval '1 second'`;
+  // The raw template has no date encoder; bind the instant as an ISO string.
+  const target = sql`${now.toISOString()}::timestamptz + ((${scheduledEmails.batchPosition} - ${safePosition}) * ${safeInterval}) * interval '1 second'`;
   const nextSendAt = sql`GREATEST(${scheduledEmails.sendAtUtc}, ${target})`;
 
   const rows = await db

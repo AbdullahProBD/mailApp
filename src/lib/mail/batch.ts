@@ -44,6 +44,15 @@ export const createDripBatchSchema = z
   })
   .strict();
 
+/** Strict body accepted by `POST /api/mail/batches/[id]/spacing`. */
+export const updateBatchSpacingSchema = z
+  .object({
+    intervalSeconds: z.int().min(MIN_BATCH_INTERVAL_SECONDS).max(MAX_BATCH_INTERVAL_SECONDS),
+  })
+  .strict();
+
+export type UpdateBatchSpacingInput = z.input<typeof updateBatchSpacingSchema>;
+
 export type CreateDripBatchInput = z.input<typeof createDripBatchSchema>;
 export type CreateDripBatchRequest = z.infer<typeof createDripBatchSchema>;
 export type BatchRecipientInput = z.infer<typeof batchRecipientSchema>;

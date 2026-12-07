@@ -1,7 +1,14 @@
 import "server-only";
 
 import { getDb, type DbExecutor } from "@/lib/db/client";
+import { updateBatchSpacingSchema } from "@/lib/mail/batch";
 import type { ScheduleBatchState } from "@/lib/mail/batches";
+import { rescheduleScheduledEmailSchema, resolveScheduledSend } from "@/lib/mail/schedule";
+import {
+  countBatchDeliveryRows,
+  retimeScheduleBatchRemainder,
+  sendNextScheduleBatchMessage,
+} from "@/server/repositories/schedule-batch-remainder.repository";
 import {
   cancelScheduleBatchRemaining,
   findScheduleBatchById,
@@ -166,5 +173,201 @@ export async function cancelDripBatchRemaining(
     state: "cancelled",
     cancelledCount: outcome.cancelledCount,
     remainingCount: outcome.remainingCount,
+  };
+}
+
+export type BatchRemainderError = "invalid" | BatchActionError;
+
+export type BatchRemainderResult =
+  | {
+      ok: true;
+      state: ScheduleBatchState;
+      intervalSeconds: number;
+      /** Rows still scheduled or claimed after the change, matching the list. */
+      remainingCount: number;
+      nextSendAtUtc: Date;
+      lastSendAtUtc: Date;
+    }
+  | { ok: false; error: BatchRemainderError; status: number };
+
+const REMAINDER_ERROR_STATUS: Record<BatchRemainderError, number> = {
+  invalid: 422,
+  "not-found": 404,
+  conflict: 409,
+};
+
+function remainderFailure(error: BatchRemainderError): BatchRemainderResult {
+  return { ok: false, error, status: REMAINDER_ERROR_STATUS[error] };
+}
+
+interface RemainderAuditExtra {
+  intervalSeconds?: number;
+  timeZone?: string;
+}
+
+async function auditRemainder(
+  action: ScheduleBatchActionAuditAction,
+  batchId: string,
+  counts: { total: number; remaining: number },
+  extra: RemainderAuditExtra,
+  options: BatchActionOptions,
+  db: DbExecutor,
+): Promise<void> {
+  await appendScheduleBatchActionAudit(
+    {
+      action,
+      actor: options.actor ?? "owner",
+      batchId,
+      total: counts.total,
+      remaining: counts.remaining,
+      ...extra,
+    },
+    db,
+    options.audit,
+  );
+}
+
+/**
+ * Changes the spacing of the not-yet-claimed remainder.
+ *
+ * The earliest waiting message keeps its instant when it is still ahead; an
+ * overdue head re-anchors the remainder at now, so a spacing change can never
+ * move a row into the past or cause a burst. Sent, failed, cancelled and
+ * claimed rows are immutable. The batch row is locked for the whole read,
+ * re-time and interval update, and `next_attempt_at` is cleared so an old
+ * backoff cannot override the owner's explicit schedule.
+ */
+export async function changeDripBatchSpacing(
+  batchId: string,
+  input: unknown,
+  options: BatchActionOptions = {},
+): Promise<BatchRemainderResult> {
+  const parsed = updateBatchSpacingSchema.safeParse(input);
+  if (!parsed.success) return remainderFailure("invalid");
+
+  const now = options.now ?? new Date();
+  const db = options.db ?? getDb();
+  const outcome = await retimeScheduleBatchRemainder(
+    batchId,
+    { intervalSeconds: parsed.data.intervalSeconds, anchor: "keep-first" },
+    now,
+    db,
+  );
+  if (outcome.outcome === "not-found") return remainderFailure("not-found");
+  if (outcome.outcome === "conflict") return remainderFailure("conflict");
+
+  const remainingCount = await countBatchDeliveryRows(batchId, db);
+  await auditRemainder(
+    "mail.schedule.batch_spacing",
+    batchId,
+    { total: outcome.totalCount, remaining: remainingCount },
+    { intervalSeconds: outcome.intervalSeconds },
+    options,
+    db,
+  );
+
+  return {
+    ok: true,
+    state: outcome.state,
+    intervalSeconds: outcome.intervalSeconds,
+    remainingCount,
+    nextSendAtUtc: outcome.nextSendAtUtc,
+    lastSendAtUtc: outcome.lastSendAtUtc,
+  };
+}
+
+/**
+ * Moves the whole remainder to a new wall-clock start.
+ *
+ * The client supplies only the IANA zone and `YYYY-MM-DD` / `HH:mm`; the server
+ * resolves the instant with the same DST and one-minute/366-day policy as
+ * creation. The selected spacing is kept, so positions advance by real seconds
+ * even across a DST change. The new anchor is always in the future, so no row
+ * can land in the past.
+ */
+export async function shiftDripBatchRemainder(
+  batchId: string,
+  input: unknown,
+  options: BatchActionOptions = {},
+): Promise<BatchRemainderResult> {
+  const parsed = rescheduleScheduledEmailSchema.safeParse(input);
+  if (!parsed.success) return remainderFailure("invalid");
+
+  const now = options.now ?? new Date();
+  const resolved = resolveScheduledSend(parsed.data, now);
+  if (!resolved.ok) return remainderFailure("invalid");
+
+  const db = options.db ?? getDb();
+  const outcome = await retimeScheduleBatchRemainder(
+    batchId,
+    {
+      intervalSeconds: null,
+      anchor: {
+        sendAtUtc: resolved.sendAtUtc,
+        localSendTime: resolved.localSendTime,
+        timeZone: parsed.data.timeZone,
+      },
+    },
+    now,
+    db,
+  );
+  if (outcome.outcome === "not-found") return remainderFailure("not-found");
+  if (outcome.outcome === "conflict") return remainderFailure("conflict");
+
+  const remainingCount = await countBatchDeliveryRows(batchId, db);
+  await auditRemainder(
+    "mail.schedule.batch_shift",
+    batchId,
+    { total: outcome.totalCount, remaining: remainingCount },
+    { timeZone: parsed.data.timeZone },
+    options,
+    db,
+  );
+
+  return {
+    ok: true,
+    state: outcome.state,
+    intervalSeconds: outcome.intervalSeconds,
+    remainingCount,
+    nextSendAtUtc: outcome.nextSendAtUtc,
+    lastSendAtUtc: outcome.lastSendAtUtc,
+  };
+}
+
+/**
+ * Makes the earliest waiting message due now for the dispatcher.
+ *
+ * This never sends mail inside the request. Only the single head row moves;
+ * the normal post-send re-pacing keeps the rest at least one interval behind it.
+ * A paused batch keeps the row scheduled but the dispatcher will not claim it
+ * until resume.
+ */
+export async function sendNextDripBatchMessage(
+  batchId: string,
+  options: BatchActionOptions = {},
+): Promise<BatchRemainderResult> {
+  const now = options.now ?? new Date();
+  const db = options.db ?? getDb();
+  const outcome = await sendNextScheduleBatchMessage(batchId, now, db);
+  if (outcome.outcome === "not-found") return remainderFailure("not-found");
+  if (outcome.outcome === "conflict") return remainderFailure("conflict");
+
+  const remainingCount = await countBatchDeliveryRows(batchId, db);
+  await auditRemainder(
+    "mail.schedule.batch_send_next",
+    batchId,
+    { total: outcome.totalCount, remaining: remainingCount },
+    {},
+    options,
+    db,
+  );
+
+  return {
+    ok: true,
+    state: outcome.state,
+    intervalSeconds: outcome.intervalSeconds,
+    remainingCount,
+    nextSendAtUtc: outcome.nextSendAtUtc,
+    lastSendAtUtc: outcome.lastSendAtUtc,
   };
 }

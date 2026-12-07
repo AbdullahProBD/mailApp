@@ -1,18 +1,27 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useState } from "react";
+import { useCallback, useId, useState } from "react";
 
 import { Icon } from "@/components/icons/icon";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { DateTimePicker } from "@/components/ui/datetime-picker";
 import { Dialog } from "@/components/ui/dialog";
 import { Progress } from "@/components/ui/progress";
+import { Select } from "@/components/ui/select";
 import { EmptyState, ErrorState } from "@/components/ui/states";
 import { useToast } from "@/components/ui/toast";
 import { BatchListSkeleton } from "@/components/skeletons";
 import { formatDateTime } from "@/lib/datetime/format";
-import { batchTimelineSummary } from "@/lib/mail/batch-ui";
+import { dateKeyInZone, type DateTimeValue } from "@/lib/datetime/timezone";
+import {
+  batchIntervalOptions,
+  batchTimelineSummary,
+  batchWallClockParts,
+  formatBatchIntervalLabel,
+  initialBatchShiftValue,
+} from "@/lib/mail/batch-ui";
 import {
   BATCH_STATE_LABELS,
   BATCH_STATE_TONES,
@@ -22,6 +31,7 @@ import {
   type BatchProgressItem,
   type ScheduleBatchState,
 } from "@/lib/mail/batches";
+import { MAX_SCHEDULE_AHEAD_MS, scheduleBoundsError } from "@/lib/mail/schedule";
 
 interface BatchListProps {
   initialItems: BatchProgressItem[];
@@ -43,7 +53,14 @@ interface ActionPayload {
   remainingCount?: number;
 }
 
+interface RemainderPayload extends ActionPayload {
+  intervalSeconds?: number;
+  nextSendAtUtc?: string;
+  lastSendAtUtc?: string;
+}
+
 type BatchAction = "pause" | "resume" | "cancel";
+type RemainderAction = "spacing" | "shift" | "send-next";
 type BusyAction = { id: string; action: BatchAction } | null;
 
 const FINISHED_LIMIT = 5;
@@ -54,6 +71,29 @@ const ACTION_ERRORS: Record<string, string> = {
   unauthorized: "Your session expired. Reload the page and try again.",
   invalid: "That action is no longer available for this batch.",
 };
+
+const REMAINDER_INVALID: Record<RemainderAction, string> = {
+  spacing: "Choose a spacing between 5 seconds and 1 hour.",
+  shift: "Choose a time at least a minute from now, within the next year.",
+  "send-next": "That action is no longer available for this batch.",
+};
+
+async function requestRemainder(
+  id: string,
+  action: RemainderAction,
+  body?: unknown,
+): Promise<{ status: number; payload: RemainderPayload | null }> {
+  const headers: Record<string, string> = { accept: "application/json" };
+  if (body !== undefined) headers["content-type"] = "application/json";
+  const response = await fetch(`/api/mail/batches/${encodeURIComponent(id)}/${action}`, {
+    method: "POST",
+    cache: "no-store",
+    headers,
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+  const payload = (await response.json().catch(() => null)) as RemainderPayload | null;
+  return { status: response.status, payload };
+}
 
 async function fetchBatches(): Promise<BatchProgressItem[]> {
   const response = await fetch("/api/mail/batches", {
@@ -102,6 +142,13 @@ export function BatchList({ initialItems, timeZone, hourCycle, locale }: BatchLi
   const [busy, setBusy] = useState<BusyAction>(null);
   const [cancelTarget, setCancelTarget] = useState<BatchProgressItem | null>(null);
   const [showAllFinished, setShowAllFinished] = useState(false);
+  const [editTarget, setEditTarget] = useState<BatchProgressItem | null>(null);
+  const [editNow, setEditNow] = useState(() => new Date());
+  const [spacingSeconds, setSpacingSeconds] = useState(20);
+  const [shiftValue, setShiftValue] = useState<DateTimeValue | null>(null);
+  const [remainderBusy, setRemainderBusy] = useState<RemainderAction | null>(null);
+  const [editError, setEditError] = useState<string | null>(null);
+  const spacingId = useId();
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -118,6 +165,132 @@ export function BatchList({ initialItems, timeZone, hourCycle, locale }: BatchLi
   function closeCancel(): void {
     if (busy?.action === "cancel") return;
     setCancelTarget(null);
+  }
+
+  function openEdit(batch: BatchProgressItem): void {
+    const now = new Date();
+    setEditNow(now);
+    setSpacingSeconds(batch.intervalSeconds);
+    setShiftValue(initialBatchShiftValue(batch.nextSendAtUtc, timeZone, now));
+    setEditError(null);
+    setEditTarget(batch);
+  }
+
+  function closeEdit(): void {
+    if (remainderBusy !== null) return;
+    setEditTarget(null);
+    setEditError(null);
+  }
+
+  async function runRemainder(action: RemainderAction): Promise<void> {
+    const target = editTarget;
+    if (!target || remainderBusy !== null) return;
+    setEditError(null);
+
+    let body: unknown;
+    let zone = timeZone;
+    if (action === "spacing") {
+      if (!Number.isInteger(spacingSeconds) || spacingSeconds < 5 || spacingSeconds > 3600) {
+        setEditError(REMAINDER_INVALID.spacing);
+        return;
+      }
+      body = { intervalSeconds: spacingSeconds };
+    } else if (action === "shift") {
+      if (!shiftValue) {
+        setEditError(REMAINDER_INVALID.shift);
+        return;
+      }
+      const bounds = scheduleBoundsError(shiftValue.instant, new Date());
+      if (bounds !== null) {
+        setEditError(REMAINDER_INVALID.shift);
+        return;
+      }
+      zone = shiftValue.timeZone;
+      body = {
+        timeZone: shiftValue.timeZone,
+        ...batchWallClockParts(shiftValue.instant, shiftValue.timeZone),
+      };
+    }
+
+    setRemainderBusy(action);
+    try {
+      const { status, payload } = await requestRemainder(target.id, action, body);
+      if (status === 200 && payload?.ok) {
+        const nextAt = payload.nextSendAtUtc ? new Date(payload.nextSendAtUtc) : null;
+        const nextLabel = nextAt
+          ? formatDateTime(nextAt, { timeZone: zone, hourCycle, locale })
+          : null;
+        setEditTarget(null);
+        if (action === "spacing") {
+          toast({
+            tone: "success",
+            title: "Spacing updated",
+            description:
+              `Remaining messages now go out at ${formatBatchIntervalLabel(
+                payload.intervalSeconds ?? spacingSeconds,
+              )} apart.` + (target.state === "paused" ? " Resume the batch to continue." : ""),
+          });
+        } else if (action === "shift") {
+          toast({
+            tone: "success",
+            title: "Remaining messages moved",
+            description:
+              nextLabel === null
+                ? "The new time has been saved."
+                : `Next message ${nextLabel}.` +
+                  (target.state === "paused" ? " Resume the batch to continue." : ""),
+          });
+        } else {
+          toast({
+            tone: "success",
+            title: "Next message queued",
+            description:
+              target.state === "paused"
+                ? "Resume the batch so the dispatcher can claim it."
+                : "The dispatcher will send it on its next tick. The rest stay at least one spacing behind.",
+          });
+        }
+        await load();
+        return;
+      }
+
+      if (status === 404 || status === 409) {
+        setEditTarget(null);
+        toast({
+          tone: "danger",
+          title:
+            payload?.error === "not-found"
+              ? "That batch no longer exists"
+              : "That batch already changed state",
+          description: ACTION_ERRORS[payload?.error ?? ""] ?? "The list has been refreshed.",
+        });
+        await load();
+        return;
+      }
+
+      if (status === 401) {
+        setEditError("Your session expired. Reload the page and try again.");
+        return;
+      }
+      if (status === 429) {
+        setEditError("Too many batch changes in a row. Wait a minute and try again.");
+        return;
+      }
+      if (status === 503) {
+        setEditError("Batch changes are temporarily unavailable. Try again shortly.");
+        return;
+      }
+
+      setEditError(
+        status === 422
+          ? REMAINDER_INVALID[action]
+          : "Could not update the remaining messages. Check your connection and try again.",
+      );
+    } catch {
+      setEditError("Could not reach the server. Check your connection and try again.");
+    } finally {
+      setRemainderBusy(null);
+    }
   }
 
   async function runAction(batch: BatchProgressItem, action: BatchAction): Promise<void> {
@@ -165,6 +338,24 @@ export function BatchList({ initialItems, timeZone, hourCycle, locale }: BatchLi
           description: ACTION_ERRORS[payload?.error ?? ""] ?? "The list has been refreshed.",
         });
         await load();
+        return;
+      }
+
+      if (status === 429) {
+        toast({
+          tone: "danger",
+          title: "Too many batch changes",
+          description: "Wait a minute, then try again.",
+        });
+        return;
+      }
+
+      if (status === 503) {
+        toast({
+          tone: "danger",
+          title: "Batch changes are temporarily unavailable",
+          description: "Try again shortly.",
+        });
         return;
       }
 
@@ -237,6 +428,18 @@ export function BatchList({ initialItems, timeZone, hourCycle, locale }: BatchLi
       hourCycle,
       locale,
     });
+    const nextAt = batch.nextSendAtUtc ? new Date(batch.nextSendAtUtc) : null;
+    const nextSummary =
+      nextAt && batch.remainingCount > 0
+        ? batchTimelineSummary({
+            total: batch.remainingCount,
+            startAt: nextAt,
+            intervalSeconds: batch.intervalSeconds,
+            timeZone,
+            hourCycle,
+            locale,
+          })
+        : null;
     const description = stateDescription(batch);
     const progressLabel = `${String(batch.sentCount)} of ${String(batch.totalCount)} messages sent`;
 
@@ -263,19 +466,44 @@ export function BatchList({ initialItems, timeZone, hourCycle, locale }: BatchLi
               {batch.totalCount === 1 ? "1 message" : `${String(batch.totalCount)} messages`}
             </p>
             <p className="mt-0.5 text-xs text-muted-foreground">
-              Starts{" "}
+              Start{" "}
               <span data-batch-time>
                 {formatDateTime(new Date(batch.startAtUtc), { timeZone, hourCycle, locale })}
               </span>{" "}
               · Spacing {batchSpacingLabel(batch.intervalSeconds)}
             </p>
-            <p className="mt-0.5 text-xs text-muted-foreground" data-batch-summary>
-              {summary.summary}
-            </p>
+            {nextSummary ? (
+              <p className="mt-0.5 text-xs text-muted-foreground" data-batch-next>
+                Next message{" "}
+                <span className="font-medium text-foreground">
+                  {formatDateTime(nextSummary.firstAt, { timeZone, hourCycle, locale })}
+                </span>{" "}
+                · {batch.remainingCount} remaining · {nextSummary.rate}
+              </p>
+            ) : !readOnly ? (
+              <p className="mt-0.5 text-xs text-muted-foreground" data-batch-next>
+                No messages are waiting to send.
+              </p>
+            ) : (
+              <p className="mt-0.5 text-xs text-muted-foreground" data-batch-summary>
+                {summary.summary}
+              </p>
+            )}
           </div>
 
           {!readOnly ? (
             <div className="flex shrink-0 flex-wrap items-center gap-2">
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={busy !== null || batch.nextSendAtUtc === null}
+                aria-label={`Edit the remaining messages for ${batch.accountName}`}
+                onClick={() => {
+                  openEdit(batch);
+                }}
+              >
+                Edit remaining
+              </Button>
               {state === "paused" ? (
                 <Button
                   size="sm"
@@ -343,6 +571,28 @@ export function BatchList({ initialItems, timeZone, hourCycle, locale }: BatchLi
     );
   }
 
+  const spacingOptions = batchIntervalOptions(editTarget?.intervalSeconds).map((seconds) => ({
+    value: String(seconds),
+    label: formatBatchIntervalLabel(seconds),
+  }));
+  const shiftZone = shiftValue?.timeZone ?? timeZone;
+  const shiftMinDate = dateKeyInZone(editNow, shiftZone);
+  const shiftMaxDate = dateKeyInZone(
+    new Date(editNow.getTime() + MAX_SCHEDULE_AHEAD_MS),
+    shiftZone,
+  );
+  const shiftSummary = shiftValue
+    ? formatDateTime(shiftValue.instant, {
+        timeZone: shiftValue.timeZone,
+        hourCycle,
+        locale,
+      })
+    : "";
+  const editNextAt = editTarget?.nextSendAtUtc ? new Date(editTarget.nextSendAtUtc) : null;
+  const editNextLabel = editNextAt
+    ? formatDateTime(editNextAt, { timeZone, hourCycle, locale })
+    : "not scheduled";
+
   return (
     <>
       <div aria-busy={busy ? true : undefined} className="flex flex-col gap-6">
@@ -390,6 +640,151 @@ export function BatchList({ initialItems, timeZone, hourCycle, locale }: BatchLi
           </section>
         ) : null}
       </div>
+
+      <Dialog
+        open={editTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) closeEdit();
+        }}
+        title="Edit remaining messages"
+        description="Only messages the dispatcher has not claimed yet change. Sent, failed and in-flight messages stay as they are."
+        dismissible={remainderBusy === null}
+        className="max-h-[calc(100dvh-2rem)] overflow-y-auto"
+        footer={
+          <Button variant="secondary" disabled={remainderBusy !== null} onClick={closeEdit}>
+            Done
+          </Button>
+        }
+      >
+        {editTarget ? (
+          <div className="space-y-6">
+            <div className="rounded-lg border border-border bg-surface-2 px-3 py-3">
+              <p className="text-sm font-medium text-foreground">
+                {editTarget.remainingCount === 1
+                  ? "1 message remains"
+                  : `${String(editTarget.remainingCount)} messages remain`}
+              </p>
+              <p className="mt-1 text-xs text-muted-foreground">
+                Next message {editNextLabel} · Spacing{" "}
+                {batchSpacingLabel(editTarget.intervalSeconds)}
+              </p>
+            </div>
+
+            <section aria-labelledby="batch-spacing-heading">
+              <h3 id="batch-spacing-heading" className="text-sm font-semibold text-foreground">
+                Spacing
+              </h3>
+              <p className="mt-1 text-xs leading-5 text-muted-foreground">
+                Applies to every message that has not been claimed. The next message keeps its time
+                when it is still ahead; an overdue remainder re-anchors at the current time instead
+                of sending in a burst.
+              </p>
+              <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-end">
+                <div className="min-w-0 sm:flex-1">
+                  <Select
+                    id={spacingId}
+                    value={String(spacingSeconds)}
+                    onValueChange={(value) => {
+                      setSpacingSeconds(Number(value));
+                      setEditError(null);
+                    }}
+                    options={spacingOptions}
+                    label="Spacing between remaining messages"
+                    disabled={remainderBusy !== null}
+                  />
+                </div>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  loading={remainderBusy === "spacing"}
+                  disabled={remainderBusy !== null || spacingSeconds === editTarget.intervalSeconds}
+                  onClick={() => {
+                    void runRemainder("spacing");
+                  }}
+                >
+                  Update spacing
+                </Button>
+              </div>
+            </section>
+
+            <section aria-labelledby="batch-shift-heading" className="border-t border-border pt-5">
+              <h3 id="batch-shift-heading" className="text-sm font-semibold text-foreground">
+                Move the remainder
+              </h3>
+              <p className="mt-1 text-xs leading-5 text-muted-foreground">
+                The first waiting message moves to this time and every later message keeps the
+                current spacing. Times use the selected time zone and never show seconds.
+              </p>
+              {shiftValue ? (
+                <>
+                  <div className="mt-3">
+                    <DateTimePicker
+                      value={shiftValue}
+                      onChange={(next) => {
+                        setShiftValue(next);
+                        setEditError(null);
+                      }}
+                      hour12={hourCycle === 12}
+                      minuteStep={5}
+                      minDate={shiftMinDate}
+                      maxDate={shiftMaxDate}
+                      now={editNow}
+                    />
+                  </div>
+                  <p aria-live="polite" className="mt-3 text-xs text-muted-foreground">
+                    New start <span className="font-medium text-foreground">{shiftSummary}</span> (
+                    {shiftValue.timeZone})
+                  </p>
+                  <Button
+                    className="mt-3"
+                    size="sm"
+                    variant="secondary"
+                    loading={remainderBusy === "shift"}
+                    disabled={remainderBusy !== null}
+                    onClick={() => {
+                      void runRemainder("shift");
+                    }}
+                  >
+                    Move remaining
+                  </Button>
+                </>
+              ) : null}
+            </section>
+
+            <section
+              aria-labelledby="batch-send-next-heading"
+              className="border-t border-border pt-5"
+            >
+              <h3 id="batch-send-next-heading" className="text-sm font-semibold text-foreground">
+                Send next now
+              </h3>
+              <p className="mt-1 text-xs leading-5 text-muted-foreground">
+                Makes the earliest waiting message due immediately. Delivery still belongs to the
+                dispatcher, so it may take up to a minute. The rest stay at least one spacing behind
+                it.
+              </p>
+              <Button
+                className="mt-3"
+                size="sm"
+                variant="secondary"
+                loading={remainderBusy === "send-next"}
+                disabled={remainderBusy !== null || editTarget.nextSendAtUtc === null}
+                onClick={() => {
+                  void runRemainder("send-next");
+                }}
+              >
+                Send next now
+              </Button>
+            </section>
+
+            {editError ? (
+              <p role="alert" className="text-sm text-danger">
+                {editError}
+              </p>
+            ) : null}
+          </div>
+        ) : null}
+      </Dialog>
 
       <Dialog
         open={cancelTarget !== null}

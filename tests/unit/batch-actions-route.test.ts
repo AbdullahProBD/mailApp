@@ -11,6 +11,7 @@ type ActionResult =
 
 const state = vi.hoisted(() => ({
   authenticated: true,
+  rateAllowed: true,
   items: [] as unknown[],
   result: null as ActionResult | null,
   lastAction: null as string | null,
@@ -23,6 +24,16 @@ vi.mock("@/server/services/auth.service", () => ({
     Promise.resolve(
       state.authenticated ? { owner: { id: "owner" }, session: { id: "session" } } : null,
     ),
+}));
+
+vi.mock("@/server/services/rate-limit.service", () => ({
+  consumeDistributedRateLimit: () =>
+    Promise.resolve({
+      allowed: state.rateAllowed,
+      limit: 30,
+      remaining: state.rateAllowed ? 29 : 0,
+      resetAt: new Date("2026-03-10T10:01:00Z"),
+    }),
 }));
 
 vi.mock("@/server/repositories/schedule-batches.repository", async (importOriginal) => {
@@ -77,6 +88,7 @@ const ITEM = {
   failedCount: 1,
   cancelledCount: 0,
   remainingCount: 17,
+  nextSendAtUtc: "2026-03-10T15:04:00.000Z",
 };
 
 function post(
@@ -107,6 +119,7 @@ function expectHardeningHeaders(response: Response): void {
 
 beforeEach(() => {
   state.authenticated = true;
+  state.rateAllowed = true;
   state.items = [ITEM];
   state.result = { ok: true, state: "paused", cancelledCount: 0, remainingCount: 17 };
   state.lastAction = null;
@@ -195,6 +208,20 @@ describe("POST /api/mail/batches/[id] actions", () => {
       expect(state.lastAction).toBe(route.action);
       expect(state.lastId).toBe(BATCH_ID);
       expect(state.lastActor).toBe("owner");
+      expectHardeningHeaders(response);
+    });
+
+    it(`${route.name}: is rate limited per owner before the action runs`, async () => {
+      state.rateAllowed = false;
+      const response = await route.handler(
+        post(`/api/mail/batches/${BATCH_ID}/${route.name}`),
+        params(),
+      );
+
+      expect(response.status).toBe(429);
+      expect(await response.json()).toEqual({ ok: false, error: "rate-limited" });
+      expect(response.headers.get("retry-after")).toBe("60");
+      expect(state.lastAction).toBeNull();
       expectHardeningHeaders(response);
     });
 

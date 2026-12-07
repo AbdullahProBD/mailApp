@@ -14,6 +14,7 @@ import {
   batchWallClockParts,
   defaultBatchIntervalSeconds,
   formatBatchIntervalLabel,
+  initialBatchShiftValue,
   parseBatchRecipientList,
   retainBatchKey,
   validateBatchIntent,
@@ -134,6 +135,37 @@ describe("batch timeline summary", () => {
       localTime: "20:00",
     });
   });
+
+  it("opens the shift picker on the next message, rounded up to a whole minute", () => {
+    const now = new Date("2026-03-10T10:00:00.000Z");
+    expect(initialBatchShiftValue("2026-03-11T04:00:40.000Z", "Asia/Karachi", now)).toEqual({
+      instant: new Date("2026-03-11T04:01:00.000Z"),
+      timeZone: "Asia/Karachi",
+    });
+  });
+
+  it("falls back to later today when the next instant is missing, invalid, past or too far", () => {
+    const now = new Date("2026-03-10T10:00:00.000Z");
+    const fallback = { instant: new Date("2026-03-10T12:00:00.000Z"), timeZone: "Asia/Karachi" };
+
+    expect(initialBatchShiftValue(null, "Asia/Karachi", now)).toEqual(fallback);
+    expect(initialBatchShiftValue("not-a-date", "Asia/Karachi", now)).toEqual(fallback);
+    expect(initialBatchShiftValue("2026-03-10T09:59:00.000Z", "Asia/Karachi", now)).toEqual(
+      fallback,
+    );
+    expect(initialBatchShiftValue("2027-04-01T12:00:00.000Z", "Asia/Karachi", now)).toEqual(
+      fallback,
+    );
+  });
+
+  it("uses tomorrow morning when later today is inside the one-minute lead", () => {
+    // 16:59:30 in Asia/Karachi: the 17:00 preset is only 30 seconds ahead.
+    const almostFive = new Date("2026-03-10T11:59:30.000Z");
+    expect(initialBatchShiftValue(null, "Asia/Karachi", almostFive)).toEqual({
+      instant: new Date("2026-03-11T04:00:00.000Z"),
+      timeZone: "Asia/Karachi",
+    });
+  });
 });
 
 describe("batch attachment gate", () => {
@@ -191,6 +223,10 @@ describe("batch idempotency retry state", () => {
     // A network failure may have created the batch, so the key survives.
     expect(retainBatchKey(null)).toBe(true);
     expect(retainBatchKey("send-failed")).toBe(true);
+    // These run before the replay lookup, so an earlier attempt may have
+    // committed: keeping the key makes the eventual retry a replay.
+    expect(retainBatchKey("rate-limited")).toBe(true);
+    expect(retainBatchKey("unavailable")).toBe(true);
     key = batchIdempotencyKey(key, create);
     expect(key).toBe("key-1");
 
@@ -214,6 +250,8 @@ describe("batch error mapping", () => {
       "account-unavailable",
       "unauthorized",
       "send-paused",
+      "rate-limited",
+      "unavailable",
     ];
     for (const code of codes) {
       expect(batchErrorMessage(code)).toBe(BATCH_ERRORS[code]);

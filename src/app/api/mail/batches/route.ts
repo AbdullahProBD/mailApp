@@ -1,42 +1,19 @@
 import { NextResponse } from "next/server";
 
+import {
+  BATCH_RESPONSE_HEADERS,
+  batchError,
+  consumeBatchCreateRateLimit,
+  isSameOriginRequest,
+  readBatchJson,
+} from "@/app/api/mail/batches/route-support";
 import { MAX_BATCH_BODY_BYTES, createDripBatchSchema } from "@/lib/mail/batch";
-import { assertSameOrigin } from "@/lib/security/request-context";
 import { listScheduleBatchSummaries } from "@/server/repositories/schedule-batches.repository";
 import { getOwner } from "@/server/services/auth.service";
 import { createDripBatch } from "@/server/services/mail-send/batch.service";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
-
-const HEADERS = {
-  "cache-control": "no-store",
-  "x-content-type-options": "nosniff",
-  "x-frame-options": "DENY",
-  "content-security-policy": "default-src 'none'; frame-ancestors 'none'",
-  "referrer-policy": "no-referrer",
-} as const;
-
-function sameOrigin(request: Request): boolean {
-  try {
-    assertSameOrigin(request.headers);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function readJson(request: Request): Promise<unknown> {
-  const declared = Number(request.headers.get("content-length") ?? "0");
-  if (Number.isFinite(declared) && declared > MAX_BATCH_BODY_BYTES) return null;
-  const text = await request.text();
-  if (text.length > MAX_BATCH_BODY_BYTES) return null;
-  try {
-    return JSON.parse(text) as unknown;
-  } catch {
-    return null;
-  }
-}
 
 /**
  * Owner-only batch progress list, newest first and capped at 100.
@@ -47,15 +24,10 @@ async function readJson(request: Request): Promise<unknown> {
  */
 export async function GET() {
   const authenticated = await getOwner();
-  if (!authenticated) {
-    return NextResponse.json(
-      { ok: false, error: "unauthorized" },
-      { status: 401, headers: HEADERS },
-    );
-  }
+  if (!authenticated) return batchError("unauthorized", 401);
 
   const items = await listScheduleBatchSummaries();
-  return NextResponse.json({ ok: true, items }, { headers: HEADERS });
+  return NextResponse.json({ ok: true, items }, { headers: BATCH_RESPONSE_HEADERS });
 }
 
 /**
@@ -65,29 +37,24 @@ export async function GET() {
  * instants. Recipient addresses, subjects and bodies never appear here.
  */
 export async function POST(request: Request) {
-  if (!sameOrigin(request)) {
-    return NextResponse.json({ ok: false, error: "invalid" }, { status: 403, headers: HEADERS });
-  }
-  const authenticated = await getOwner();
-  if (!authenticated) {
-    return NextResponse.json(
-      { ok: false, error: "unauthorized" },
-      { status: 401, headers: HEADERS },
-    );
-  }
+  if (!isSameOriginRequest(request)) return batchError("invalid", 403);
 
-  const parsed = createDripBatchSchema.safeParse(await readJson(request));
-  if (!parsed.success) {
-    return NextResponse.json({ ok: false, error: "invalid" }, { status: 400, headers: HEADERS });
-  }
+  const authenticated = await getOwner();
+  if (!authenticated) return batchError("unauthorized", 401);
+
+  // Creation fans out up to 500 drafts and queue rows, so it is limited before
+  // the body is read. A rate-limited request creates nothing.
+  const rateLimited = await consumeBatchCreateRateLimit(authenticated.owner.id);
+  if (rateLimited) return rateLimited;
+
+  const body = await readBatchJson(request, MAX_BATCH_BODY_BYTES);
+  if (!body.ok) return batchError("invalid", 400);
+
+  const parsed = createDripBatchSchema.safeParse(body.value);
+  if (!parsed.success) return batchError("invalid", 400);
 
   const result = await createDripBatch(parsed.data, { actor: authenticated.owner.id });
-  if (!result.ok) {
-    return NextResponse.json(
-      { ok: false, error: result.error },
-      { status: result.status, headers: HEADERS },
-    );
-  }
+  if (!result.ok) return batchError(result.error, result.status);
 
   return NextResponse.json(
     {
@@ -97,6 +64,6 @@ export async function POST(request: Request) {
       startAtUtc: result.startAtUtc.toISOString(),
       lastSendAtUtc: result.lastSendAtUtc.toISOString(),
     },
-    { headers: HEADERS },
+    { headers: BATCH_RESPONSE_HEADERS },
   );
 }
