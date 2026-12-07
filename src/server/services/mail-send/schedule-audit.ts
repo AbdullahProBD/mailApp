@@ -106,7 +106,9 @@ export type ScheduleBatchActionAuditAction =
   | "mail.schedule.batch_cancel"
   | "mail.schedule.batch_spacing"
   | "mail.schedule.batch_shift"
-  | "mail.schedule.batch_send_next";
+  | "mail.schedule.batch_send_next"
+  | "mail.schedule.batch_reorder"
+  | "mail.schedule.batch_remove";
 
 export interface ScheduleBatchActionAuditInput {
   action: ScheduleBatchActionAuditAction;
@@ -121,6 +123,12 @@ export interface ScheduleBatchActionAuditInput {
   intervalSeconds?: number;
   /** Present only for `batch_shift`; the IANA zone the owner chose. */
   timeZone?: string;
+  /** Present only for `batch_reorder`; how many waiting rows were reordered. */
+  moved?: number;
+  /** Present only for `batch_remove`; the one removed waiting row. */
+  removed?: number;
+  /** Present only for `batch_remove`; whether later instants closed the gap. */
+  gap?: "close" | "keep";
 }
 
 /**
@@ -146,6 +154,9 @@ export async function appendScheduleBatchActionAudit(
       ...(input.cancelled === undefined ? {} : { cancelled: input.cancelled }),
       ...(input.intervalSeconds === undefined ? {} : { intervalSeconds: input.intervalSeconds }),
       ...(input.timeZone === undefined ? {} : { timeZone: input.timeZone }),
+      ...(input.moved === undefined ? {} : { moved: input.moved }),
+      ...(input.removed === undefined ? {} : { removed: input.removed }),
+      ...(input.gap === undefined ? {} : { gap: input.gap }),
     },
   };
 

@@ -57,6 +57,20 @@ export interface BatchProgressItem {
   nextSendAtUtc: string | null;
 }
 
+/**
+ * One waiting message in the owner-only batch editor.
+ *
+ * The list endpoint deliberately returns only the recipient and subject needed
+ * to identify a message; bodies, Cc/Bcc and draft ids stay on the server.
+ */
+export interface BatchRemainderMessage {
+  id: string;
+  position: number;
+  sendAtUtc: string;
+  recipient: { address: string; name: string | null } | null;
+  subject: string;
+}
+
 export type BatchStateTone = "neutral" | "accent" | "success" | "warning" | "danger";
 
 export const BATCH_STATE_LABELS: Record<ScheduleBatchState, string> = {
