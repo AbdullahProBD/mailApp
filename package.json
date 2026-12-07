@@ -35,7 +35,7 @@
     "prepare": "husky"
   },
   "dependencies": {
-    "@aws-sdk/client-sesv2": "3.1178.0",
+    "@aws-sdk/client-sesv2": "3.1184.0",
     "@node-rs/argon2": "2.2.2",
     "@tiptap/extension-color": "3.35.0",
     "@tiptap/extension-placeholder": "3.35.0",
