@@ -275,3 +275,24 @@ export function retainBatchKey(error: string | null | undefined): boolean {
 export function batchIdempotencyKey(current: string | null, createKey: () => string): string {
   return current ?? createKey();
 }
+
+/**
+ * Moves one waiting message one slot earlier or later without mutating the
+ * current order. Out-of-range moves return the same order, so the accessible
+ * Up/Down buttons at the ends are harmless if a stale click arrives.
+ */
+export function moveBatchMessage(
+  order: readonly string[],
+  index: number,
+  direction: -1 | 1,
+): string[] {
+  const next = [...order];
+  const target = index + direction;
+  if (index < 0 || index >= next.length || target < 0 || target >= next.length) return next;
+  const current = next[index];
+  const swapped = next[target];
+  if (current === undefined || swapped === undefined) return next;
+  next[index] = swapped;
+  next[target] = current;
+  return next;
+}

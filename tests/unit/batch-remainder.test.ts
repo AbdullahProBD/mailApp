@@ -23,6 +23,11 @@ import {
 } from "@/server/repositories/schedule-batches.repository";
 import {
   changeDripBatchSpacing,
+  listDripBatchMessages,
+  pauseDripBatch,
+  removeDripBatchMessage,
+  reorderDripBatchMessages,
+  resumeDripBatch,
   sendNextDripBatchMessage,
   shiftDripBatchRemainder,
 } from "@/server/services/mail-send/batch-actions.service";
@@ -537,6 +542,416 @@ describe("drip batch send next now", () => {
       sendDraftImpl: () => Promise.resolve({ ok: true, messageId: "<paused@example.com>" }),
     });
     expect(tick).toMatchObject({ considered: 0, attempted: 0, sent: 0 });
+  });
+});
+
+describe("drip batch waiting messages", () => {
+  it("lists only scheduled rows with the identifying recipient and subject", async () => {
+    const batchId = await createBatch(3);
+    const rows = await rowsFor(batchId);
+    const [claimed] = rows;
+    if (!claimed) throw new Error("Batch is empty");
+    await database.db
+      .update(scheduledEmails)
+      .set({ state: "sending", leaseExpiresAt: new Date("2026-03-10T10:10:00Z") })
+      .where(eq(scheduledEmails.id, claimed.id));
+
+    const result = await listDripBatchMessages(batchId, { db: database.db });
+    expect(result).toMatchObject({
+      ok: true,
+      state: "scheduled",
+      totalCount: 3,
+      intervalSeconds: 20,
+    });
+    if (!result.ok) throw new Error("Message list failed");
+
+    expect(result.messages.map((message) => message.position)).toEqual([1, 2]);
+    expect(result.messages[0]).toMatchObject({
+      sendAtUtc: new Date("2026-03-10T15:00:20Z"),
+      recipient: { address: "remainder-1@example.com", name: "Recipient 1" },
+      subject: "Remainder template",
+    });
+
+    // Only the fields needed to identify the row cross this boundary. Bodies,
+    // Cc/Bcc and draft ids never do.
+    expect(Object.keys(result.messages[0] ?? {}).sort()).toEqual([
+      "id",
+      "position",
+      "recipient",
+      "sendAtUtc",
+      "subject",
+      "timeZone",
+    ]);
+    const serialized = JSON.stringify(result.messages);
+    expect(serialized).not.toContain("body");
+    expect(serialized).not.toContain("draft");
+    expect(serialized).not.toContain("cc");
+  });
+
+  it("refuses terminal batches and reports a missing batch", async () => {
+    const batchId = await createBatch(1);
+    await database.db
+      .update(scheduleBatches)
+      .set({ state: "completed" })
+      .where(eq(scheduleBatches.id, batchId));
+
+    expect(await listDripBatchMessages(batchId, { db: database.db })).toMatchObject({
+      ok: false,
+      error: "conflict",
+      status: 409,
+    });
+    expect(await listDripBatchMessages(randomUUID(), { db: database.db })).toMatchObject({
+      ok: false,
+      error: "not-found",
+      status: 404,
+    });
+  });
+});
+
+describe("drip batch reordering", () => {
+  it("reorders the complete waiting set and recomputes the timeline", async () => {
+    const batchId = await createBatch(3);
+    const rows = await rowsFor(batchId);
+    const [first, second, third] = rows;
+    if (!first || !second || !third) throw new Error("Batch rows are missing");
+
+    const result = await reorderDripBatchMessages(
+      batchId,
+      { messageIds: [third.id, first.id, second.id] },
+      { now: NOW, db: database.db, actor: "owner" },
+    );
+    expect(result).toMatchObject({
+      ok: true,
+      state: "scheduled",
+      intervalSeconds: 20,
+      remainingCount: 3,
+      removedCount: 0,
+    });
+    if (!result.ok) throw new Error("Reorder failed");
+    expect(result.nextSendAtUtc?.toISOString()).toBe("2026-03-10T15:00:00.000Z");
+    expect(result.lastSendAtUtc?.toISOString()).toBe("2026-03-10T15:00:40.000Z");
+
+    const after = await rowsFor(batchId);
+    expect(after.map((row) => row.id)).toEqual([third.id, first.id, second.id]);
+    expect(after.map((row) => row.batchPosition)).toEqual([0, 1, 2]);
+    expect(utcTimes(after)).toEqual([
+      "2026-03-10T15:00:00.000Z",
+      "2026-03-10T15:00:20.000Z",
+      "2026-03-10T15:00:40.000Z",
+    ]);
+    // 15:00 UTC is 20:00 in Asia/Karachi.
+    expect(localTimes(after)).toEqual([
+      "2026-03-10T20:00:00.000Z",
+      "2026-03-10T20:00:20.000Z",
+      "2026-03-10T20:00:40.000Z",
+    ]);
+  });
+
+  it("rejects a stale, duplicated, partial or unknown set without moving rows", async () => {
+    const batchId = await createBatch(3);
+    const before = await rowsFor(batchId);
+    const [first, second, third] = before;
+    if (!first || !second || !third) throw new Error("Batch rows are missing");
+    const full = [first.id, second.id, third.id];
+
+    for (const input of [
+      { messageIds: [] },
+      { messageIds: full, extra: true },
+      { messageIds: ["not-a-uuid"] },
+    ]) {
+      expect(
+        await reorderDripBatchMessages(batchId, input, { now: NOW, db: database.db }),
+      ).toMatchObject({ ok: false, status: 422 });
+    }
+
+    for (const messageIds of [
+      [first.id, second.id],
+      [first.id, first.id, second.id],
+      [first.id, second.id, randomUUID()],
+    ]) {
+      expect(
+        await reorderDripBatchMessages(batchId, { messageIds }, { now: NOW, db: database.db }),
+      ).toMatchObject({ ok: false, error: "conflict", status: 409 });
+    }
+
+    // A dispatcher claim removes one row from the actionable set.
+    await database.db
+      .update(scheduledEmails)
+      .set({ state: "sending" })
+      .where(eq(scheduledEmails.id, third.id));
+    expect(
+      await reorderDripBatchMessages(batchId, { messageIds: full }, { now: NOW, db: database.db }),
+    ).toMatchObject({ ok: false, error: "conflict", status: 409 });
+
+    const after = await rowsFor(batchId);
+    expect(after.map((row) => row.sendAtUtc.toISOString())).toEqual(utcTimes(before));
+
+    await database.db
+      .update(scheduleBatches)
+      .set({ state: "cancelled" })
+      .where(eq(scheduleBatches.id, batchId));
+    expect(
+      await reorderDripBatchMessages(
+        batchId,
+        { messageIds: [first.id, second.id] },
+        { now: NOW, db: database.db },
+      ),
+    ).toMatchObject({ ok: false, error: "conflict", status: 409 });
+    expect(
+      await reorderDripBatchMessages(
+        randomUUID(),
+        { messageIds: [first.id] },
+        { now: NOW, db: database.db },
+      ),
+    ).toMatchObject({ ok: false, error: "not-found", status: 404 });
+  });
+});
+
+describe("drip batch message removal", () => {
+  it("closes the gap by re-timing the remaining rows and deleting the draft", async () => {
+    const batchId = await createBatch(3);
+    const rows = await rowsFor(batchId);
+    const [first, middle, last] = rows;
+    if (!first || !middle || !last) throw new Error("Batch rows are missing");
+    const removedDraftId = middle.draftId;
+    if (!removedDraftId) throw new Error("Middle row has no draft");
+
+    const result = await removeDripBatchMessage(
+      batchId,
+      { messageId: middle.id, gap: "close" },
+      { now: NOW, db: database.db, actor: "owner" },
+    );
+    expect(result).toMatchObject({
+      ok: true,
+      state: "scheduled",
+      intervalSeconds: 20,
+      remainingCount: 2,
+      removedCount: 1,
+    });
+    if (!result.ok) throw new Error("Removal failed");
+    expect(result.nextSendAtUtc?.toISOString()).toBe("2026-03-10T15:00:00.000Z");
+    expect(result.lastSendAtUtc?.toISOString()).toBe("2026-03-10T15:00:20.000Z");
+
+    const after = await rowsFor(batchId);
+    const removed = after.find((row) => row.id === middle.id);
+    expect(removed).toMatchObject({ state: "cancelled", draftId: null });
+    expect(removed?.batchPosition).toBe(middle.batchPosition);
+
+    const remaining = after.filter((row) => row.state === "scheduled");
+    expect(remaining.map((row) => row.id)).toEqual([first.id, last.id]);
+    expect(remaining.map((row) => row.batchPosition)).toEqual([2, 3]);
+    expect(utcTimes(remaining)).toEqual(["2026-03-10T15:00:00.000Z", "2026-03-10T15:00:20.000Z"]);
+    expect(remaining[0]?.nextAttemptAt).toBeNull();
+    expect(remaining[0]?.leaseExpiresAt).toBeNull();
+
+    const deleted = await database.db
+      .select({ id: drafts.id })
+      .from(drafts)
+      .where(eq(drafts.id, removedDraftId));
+    expect(deleted).toEqual([]);
+    // The historical creation count is preserved; the removed row is cancelled.
+    expect((await findScheduleBatchById(batchId, database.db))?.totalCount).toBe(3);
+  });
+
+  it("keeps every remaining instant when the owner keeps the gap", async () => {
+    const batchId = await createBatch(3);
+    const rows = await rowsFor(batchId);
+    const [first, middle, last] = rows;
+    if (!first || !middle || !last) throw new Error("Batch rows are missing");
+
+    const result = await removeDripBatchMessage(
+      batchId,
+      { messageId: middle.id, gap: "keep" },
+      { now: NOW, db: database.db },
+    );
+    expect(result).toMatchObject({
+      ok: true,
+      remainingCount: 2,
+      nextSendAtUtc: new Date("2026-03-10T15:00:00Z"),
+      lastSendAtUtc: new Date("2026-03-10T15:00:40Z"),
+    });
+
+    const after = await rowsFor(batchId);
+    const remaining = after.filter((row) => row.state === "scheduled");
+    expect(remaining.map((row) => row.id)).toEqual([first.id, last.id]);
+    expect(remaining.map((row) => row.batchPosition)).toEqual([0, 2]);
+    expect(utcTimes(remaining)).toEqual(["2026-03-10T15:00:00.000Z", "2026-03-10T15:00:40.000Z"]);
+    expect(after.find((row) => row.id === middle.id)?.state).toBe("cancelled");
+  });
+
+  it("completes the batch when the last waiting message is removed", async () => {
+    const batchId = await createBatch(2);
+    const rows = await rowsFor(batchId);
+    const [first, second] = rows;
+    if (!first || !second) throw new Error("Batch rows are missing");
+
+    expect(
+      await removeDripBatchMessage(batchId, { messageId: first.id }, { now: NOW, db: database.db }),
+    ).toMatchObject({ ok: true, state: "scheduled", remainingCount: 1 });
+    // The omitted gap defaults to closing the hole.
+    const afterFirst = await rowsFor(batchId);
+    expect(afterFirst.find((row) => row.id === second.id)?.batchPosition).toBe(1);
+
+    const lastResult = await removeDripBatchMessage(
+      batchId,
+      { messageId: second.id, gap: "close" },
+      { now: NOW, db: database.db },
+    );
+    expect(lastResult).toMatchObject({
+      ok: true,
+      state: "completed",
+      remainingCount: 0,
+      nextSendAtUtc: null,
+      lastSendAtUtc: null,
+    });
+    expect((await findScheduleBatchById(batchId, database.db))?.state).toBe("completed");
+    const after = await rowsFor(batchId);
+    expect(after.map((row) => row.state)).toEqual(["cancelled", "cancelled"]);
+    expect(after.map((row) => row.draftId)).toEqual([null, null]);
+  });
+
+  it("rejects a claimed, alien or malformed message without changing anything", async () => {
+    const batchId = await createBatch(2);
+    const rows = await rowsFor(batchId);
+    const [first, second] = rows;
+    if (!first || !second) throw new Error("Batch rows are missing");
+
+    await database.db
+      .update(scheduledEmails)
+      .set({ state: "sending" })
+      .where(eq(scheduledEmails.id, first.id));
+    expect(
+      await removeDripBatchMessage(batchId, { messageId: first.id }, { now: NOW, db: database.db }),
+    ).toMatchObject({ ok: false, error: "conflict", status: 409 });
+
+    expect(
+      await removeDripBatchMessage(
+        batchId,
+        { messageId: randomUUID() },
+        { now: NOW, db: database.db },
+      ),
+    ).toMatchObject({ ok: false, error: "not-found", status: 404 });
+
+    expect(
+      await removeDripBatchMessage(
+        batchId,
+        { messageId: second.id, gap: "sometimes" },
+        { now: NOW, db: database.db },
+      ),
+    ).toMatchObject({ ok: false, error: "invalid", status: 422 });
+
+    expect((await rowsFor(batchId)).find((row) => row.id === second.id)?.state).toBe("scheduled");
+  });
+});
+
+describe("drip batch resume re-timing", () => {
+  it("moves the whole remainder to the resume instant at the stored spacing", async () => {
+    const batchId = await createBatch(3);
+    expect(await pauseDripBatch(batchId, { now: NOW, db: database.db })).toMatchObject({
+      ok: true,
+    });
+
+    const resumeAt = new Date("2026-03-11T04:00:00Z");
+    const result = await resumeDripBatch(batchId, {
+      now: resumeAt,
+      db: database.db,
+      actor: "owner",
+    });
+    expect(result).toMatchObject({ ok: true, state: "scheduled", remainingCount: 3 });
+    expect((await findScheduleBatchById(batchId, database.db))?.state).toBe("scheduled");
+
+    const after = await rowsFor(batchId);
+    expect(after.map((row) => row.batchPosition)).toEqual([0, 1, 2]);
+    expect(utcTimes(after)).toEqual([
+      "2026-03-11T04:00:00.000Z",
+      "2026-03-11T04:00:20.000Z",
+      "2026-03-11T04:00:40.000Z",
+    ]);
+    // 04:00 UTC is 09:00 in Asia/Karachi.
+    expect(localTimes(after)).toEqual([
+      "2026-03-11T09:00:00.000Z",
+      "2026-03-11T09:00:20.000Z",
+      "2026-03-11T09:00:40.000Z",
+    ]);
+  });
+
+  it("leaves a sent row immutable and refuses a non-paused batch", async () => {
+    const batchId = await createBatch(3);
+    const rows = await rowsFor(batchId);
+    const [sent, ...rest] = rows;
+    if (!sent || rest.length !== 2) throw new Error("Batch rows are missing");
+    await database.db
+      .update(scheduledEmails)
+      .set({ state: "sent", sentAt: new Date("2026-03-10T15:00:00Z") })
+      .where(eq(scheduledEmails.id, sent.id));
+
+    expect(await resumeDripBatch(batchId, { db: database.db })).toMatchObject({
+      ok: false,
+      error: "conflict",
+      status: 409,
+    });
+
+    await pauseDripBatch(batchId, { now: NOW, db: database.db });
+    const resumeAt = new Date("2026-03-11T04:00:00Z");
+    expect(await resumeDripBatch(batchId, { now: resumeAt, db: database.db })).toMatchObject({
+      ok: true,
+      remainingCount: 2,
+    });
+
+    const after = await rowsFor(batchId);
+    expect(after[0]?.sendAtUtc.toISOString()).toBe("2026-03-10T15:00:00.000Z");
+    expect(utcTimes(after.slice(1))).toEqual([
+      "2026-03-11T04:00:00.000Z",
+      "2026-03-11T04:00:20.000Z",
+    ]);
+  });
+});
+
+describe("drip batch message audit", () => {
+  it("records reorder and remove with counts and the gap choice only", async () => {
+    const batchId = await createBatch(3);
+    const rows = await rowsFor(batchId);
+    const [first, second, third] = rows;
+    if (!first || !second || !third) throw new Error("Batch rows are missing");
+
+    await reorderDripBatchMessages(
+      batchId,
+      { messageIds: [third.id, first.id, second.id] },
+      { now: NOW, db: database.db, actor: "owner-audit" },
+    );
+    await removeDripBatchMessage(
+      batchId,
+      { messageId: first.id, gap: "keep" },
+      { now: NOW, db: database.db, actor: "owner-audit" },
+    );
+
+    const entries = (await listAuditEntries(100, database.db))
+      .filter(
+        (entry) => entry.targetId === batchId && entry.action !== "mail.schedule.batch_create",
+      )
+      .sort(
+        (firstEntry, secondEntry) =>
+          firstEntry.createdAt.getTime() - secondEntry.createdAt.getTime(),
+      );
+
+    expect(new Set(entries.map((entry) => entry.action))).toEqual(
+      new Set(["mail.schedule.batch_reorder", "mail.schedule.batch_remove"]),
+    );
+    expect(
+      entries.find((entry) => entry.action === "mail.schedule.batch_reorder")?.metadata,
+    ).toEqual({ total: 3, remaining: 3, moved: 3 });
+    expect(
+      entries.find((entry) => entry.action === "mail.schedule.batch_remove")?.metadata,
+    ).toEqual({
+      total: 3,
+      remaining: 2,
+      removed: 1,
+      gap: "keep",
+    });
+
+    const serialized = JSON.stringify(entries);
+    expect(serialized).not.toContain("remainder-0@example.com");
+    expect(serialized).not.toContain("Remainder template");
   });
 });
 

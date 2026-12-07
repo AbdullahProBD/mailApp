@@ -51,7 +51,33 @@ export const updateBatchSpacingSchema = z
   })
   .strict();
 
+/** Removed slots either leave their timing hole or close it. Default: close. */
+export const BATCH_REMOVE_GAPS = ["close", "keep"] as const;
+export type BatchRemoveGap = (typeof BATCH_REMOVE_GAPS)[number];
+
+/**
+ * Strict body accepted by `POST /api/mail/batches/[id]/reorder`.
+ *
+ * The list is the complete new order of the still-`scheduled` rows. The server
+ * rejects a stale set rather than silently dropping or duplicating a message.
+ */
+export const reorderBatchMessagesSchema = z
+  .object({
+    messageIds: z.array(z.uuid()).min(1).max(MAX_BATCH_RECIPIENTS),
+  })
+  .strict();
+
+/** Strict body accepted by `POST /api/mail/batches/[id]/remove`. */
+export const removeBatchMessageSchema = z
+  .object({
+    messageId: z.uuid(),
+    gap: z.enum(BATCH_REMOVE_GAPS).default("close"),
+  })
+  .strict();
+
 export type UpdateBatchSpacingInput = z.input<typeof updateBatchSpacingSchema>;
+export type ReorderBatchMessagesInput = z.infer<typeof reorderBatchMessagesSchema>;
+export type RemoveBatchMessageInput = z.input<typeof removeBatchMessageSchema>;
 
 export type CreateDripBatchInput = z.input<typeof createDripBatchSchema>;
 export type CreateDripBatchRequest = z.infer<typeof createDripBatchSchema>;

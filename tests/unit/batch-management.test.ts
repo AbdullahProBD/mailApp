@@ -429,14 +429,26 @@ describe("dispatcher paused-batch behaviour", () => {
     expect(pausedTick).toMatchObject({ considered: 0, attempted: 0, sent: 0 });
     expect((await rowsFor(batchId)).map((row) => row.state)).toEqual(["scheduled", "scheduled"]);
 
-    expect(await resumeDripBatch(batchId, { db: database.db })).toMatchObject({ ok: true });
+    // Resume re-times the remainder from the resume instant at the stored
+    // spacing, so a long pause never leaves a stale backlog.
+    expect(await resumeDripBatch(batchId, { now: late, db: database.db })).toMatchObject({
+      ok: true,
+    });
+    const resumedRows = await rowsFor(batchId);
+    expect(resumedRows.map((row) => row.sendAtUtc.toISOString())).toEqual([
+      late.toISOString(),
+      new Date(late.getTime() + 20_000).toISOString(),
+    ]);
+
     const resumedTick = await runScheduledSendTick({
       now: late,
       limit: 10,
       db: database.db,
       sendDraftImpl: () => Promise.resolve({ ok: true, messageId: "<resumed@example.com>" }),
     });
-    expect(resumedTick).toMatchObject({ considered: 2, attempted: 1, sent: 1 });
+    // Resume re-timed the second row to one interval after the resume instant,
+    // so only the head is due at this tick and the batch cannot burst.
+    expect(resumedTick).toMatchObject({ considered: 1, attempted: 1, sent: 1 });
 
     const after = await rowsFor(batchId);
     expect(after[0]?.state).toBe("sent");

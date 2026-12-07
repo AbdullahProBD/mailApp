@@ -4,6 +4,8 @@ import { z } from "zod";
 import { assertSameOrigin } from "@/lib/security/request-context";
 import type {
   BatchActionResult,
+  BatchMessageMutationResult,
+  BatchMessagesResult,
   BatchRemainderResult,
 } from "@/server/services/mail-send/batch-actions.service";
 import { getOwner } from "@/server/services/auth.service";
@@ -124,6 +126,44 @@ export function remainderResponse(result: BatchRemainderResult): NextResponse {
       remainingCount: result.remainingCount,
       nextSendAtUtc: result.nextSendAtUtc.toISOString(),
       lastSendAtUtc: result.lastSendAtUtc.toISOString(),
+    },
+    { headers: BATCH_RESPONSE_HEADERS },
+  );
+}
+
+/** The owner-only waiting-message list used by the reorder/remove editor. */
+export function batchMessagesResponse(result: BatchMessagesResult): NextResponse {
+  if (!result.ok) return batchError(result.error, result.status);
+  return NextResponse.json(
+    {
+      ok: true,
+      state: result.state,
+      totalCount: result.totalCount,
+      intervalSeconds: result.intervalSeconds,
+      messages: result.messages.map((message) => ({
+        id: message.id,
+        position: message.position,
+        sendAtUtc: message.sendAtUtc.toISOString(),
+        recipient: message.recipient,
+        subject: message.subject,
+      })),
+    },
+    { headers: BATCH_RESPONSE_HEADERS },
+  );
+}
+
+/** Reorder/remove response. Null timing means no message is waiting. */
+export function batchMessageMutationResponse(result: BatchMessageMutationResult): NextResponse {
+  if (!result.ok) return batchError(result.error, result.status);
+  return NextResponse.json(
+    {
+      ok: true,
+      state: result.state,
+      intervalSeconds: result.intervalSeconds,
+      remainingCount: result.remainingCount,
+      nextSendAtUtc: result.nextSendAtUtc?.toISOString() ?? null,
+      lastSendAtUtc: result.lastSendAtUtc?.toISOString() ?? null,
+      removedCount: result.removedCount,
     },
     { headers: BATCH_RESPONSE_HEADERS },
   );

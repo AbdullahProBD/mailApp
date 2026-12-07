@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useId, useState } from "react";
+import { useCallback, useId, useRef, useState } from "react";
 
 import { Icon } from "@/components/icons/icon";
 import { Badge } from "@/components/ui/badge";
@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button";
 import { DateTimePicker } from "@/components/ui/datetime-picker";
 import { Dialog } from "@/components/ui/dialog";
 import { Progress } from "@/components/ui/progress";
+import { Radio } from "@/components/ui/radio";
 import { Select } from "@/components/ui/select";
 import { EmptyState, ErrorState } from "@/components/ui/states";
 import { useToast } from "@/components/ui/toast";
@@ -21,6 +22,7 @@ import {
   batchWallClockParts,
   formatBatchIntervalLabel,
   initialBatchShiftValue,
+  moveBatchMessage,
 } from "@/lib/mail/batch-ui";
 import {
   BATCH_STATE_LABELS,
@@ -29,6 +31,7 @@ import {
   batchSpacingLabel,
   isActiveScheduleBatchState,
   type BatchProgressItem,
+  type BatchRemainderMessage,
   type ScheduleBatchState,
 } from "@/lib/mail/batches";
 import { MAX_SCHEDULE_AHEAD_MS, scheduleBoundsError } from "@/lib/mail/schedule";
@@ -55,12 +58,20 @@ interface ActionPayload {
 
 interface RemainderPayload extends ActionPayload {
   intervalSeconds?: number;
-  nextSendAtUtc?: string;
-  lastSendAtUtc?: string;
+  nextSendAtUtc?: string | null;
+  lastSendAtUtc?: string | null;
+  removedCount?: number;
+}
+
+interface MessagesPayload extends ActionPayload {
+  totalCount?: number;
+  intervalSeconds?: number;
+  messages?: BatchRemainderMessage[];
 }
 
 type BatchAction = "pause" | "resume" | "cancel";
 type RemainderAction = "spacing" | "shift" | "send-next";
+type MessageAction = "reorder" | "remove";
 type BusyAction = { id: string; action: BatchAction } | null;
 
 const FINISHED_LIMIT = 5;
@@ -78,6 +89,11 @@ const REMAINDER_INVALID: Record<RemainderAction, string> = {
   "send-next": "That action is no longer available for this batch.",
 };
 
+const MESSAGE_INVALID: Record<MessageAction, string> = {
+  reorder: "The waiting messages changed. Reopen this dialog and try again.",
+  remove: "That message is no longer waiting to send.",
+};
+
 async function requestRemainder(
   id: string,
   action: RemainderAction,
@@ -90,6 +106,33 @@ async function requestRemainder(
     cache: "no-store",
     headers,
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+  const payload = (await response.json().catch(() => null)) as RemainderPayload | null;
+  return { status: response.status, payload };
+}
+
+async function fetchBatchMessages(
+  id: string,
+): Promise<{ status: number; payload: MessagesPayload | null }> {
+  const response = await fetch(`/api/mail/batches/${encodeURIComponent(id)}/messages`, {
+    method: "GET",
+    cache: "no-store",
+    headers: { accept: "application/json" },
+  });
+  const payload = (await response.json().catch(() => null)) as MessagesPayload | null;
+  return { status: response.status, payload };
+}
+
+async function requestMessageAction(
+  id: string,
+  action: MessageAction,
+  body: unknown,
+): Promise<{ status: number; payload: RemainderPayload | null }> {
+  const response = await fetch(`/api/mail/batches/${encodeURIComponent(id)}/${action}`, {
+    method: "POST",
+    cache: "no-store",
+    headers: { accept: "application/json", "content-type": "application/json" },
+    body: JSON.stringify(body),
   });
   const payload = (await response.json().catch(() => null)) as RemainderPayload | null;
   return { status: response.status, payload };
@@ -127,12 +170,24 @@ function stateDescription(batch: BatchProgressItem): string | null {
   return null;
 }
 
+function messageRecipientLabel(message: BatchRemainderMessage): string {
+  if (!message.recipient) return "Recipient unavailable";
+  return message.recipient.name
+    ? `${message.recipient.name} <${message.recipient.address}>`
+    : message.recipient.address;
+}
+
+function messageSubjectLabel(message: BatchRemainderMessage): string {
+  return message.subject.trim() === "" ? "(no subject)" : message.subject;
+}
+
 /**
  * Batch progress and management actions.
  *
- * The server renders the first list. This component owns pause/resume/cancel,
- * the destructive confirmation, the refresh-after-action path and the retry
- * state. It never receives recipient addresses, subjects or bodies.
+ * The server renders the aggregate list. This component owns pause/resume/cancel,
+ * the destructive confirmation, the reorder/remove editor and the
+ * refresh-after-action path. The aggregate contract carries no content; the
+ * per-message editor fetches only the waiting recipient and subject on demand.
  */
 export function BatchList({ initialItems, timeZone, hourCycle, locale }: BatchListProps) {
   const { toast } = useToast();
@@ -148,7 +203,16 @@ export function BatchList({ initialItems, timeZone, hourCycle, locale }: BatchLi
   const [shiftValue, setShiftValue] = useState<DateTimeValue | null>(null);
   const [remainderBusy, setRemainderBusy] = useState<RemainderAction | null>(null);
   const [editError, setEditError] = useState<string | null>(null);
+  const [messages, setMessages] = useState<BatchRemainderMessage[]>([]);
+  const [messageOrder, setMessageOrder] = useState<string[]>([]);
+  const [messagesLoading, setMessagesLoading] = useState(false);
+  const [messagesError, setMessagesError] = useState<string | null>(null);
+  const [messageBusy, setMessageBusy] = useState<MessageAction | null>(null);
+  const [removeTarget, setRemoveTarget] = useState<BatchRemainderMessage | null>(null);
+  const [removeGap, setRemoveGap] = useState<"close" | "keep">("close");
+  const messageRequest = useRef(0);
   const spacingId = useId();
+  const dialogBusy = remainderBusy !== null || messageBusy !== null;
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -167,6 +231,13 @@ export function BatchList({ initialItems, timeZone, hourCycle, locale }: BatchLi
     setCancelTarget(null);
   }
 
+  function clearMessageState(): void {
+    setMessages([]);
+    setMessageOrder([]);
+    setMessagesError(null);
+    setRemoveTarget(null);
+  }
+
   function openEdit(batch: BatchProgressItem): void {
     const now = new Date();
     setEditNow(now);
@@ -174,17 +245,60 @@ export function BatchList({ initialItems, timeZone, hourCycle, locale }: BatchLi
     setShiftValue(initialBatchShiftValue(batch.nextSendAtUtc, timeZone, now));
     setEditError(null);
     setEditTarget(batch);
+    clearMessageState();
+    void loadMessages(batch.id);
   }
 
   function closeEdit(): void {
-    if (remainderBusy !== null) return;
+    if (dialogBusy) return;
+    messageRequest.current += 1;
     setEditTarget(null);
     setEditError(null);
+    clearMessageState();
+  }
+
+  async function loadMessages(batchId: string): Promise<void> {
+    const requestId = ++messageRequest.current;
+    setMessagesLoading(true);
+    setMessagesError(null);
+    try {
+      const { status, payload } = await fetchBatchMessages(batchId);
+      if (requestId !== messageRequest.current) return;
+      if (status === 401) {
+        setMessagesError("Your session expired. Reload the page and try again.");
+        return;
+      }
+      if (status === 404 || status === 409) {
+        setEditTarget(null);
+        clearMessageState();
+        toast({
+          tone: "danger",
+          title: "That batch changed state",
+          description:
+            ACTION_ERRORS[payload?.error ?? "conflict"] ?? "The list has been refreshed.",
+        });
+        await load();
+        return;
+      }
+      if (status !== 200 || !payload?.ok || !Array.isArray(payload.messages)) {
+        setMessagesError("Could not load the waiting messages. Try again.");
+        return;
+      }
+      setMessages(payload.messages);
+      setMessageOrder(payload.messages.map((message) => message.id));
+      setRemoveTarget(null);
+    } catch {
+      if (requestId === messageRequest.current) {
+        setMessagesError("Could not reach the server. Check your connection and try again.");
+      }
+    } finally {
+      if (requestId === messageRequest.current) setMessagesLoading(false);
+    }
   }
 
   async function runRemainder(action: RemainderAction): Promise<void> {
     const target = editTarget;
-    if (!target || remainderBusy !== null) return;
+    if (!target || dialogBusy) return;
     setEditError(null);
 
     let body: unknown;
@@ -290,6 +404,136 @@ export function BatchList({ initialItems, timeZone, hourCycle, locale }: BatchLi
       setEditError("Could not reach the server. Check your connection and try again.");
     } finally {
       setRemainderBusy(null);
+    }
+  }
+
+  async function runReorder(): Promise<void> {
+    const target = editTarget;
+    if (!target || dialogBusy || messageOrder.length === 0) return;
+    const dirty = messageOrder.some((id, index) => messages[index]?.id !== id);
+    if (!dirty) return;
+
+    setEditError(null);
+    setMessageBusy("reorder");
+    try {
+      const { status, payload } = await requestMessageAction(target.id, "reorder", {
+        messageIds: messageOrder,
+      });
+      if (status === 200 && payload?.ok) {
+        toast({
+          tone: "success",
+          title: "Order updated",
+          description:
+            "The first waiting message keeps its time. The rest follow in the new order at the current spacing.",
+        });
+        await load();
+        await loadMessages(target.id);
+        return;
+      }
+
+      if (status === 404 || status === 409) {
+        setEditTarget(null);
+        clearMessageState();
+        toast({
+          tone: "danger",
+          title: "The waiting messages changed",
+          description: "Reopen this batch to reorder the current remainder.",
+        });
+        await load();
+        return;
+      }
+      if (status === 401) {
+        setEditError("Your session expired. Reload the page and try again.");
+        return;
+      }
+      if (status === 429) {
+        setEditError("Too many batch changes in a row. Wait a minute and try again.");
+        return;
+      }
+      if (status === 503) {
+        setEditError("Batch changes are temporarily unavailable. Try again shortly.");
+        return;
+      }
+
+      setEditError(
+        status === 422
+          ? MESSAGE_INVALID.reorder
+          : "Could not update the order. Check your connection and try again.",
+      );
+    } catch {
+      setEditError("Could not reach the server. Check your connection and try again.");
+    } finally {
+      setMessageBusy(null);
+    }
+  }
+
+  async function runRemove(): Promise<void> {
+    const batch = editTarget;
+    const target = removeTarget;
+    if (!batch || !target || dialogBusy) return;
+
+    setEditError(null);
+    setMessageBusy("remove");
+    try {
+      const { status, payload } = await requestMessageAction(batch.id, "remove", {
+        messageId: target.id,
+        gap: removeGap,
+      });
+      if (status === 200 && payload?.ok) {
+        setRemoveTarget(null);
+        toast({
+          tone: "success",
+          title: "Message removed",
+          description:
+            (payload.remainingCount ?? 0) === 0
+              ? "Its private draft was deleted. This batch has no messages left."
+              : removeGap === "close"
+                ? "Its private draft was deleted and the remaining messages were re-timed to close the gap."
+                : "Its private draft was deleted. The remaining messages kept their times.",
+        });
+        await load();
+        if ((payload.remainingCount ?? 0) === 0) {
+          setEditTarget(null);
+          clearMessageState();
+        } else {
+          await loadMessages(batch.id);
+        }
+        return;
+      }
+
+      if (status === 404 || status === 409) {
+        setEditTarget(null);
+        clearMessageState();
+        toast({
+          tone: "danger",
+          title: "That message is no longer waiting",
+          description: "The batch changed state. The list has been refreshed.",
+        });
+        await load();
+        return;
+      }
+      if (status === 401) {
+        setEditError("Your session expired. Reload the page and try again.");
+        return;
+      }
+      if (status === 429) {
+        setEditError("Too many batch changes in a row. Wait a minute and try again.");
+        return;
+      }
+      if (status === 503) {
+        setEditError("Batch changes are temporarily unavailable. Try again shortly.");
+        return;
+      }
+
+      setEditError(
+        status === 422
+          ? MESSAGE_INVALID.remove
+          : "Could not remove that message. Check your connection and try again.",
+      );
+    } catch {
+      setEditError("Could not reach the server. Check your connection and try again.");
+    } finally {
+      setMessageBusy(null);
     }
   }
 
@@ -592,6 +836,12 @@ export function BatchList({ initialItems, timeZone, hourCycle, locale }: BatchLi
   const editNextLabel = editNextAt
     ? formatDateTime(editNextAt, { timeZone, hourCycle, locale })
     : "not scheduled";
+  const messageById = new Map(messages.map((message) => [message.id, message]));
+  const orderedMessages = messageOrder
+    .map((id) => messageById.get(id))
+    .filter((message): message is BatchRemainderMessage => message !== undefined);
+  const orderDirty =
+    orderedMessages.length > 0 && messageOrder.some((id, index) => messages[index]?.id !== id);
 
   return (
     <>
@@ -648,10 +898,10 @@ export function BatchList({ initialItems, timeZone, hourCycle, locale }: BatchLi
         }}
         title="Edit remaining messages"
         description="Only messages the dispatcher has not claimed yet change. Sent, failed and in-flight messages stay as they are."
-        dismissible={remainderBusy === null}
+        dismissible={!dialogBusy}
         className="max-h-[calc(100dvh-2rem)] overflow-y-auto"
         footer={
-          <Button variant="secondary" disabled={remainderBusy !== null} onClick={closeEdit}>
+          <Button variant="secondary" disabled={dialogBusy} onClick={closeEdit}>
             Done
           </Button>
         }
@@ -669,6 +919,239 @@ export function BatchList({ initialItems, timeZone, hourCycle, locale }: BatchLi
                 {batchSpacingLabel(editTarget.intervalSeconds)}
               </p>
             </div>
+
+            <section aria-labelledby="batch-messages-heading">
+              <h3 id="batch-messages-heading" className="text-sm font-semibold text-foreground">
+                Waiting messages
+              </h3>
+              <p className="mt-1 text-xs leading-5 text-muted-foreground">
+                Reorder or remove only messages the dispatcher has not claimed. Saving a new order
+                recomputes the times from the first waiting message at the current spacing.
+              </p>
+
+              {messagesLoading ? (
+                <p role="status" className="mt-3 text-sm text-muted-foreground">
+                  Loading messages…
+                </p>
+              ) : messagesError ? (
+                <div
+                  role="alert"
+                  className="mt-3 rounded-lg border border-danger/40 bg-surface-2 p-3"
+                >
+                  <p className="text-sm text-danger">{messagesError}</p>
+                  <Button
+                    className="mt-2"
+                    size="sm"
+                    variant="secondary"
+                    disabled={dialogBusy}
+                    onClick={() => {
+                      void loadMessages(editTarget.id);
+                    }}
+                  >
+                    Try again
+                  </Button>
+                </div>
+              ) : orderedMessages.length === 0 ? (
+                <p className="mt-3 text-sm text-muted-foreground">
+                  No messages are waiting to send.
+                </p>
+              ) : (
+                <>
+                  <ol aria-label="Waiting batch messages" className="mt-3 flex flex-col gap-2">
+                    {orderedMessages.map((message, index) => {
+                      const recipient = messageRecipientLabel(message);
+                      const subject = messageSubjectLabel(message);
+                      const at = formatDateTime(new Date(message.sendAtUtc), {
+                        timeZone,
+                        hourCycle,
+                        locale,
+                      });
+                      return (
+                        <li
+                          key={message.id}
+                          className="rounded-lg border border-border bg-surface-2 p-3"
+                        >
+                          <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+                            <div className="min-w-0">
+                              <p className="text-2xs font-medium uppercase tracking-wide text-muted-foreground">
+                                Message {index + 1} of {orderedMessages.length} waiting
+                              </p>
+                              <p
+                                className="mt-0.5 truncate text-sm font-medium text-foreground"
+                                dir="auto"
+                              >
+                                {recipient}
+                              </p>
+                              <p className="truncate text-xs text-muted-foreground" dir="auto">
+                                {subject}
+                              </p>
+                              <p className="mt-0.5 text-xs text-muted-foreground">{at}</p>
+                            </div>
+                            <div className="flex shrink-0 flex-wrap items-center gap-1">
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                disabled={dialogBusy || index === 0}
+                                aria-label={`Move ${recipient} earlier`}
+                                onClick={() => {
+                                  setMessageOrder((current) =>
+                                    moveBatchMessage(current, index, -1),
+                                  );
+                                  setEditError(null);
+                                }}
+                              >
+                                Earlier
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                disabled={dialogBusy || index === orderedMessages.length - 1}
+                                aria-label={`Move ${recipient} later`}
+                                onClick={() => {
+                                  setMessageOrder((current) => moveBatchMessage(current, index, 1));
+                                  setEditError(null);
+                                }}
+                              >
+                                Later
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                disabled={dialogBusy}
+                                aria-label={`Remove ${recipient}`}
+                                onClick={() => {
+                                  setRemoveTarget(message);
+                                  setRemoveGap("close");
+                                  setEditError(null);
+                                }}
+                              >
+                                Remove
+                              </Button>
+                            </div>
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ol>
+
+                  {orderDirty ? (
+                    <div className="mt-3 flex flex-wrap justify-end gap-2">
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={dialogBusy}
+                        onClick={() => {
+                          setMessageOrder(messages.map((message) => message.id));
+                        }}
+                      >
+                        Reset order
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        loading={messageBusy === "reorder"}
+                        disabled={dialogBusy}
+                        onClick={() => {
+                          void runReorder();
+                        }}
+                      >
+                        Save order
+                      </Button>
+                    </div>
+                  ) : null}
+                </>
+              )}
+
+              {removeTarget ? (
+                <div
+                  role="group"
+                  aria-labelledby="batch-remove-message-heading"
+                  className="mt-4 rounded-lg border border-danger/40 bg-danger-soft/40 p-3"
+                >
+                  <p
+                    id="batch-remove-message-heading"
+                    className="text-sm font-semibold text-foreground"
+                  >
+                    Remove this message?
+                  </p>
+                  <p className="mt-1 text-xs text-muted-foreground" dir="auto">
+                    {messageRecipientLabel(removeTarget)} · {messageSubjectLabel(removeTarget)}
+                  </p>
+                  <p className="mt-2 text-xs leading-5 text-muted-foreground">
+                    Its private draft will be deleted. Sent, failed and in-flight messages are not
+                    changed. This cannot be undone.
+                  </p>
+                  <fieldset className="mt-3">
+                    <legend className="text-xs font-medium text-foreground">After removing</legend>
+                    <label
+                      htmlFor={`batch-remove-close-${editTarget.id}`}
+                      className="mt-2 flex items-start gap-2 text-xs text-muted-foreground"
+                    >
+                      <Radio
+                        id={`batch-remove-close-${editTarget.id}`}
+                        name={`batch-remove-gap-${editTarget.id}`}
+                        checked={removeGap === "close"}
+                        disabled={dialogBusy}
+                        onChange={() => {
+                          setRemoveGap("close");
+                        }}
+                        className="mt-0.5"
+                      />
+                      <span>
+                        <span className="font-medium text-foreground">
+                          Close the gap (recommended)
+                        </span>
+                        <br />
+                        Later messages move earlier so the spacing stays even.
+                      </span>
+                    </label>
+                    <label
+                      htmlFor={`batch-remove-keep-${editTarget.id}`}
+                      className="mt-2 flex items-start gap-2 text-xs text-muted-foreground"
+                    >
+                      <Radio
+                        id={`batch-remove-keep-${editTarget.id}`}
+                        name={`batch-remove-gap-${editTarget.id}`}
+                        checked={removeGap === "keep"}
+                        disabled={dialogBusy}
+                        onChange={() => {
+                          setRemoveGap("keep");
+                        }}
+                        className="mt-0.5"
+                      />
+                      <span>
+                        <span className="font-medium text-foreground">Keep the gap</span>
+                        <br />
+                        Later messages keep their current times.
+                      </span>
+                    </label>
+                  </fieldset>
+                  <div className="mt-3 flex flex-wrap justify-end gap-2">
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      disabled={dialogBusy}
+                      onClick={() => {
+                        setRemoveTarget(null);
+                      }}
+                    >
+                      Keep message
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="danger"
+                      loading={messageBusy === "remove"}
+                      disabled={dialogBusy}
+                      onClick={() => {
+                        void runRemove();
+                      }}
+                    >
+                      Remove message
+                    </Button>
+                  </div>
+                </div>
+              ) : null}
+            </section>
 
             <section aria-labelledby="batch-spacing-heading">
               <h3 id="batch-spacing-heading" className="text-sm font-semibold text-foreground">
@@ -690,14 +1173,14 @@ export function BatchList({ initialItems, timeZone, hourCycle, locale }: BatchLi
                     }}
                     options={spacingOptions}
                     label="Spacing between remaining messages"
-                    disabled={remainderBusy !== null}
+                    disabled={dialogBusy}
                   />
                 </div>
                 <Button
                   size="sm"
                   variant="secondary"
                   loading={remainderBusy === "spacing"}
-                  disabled={remainderBusy !== null || spacingSeconds === editTarget.intervalSeconds}
+                  disabled={dialogBusy || spacingSeconds === editTarget.intervalSeconds}
                   onClick={() => {
                     void runRemainder("spacing");
                   }}
@@ -740,7 +1223,7 @@ export function BatchList({ initialItems, timeZone, hourCycle, locale }: BatchLi
                     size="sm"
                     variant="secondary"
                     loading={remainderBusy === "shift"}
-                    disabled={remainderBusy !== null}
+                    disabled={dialogBusy}
                     onClick={() => {
                       void runRemainder("shift");
                     }}
@@ -768,7 +1251,7 @@ export function BatchList({ initialItems, timeZone, hourCycle, locale }: BatchLi
                 size="sm"
                 variant="secondary"
                 loading={remainderBusy === "send-next"}
-                disabled={remainderBusy !== null || editTarget.nextSendAtUtc === null}
+                disabled={dialogBusy || editTarget.nextSendAtUtc === null}
                 onClick={() => {
                   void runRemainder("send-next");
                 }}

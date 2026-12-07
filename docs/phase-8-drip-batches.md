@@ -1,14 +1,15 @@
 # Phase 8 — Drip batches (creation, re-pacing and management)
 
-Status: creation, management and remainder-control slice. One saved draft and
+Status: creation, management and per-message-control slice. One saved draft and
 an ordered recipient list can create an idempotent drip batch with a private
 draft and one queue row per recipient, the dispatcher re-paces the unsent
 remainder after a late send so an overdue batch never bursts, and the composer
 can create a batch from **Send as batch**. `/scheduled/batches` lists progress
-and supports pause, resume, cancel remaining, changing the spacing of the
-remainder, moving the remainder to a new wall-clock start, and sending the next
-message now. Reordering, removing one message, editing content, calendar
-grouping and batch attachments are deferred.
+and supports pause, resume (with resume-time re-timing), cancel remaining,
+changing the spacing of the remainder, moving the remainder to a new wall-clock
+start, sending the next message now, reordering waiting messages and removing
+one message with either a closed or kept gap. Editing one message's content,
+calendar grouping and batch attachments are deferred.
 
 ## Scope
 
@@ -43,14 +44,23 @@ Implemented:
 - `POST /api/mail/batches/[id]/spacing|shift|send-next`: remainder-only changes
   in one serialized transaction per batch, with ownership, state, bounds and
   body checks before the write.
+- `GET /api/mail/batches/[id]/messages`: owner-only waiting-message list with
+  the recipient and subject needed to identify a row, and no body, Cc/Bcc, draft
+  id or provider data.
+- `POST /api/mail/batches/[id]/reorder|remove`: complete-set reordering and
+  single-message removal in one serialized transaction, with closed-gap
+  (default) or kept-gap timing and private-draft deletion on remove.
+- Resume re-times the whole waiting remainder from the resume instant at the
+  stored spacing, preserving order.
 - Per-owner rate limits on batch creation and every batch action, with a
   fail-closed 503 when the limiter is unavailable.
 - Dispatcher claim/count queries exclude rows in paused or cancelled batches.
 - `/scheduled/batches` with progress, account label, seconds-free timing,
   pause/resume/cancel remaining, an **Edit remaining** dialog for spacing,
-  shifting and send-next, confirmations, skeletons and empty/error states.
+  shifting, send-next, reordering and removing waiting messages, confirmations,
+  skeletons and empty/error states.
 
-Not implemented: editing or removing one batch message, reordering, calendar
+Not implemented: editing one batch message's content, drag-reorder, calendar
 grouping, notifications, daily-quota confirmation, step-up above 50 emails,
 auto-pause after repeated in-batch failures, and copying attachments from the
 source draft. See **Deferred**.
@@ -270,11 +280,14 @@ fail-closed `503 unavailable`. Neither reaches the action service.
 dispatcher that selected the batch after the pause commit sees `paused` and
 claims nothing.
 
-**Resume.** Only the batch state flips back to `scheduled`. Row times are not
-rewritten, so the stored schedule is preserved. If the pause made the head
-overdue, the dispatcher sends that one row and the existing re-pacing moves the
-remainder at least one interval after the actual send. Resume never
-fast-forwards or bursts.
+**Resume.** One transaction locks the paused batch and its still-`scheduled`
+rows, flips the state back to `scheduled`, and re-times the whole remainder
+from the resume instant at the stored spacing, preserving order. A paused
+window therefore never leaves a stale backlog: the earliest waiting message is
+due at resume and later messages follow one interval apart. Sent, failed and
+claimed (`sending`) rows are untouched; after an in-flight row finishes, the
+normal re-pacing keeps the rest at least one interval behind it. Resume never
+bursts.
 
 **Cancel remaining.** One transaction:
 
@@ -307,7 +320,8 @@ re-anchors the remainder at `now`. Every later waiting row is placed at exactly
 the new interval from that anchor. The stored `schedule_batches.interval_seconds`
 is updated in the same transaction. A stale retry backoff is cleared because the
 owner explicitly chose a new schedule; the attempt count and last error remain
-as delivery history. Positions never change.
+as delivery history. Positions stay unique and are compacted into a contiguous
+tail after historical rows so later re-pacing follows the real remainder order.
 
 **Shift.** Body: `{ "timeZone": "Asia/Karachi", "localDate": "2026-03-11",
 "localTime": "09:00" }`. The server resolves the wall clock with the same DST
@@ -357,6 +371,90 @@ The UI disables **Update spacing** when the chosen value matches the stored
 one, but the server still accepts an explicit repeat and re-times/audits it. A
 shift to the same instant is likewise accepted because the owner explicitly
 confirmed it.
+
+### Per-message controls
+
+These routes address individual rows while keeping the same owner, state and
+transaction rules. Only rows still `scheduled` are actionable. A claimed
+`sending` row, a sent row and a failed row are immutable.
+
+`GET /api/mail/batches/{id}/messages`
+
+Owner authentication and a UUID batch id are required. This is the one batch
+read that returns per-message metadata, and it deliberately stops at what the
+owner needs to identify a row:
+
+```json
+{
+  "ok": true,
+  "state": "scheduled",
+  "totalCount": 30,
+  "intervalSeconds": 20,
+  "messages": [
+    {
+      "id": "<scheduled-row-uuid>",
+      "position": 12,
+      "sendAtUtc": "2026-03-10T15:04:00.000Z",
+      "recipient": { "address": "ada@example.com", "name": "Ada" },
+      "subject": "A private note"
+    }
+  ]
+}
+```
+
+Rows are ordered by `batch_position` and then the send instant. Claimed rows are
+excluded. Address, display name and subject are returned; body HTML/text,
+Cc/Bcc, draft ids and provider values are not. A missing batch is `404`; a
+terminal batch is `409`. The read consumes no action rate-limit slot.
+
+`POST /api/mail/batches/{id}/reorder`
+
+Body: `{ "messageIds": ["<uuid>", "..."] }`. The list must name every currently
+`scheduled` row exactly once. A partial, duplicated, unknown or stale set (for
+example after a concurrent dispatcher claim) is `409 conflict` and nothing
+moves. Empty lists, non-UUID values and unknown fields are `400`.
+
+The transaction locks the batch and all waiting rows, verifies the complete set,
+then writes the new order. Times are recomputed from the earliest waiting
+instant at the stored spacing; a future first message keeps its instant and an
+overdue remainder re-anchors at `now`. Positions are compacted into a contiguous
+tail after the historical rows, so the dispatcher's position-offset re-pacing
+uses the real order. Temporary positions keep the `(batch_id, batch_position)`
+unique index satisfied while the permutation runs.
+
+`POST /api/mail/batches/{id}/remove`
+
+Body: `{ "messageId": "<uuid>", "gap": "close" | "keep" }`. `gap` defaults to
+`close`. Only a `scheduled` row can be removed; a claimed or terminal row is
+`409`, and an id that is not in this batch is `404`.
+
+One transaction marks the row `cancelled`, deletes its private draft and
+cascades attachments/claims. With `close`, the remaining rows are re-timed from
+their earliest still-future instant at the stored spacing, so the hole closes
+without moving anything into the past. With `keep`, every remaining instant is
+left exactly as stored. Removing the last waiting row moves an active batch to
+`completed` unless a dispatcher claim is still in flight. `totalCount` remains
+the historical creation count; the removed row is counted as cancelled.
+
+Both mutations return the same safe shape. `nextSendAtUtc` and `lastSendAtUtc`
+are `null` when no waiting row remains:
+
+```json
+{
+  "ok": true,
+  "state": "scheduled",
+  "intervalSeconds": 20,
+  "remainingCount": 29,
+  "nextSendAtUtc": "2026-03-11T04:00:00.000Z",
+  "lastSendAtUtc": "2026-03-11T04:09:40.000Z",
+  "removedCount": 0
+}
+```
+
+`removedCount` is `1` for a successful remove and `0` for reorder. Both routes
+consume the shared batch-action limit (30 per 60 seconds per owner), fail closed
+with `503 unavailable` if the limiter is down and never return addresses,
+subjects, bodies or draft ids in an error.
 
 ## Composer flow
 
@@ -455,27 +553,36 @@ refreshes the list instead of pretending the action succeeded. Completed and
 cancelled batches are read-only and shown in a limited “Recent finished”
 section (five rows, with a show-all control).
 
-**Edit remaining** opens one modal with three sections:
+**Edit remaining** opens one modal with four sections:
 
-1. **Spacing.** A select of presets plus the current custom value and an
+1. **Waiting messages.** Fetched on demand from
+   `GET /api/mail/batches/{id}/messages`, ordered as the dispatcher will send
+   them. Each row shows a waiting ordinal, recipient, subject and seconds-free
+   time. **Earlier**/**Later** swap adjacent rows locally; **Save order** posts
+   the complete ordered id list. **Remove** opens an inline confirmation with
+   **Close the gap (recommended)** or **Keep the gap**, then deletes the message
+   and its private draft. In-flight `sending` rows are not listed.
+2. **Spacing.** A select of presets plus the current custom value and an
    **Update spacing** button. The button is disabled when the value has not
    changed. Copy explains that the next message keeps its time when still ahead
    and an overdue remainder re-anchors at the current time.
-2. **Move the remainder.** The same `DateTimePicker` used by Send later and the
+3. **Move the remainder.** The same `DateTimePicker` used by Send later and the
    composer, pre-filled from `nextSendAtUtc` rounded up to the next whole minute
    (or the “Later today” preset when that instant is missing, past or too far;
    “Tomorrow morning” when later today is inside the one-minute lead). A live
    seconds-free preview names the selected zone. **Move remaining** posts only
    `timeZone`, `localDate` and `localTime`.
-3. **Send next now.** Explains that delivery still belongs to the dispatcher and
+4. **Send next now.** Explains that delivery still belongs to the dispatcher and
    may take up to a minute, and that the rest stay at least one spacing behind.
    The button is disabled when no row is waiting.
 
-Each success closes the dialog, reports the new timing in a toast and refreshes
-the list through `GET /api/mail/batches`. `422` shows the section-specific safe
-copy; `429` and `503` show their own retry copy; `401` asks for a reload;
-`404`/`409` close the dialog, refresh and report that the batch changed state.
-The dialog never renders a clock second.
+Spacing, shift and send-next close the dialog on success. Reorder and remove
+keep it open, refresh both the list and the waiting-message list, and report the
+change in a toast so the owner can continue editing. Every success performs a
+real request and refreshes through `GET /api/mail/batches`. `422` shows the
+section-specific safe copy; `429` and `503` show their own retry copy; `401`
+asks for a reload; `404`/`409` close the dialog, refresh and report that the
+batch changed state. The dialog never renders a clock second.
 
 The page includes a route-level skeleton, a client refresh skeleton, the empty
 state **No batches yet** with a link to the inbox, and an error state with
@@ -519,7 +626,8 @@ per-account daily send cap and minimum interval, which still apply at dispatch.
 The owner's `maxBatchSize` is authoritative when lower than the environment
 cap. Pending means rows in `scheduled` or `sending` state across every account.
 A batch that has no scheduled or claimed rows moves to `completed` after its
-last successful send, so the active cap does not count finished work forever.
+last successful send or after its last waiting message is removed, so the active
+cap does not count finished work forever.
 
 ## Variables
 
@@ -661,10 +769,11 @@ are unaffected, and the owner-wide emergency stop remains a separate global
 check before any maintenance or claim.
 
 Pause does not rewrite `send_at_utc`, `next_attempt_at` or the attempt count.
-Resume only flips the batch back to `scheduled`; the next dispatcher tick sees
-the overdue head and sends it, then the normal re-pacing moves the rest. A row
-already `sending` when pause/cancel commits may still finish; it is the single
-in-flight message outside the batch-state guard.
+Resume flips the batch back to `scheduled` and re-times the waiting remainder
+from the resume instant at the stored spacing, so the next dispatcher tick sees
+one due head and the rest one interval apart. A row already `sending` when
+pause/cancel commits may still finish; it is the single in-flight message
+outside the batch-state guard.
 
 ## Audit trail
 
@@ -681,6 +790,8 @@ write a second entry.
 | `mail.schedule.batch_spacing`   | `schedule_batch` | batch id  | `{ total, remaining, intervalSeconds }` |
 | `mail.schedule.batch_shift`     | `schedule_batch` | batch id  | `{ total, remaining, timeZone }`        |
 | `mail.schedule.batch_send_next` | `schedule_batch` | batch id  | `{ total, remaining }`                  |
+| `mail.schedule.batch_reorder`   | `schedule_batch` | batch id  | `{ total, remaining, moved }`           |
+| `mail.schedule.batch_remove`    | `schedule_batch` | batch id  | `{ total, remaining, removed, gap }`    |
 
 The actor is the authenticated owner id threaded from the route. Metadata
 contains no addresses, subjects, bodies, draft ids or provider text. Actions are
@@ -706,14 +817,14 @@ scheduled/running ──last sent row drains──> completed
 | ----------- | ------------------------------------------------------------ |
 | `scheduled` | Waiting for the dispatcher; pause or cancel may move it.     |
 | `running`   | Reserved active state accepted by pause/cancel and the list. |
-| `paused`    | Not claimed; resume flips it back to `scheduled`.            |
+| `paused`    | Not claimed; resume re-times it and returns to `scheduled`.  |
 | `completed` | Every scheduled/claimed row finished; read-only.             |
 | `cancelled` | Remaining scheduled rows cancelled; read-only.               |
 
 Completion is checked whenever a batch may have drained: after a successful
-send, after an individual `/scheduled` cancel whose row belongs to a batch, and
-after a batch row is dead-lettered (definitive failure, missing draft or an
-exhausted retry budget). The check locks the batch row and moves an active
+send, after an individual `/scheduled` cancel whose row belongs to a batch,
+after the last waiting message is removed from a batch, and after a batch row is
+dead-lettered (definitive failure, missing draft or an exhausted retry budget). The check locks the batch row and moves an active
 batch with no `scheduled`/`sending` rows left to `completed`. Failed and
 cancelled rows do not keep a drained batch active. A transient retry with rows
 still scheduled leaves the batch active. A paused batch whose last in-flight
@@ -728,11 +839,11 @@ one of the ten active-batch slots forever.
 
 ## Deferred
 
-- **Per-message batch editing.** Edit or remove one message, reorder remaining
-  messages, and choose whether a removed slot stays a gap or closes. The
-  remainder-wide spacing, shift and send-next controls exist; there is no
-  per-message content edit or drag-reorder in this slice. Sent messages remain
-  immutable.
+- **Per-message content editing.** Remove and reorder waiting messages, choose
+  whether a removed slot stays a gap or closes, and edit the whole remainder's
+  timing exist. There is no per-message subject/body editor, no drag-reorder
+  (the accessible Earlier/Later buttons are the reorder control) and no
+  per-message reschedule outside the batch. Sent messages remain immutable.
 - **Calendar grouping.** A batch still appears as individual rows in
   `/scheduled`; there is no one-block-per-batch calendar entry or timeline.
 - **Attachments.** Attachments on the source draft are not copied. Generated
@@ -797,8 +908,9 @@ limiter behaviour and the absence of addresses/content in failures.
 - individually cancelling every row completes the batch, every row
   dead-lettering completes it, and one failed row beside a still-scheduled row
   leaves the batch active;
-- the dispatcher counts/claims zero rows while a batch is paused and sends one
-  overdue row after resume, re-pacing the next at least one interval later;
+- the dispatcher counts/claims zero rows while a batch is paused; resume
+  re-times the remainder from the resume instant, so only the head is due and
+  the next row stays one interval later;
 - pause/resume/cancel audit entries carry only counts and an audit failure does
   not undo a committed transition.
 
@@ -828,8 +940,19 @@ depend on a request body.
   remainder conflicts and a paused batch is not claimed before resume;
 - the list reports `nextSendAtUtc` from the earliest waiting row rather than the
   original start;
-- spacing, shift and send-next audit entries carry only counts, interval and
-  zone, and an audit failure does not undo a committed change.
+- the waiting-message list excludes claimed rows, returns the identifying
+  recipient/subject only and never a body, Cc/Bcc or draft id;
+- reordering the complete set re-writes positions and times, while partial,
+  duplicated, unknown, stale and terminal requests are stable conflicts that
+  move nothing; malformed bodies are 422;
+- remove with `close` re-times the remaining rows and deletes the private draft,
+  `keep` leaves every remaining instant untouched, and removing the last row
+  completes the batch; claimed, alien and malformed removals are rejected;
+- resume moves the waiting remainder to the resume instant at the stored
+  spacing, preserves positions and leaves a sent row immutable;
+- spacing, shift, send-next, reorder and remove audit entries carry only counts,
+  interval/zone/order counts or the gap choice, and an audit failure does not
+  undo a committed change.
 
 `tests/unit/batch-remainder-route.test.ts` covers the three remainder routes:
 same-origin, owner auth, malformed ids, bounded JSON, strict spacing and
@@ -837,14 +960,21 @@ wall-clock bodies, semantic zone/date failures mapped to 422, missing/conflict
 mapping, actor threading, the shared per-owner rate limit, fail-closed 503,
 hardening headers and the absence of request content in responses.
 
+`tests/unit/batch-messages-route.test.ts` covers the waiting-message read and
+the reorder/remove routes: owner auth for the read, no action-limit slot for the
+read, strict UUID/ordered-list/gap bodies, bounded JSON, actor threading, the
+shared per-owner action limit, fail-closed 503, 400/404/409/422 mapping,
+hardening headers and the absence of addresses or ids in errors.
+
 `tests/unit/batch-ui.test.ts` covers the composer-side pure helpers:
 comma/semicolon/newline recipient parsing with names, invalid fragments,
 case-insensitive dedupe counts, owner-default spacing and the custom-value
 fallback, the exact 30-message last-time math, seconds-free time and rate
 formatting, wall-clock request parts, the shift picker's next-message rounding
-and fallback, count/spacing/bounds validation, the attachment gate, the
-idempotency keep/release state and every safe error mapping (including
-`rate-limited` and `unavailable`).
+and fallback, non-mutating earlier/later message moves including boundary
+no-ops, count/spacing/bounds validation, the attachment gate, the idempotency
+keep/release state and every safe error mapping (including `rate-limited` and
+`unavailable`).
 
 `tests/app-visual/app.spec.ts` creates a batch end to end after saving a
 subject/body draft: it attaches a file, opens **Send as batch**, verifies the
@@ -861,8 +991,11 @@ The suite then opens `/scheduled/batches`, asserts the progress card and
 seconds-free summary, pauses and resumes the batch, and exercises the remainder
 controls end to end: it changes the spacing to two minutes and checks the stored
 interval and row gap, clicks **Move remaining** on the prefilled next minute,
-clicks **Send next now** and checks the head is due, then confirms **Cancel
-remaining**. It verifies the cancelled state in the UI and database, both rows
+clicks **Send next now** and checks the head is due, swaps the two waiting
+recipients with the accessible **Earlier** button and verifies the new database
+order, removes one message with **Close the gap** and verifies its private draft
+is deleted while the other remains, then confirms **Cancel remaining** for the
+last message. It verifies the cancelled state in the UI and database, both rows
 are `cancelled`, both private drafts are gone, and Drafts contains no batch
 copy. No provider is called.
 
