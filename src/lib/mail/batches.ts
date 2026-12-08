@@ -71,6 +71,17 @@ export interface BatchRemainderMessage {
   subject: string;
 }
 
+/** Editable content for one waiting batch message. */
+export interface BatchMessageContent {
+  id: string;
+  sendAtUtc: string;
+  recipient: { address: string; name: string | null } | null;
+  subject: string;
+  bodyHtml: string;
+  bodyText: string;
+  version: number;
+}
+
 export type BatchStateTone = "neutral" | "accent" | "success" | "warning" | "danger";
 
 export const BATCH_STATE_LABELS: Record<ScheduleBatchState, string> = {

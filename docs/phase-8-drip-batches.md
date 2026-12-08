@@ -50,6 +50,9 @@ Implemented:
 - `POST /api/mail/batches/[id]/reorder|remove`: complete-set reordering and
   single-message removal in one serialized transaction, with closed-gap
   (default) or kept-gap timing and private-draft deletion on remove.
+- `GET/PATCH /api/mail/batches/[id]/messages/[messageId]`: owner-only per-message
+  content editor; a versioned subject/body update locks the private draft and
+  queue row together, leaving recipient, alias, position and send time fixed.
 - Resume re-times the whole waiting remainder from the resume instant at the
   stored spacing, preserving order.
 - Per-owner rate limits on batch creation and every batch action, with a
@@ -57,13 +60,14 @@ Implemented:
 - Dispatcher claim/count queries exclude rows in paused or cancelled batches.
 - `/scheduled/batches` with progress, account label, seconds-free timing,
   pause/resume/cancel remaining, an **Edit remaining** dialog for spacing,
-  shifting, send-next, reordering and removing waiting messages, confirmations,
+  shifting, send-next, reordering, content editing and removing waiting messages,
+  confirmations,
   skeletons and empty/error states.
 
-Not implemented: editing one batch message's content, drag-reorder, calendar
-grouping, notifications, daily-quota confirmation, step-up above 50 emails,
-auto-pause after repeated in-batch failures, and copying attachments from the
-source draft. See **Deferred**.
+Not implemented: drag-reorder, calendar grouping, notifications,
+daily-quota confirmation, step-up above 50 emails, auto-pause after repeated
+in-batch failures, and copying attachments from the source draft. See
+**Deferred**.
 
 ## Schema
 
@@ -407,6 +411,29 @@ excluded. Address, display name and subject are returned; body HTML/text,
 Cc/Bcc, draft ids and provider values are not. A missing batch is `404`; a
 terminal batch is `409`. The read consumes no action rate-limit slot.
 
+`GET/PATCH /api/mail/batches/{id}/messages/{messageId}`
+
+The owner-only editor load returns only that waiting row's recipient, subject,
+body HTML/text, send instant and current draft `version`. It never returns the
+private draft id or Cc/Bcc. Only a still-`scheduled` row with its private draft
+can be loaded; claimed/terminal rows conflict and a row outside the batch is
+not-found.
+
+`PATCH` accepts `{ "subject", "bodyHtml", "bodyText", "version" }`. The body is
+strict, bounded to 4 MiB, and version must match both the draft and queue row.
+The subject rejects header control characters. A single transaction locks the
+batch, queue row and draft; it updates only the subject/body, increments the
+draft version and stores the same new version on the queue row. The recipient,
+account/alias, position, time zone, send instant, retry history and idempotency
+key do not change. A simultaneous autosave/version change or dispatcher claim
+returns `409` without overwriting content. This ensures the dispatcher uses the
+new content on the next claim while an already-claimed send remains immutable.
+
+Only the success response's version/counts cross back; errors never echo body or
+subject content. The operation uses the shared 30-per-minute owner action limit
+and writes one `mail.schedule.batch_message_edit` audit entry containing counts
+and `{ edited: 1 }` only.
+
 `POST /api/mail/batches/{id}/reorder`
 
 Body: `{ "messageIds": ["<uuid>", "..."] }`. The list must name every currently
@@ -559,9 +586,11 @@ section (five rows, with a show-all control).
    `GET /api/mail/batches/{id}/messages`, ordered as the dispatcher will send
    them. Each row shows a waiting ordinal, recipient, subject and seconds-free
    time. **Earlier**/**Later** swap adjacent rows locally; **Save order** posts
-   the complete ordered id list. **Remove** opens an inline confirmation with
-   **Close the gap (recommended)** or **Keep the gap**, then deletes the message
-   and its private draft. In-flight `sending` rows are not listed.
+   the complete ordered id list. **Edit content** opens a versioned editor for
+   the subject and body only. Rich/plain text can be switched, recipient,
+   account/alias and send time stay fixed. **Remove** opens an inline confirmation with **Close the gap (recommended)**
+   or **Keep the gap**, then deletes the message and its private draft. In-flight
+   `sending` rows are not listed.
 2. **Spacing.** A select of presets plus the current custom value and an
    **Update spacing** button. The button is disabled when the value has not
    changed. Copy explains that the next message keeps its time when still ahead
@@ -781,17 +810,18 @@ Every real batch insert appends one best-effort entry after the transaction
 commits. A replay or concurrent loser returns the original batch and does not
 write a second entry.
 
-| Action                          | Target type      | Target id | Metadata                                |
-| ------------------------------- | ---------------- | --------- | --------------------------------------- |
-| `mail.schedule.batch_create`    | `schedule_batch` | batch id  | `{ total, intervalSeconds, timeZone }`  |
-| `mail.schedule.batch_pause`     | `schedule_batch` | batch id  | `{ total, remaining }`                  |
-| `mail.schedule.batch_resume`    | `schedule_batch` | batch id  | `{ total, remaining }`                  |
-| `mail.schedule.batch_cancel`    | `schedule_batch` | batch id  | `{ total, cancelled, remaining }`       |
-| `mail.schedule.batch_spacing`   | `schedule_batch` | batch id  | `{ total, remaining, intervalSeconds }` |
-| `mail.schedule.batch_shift`     | `schedule_batch` | batch id  | `{ total, remaining, timeZone }`        |
-| `mail.schedule.batch_send_next` | `schedule_batch` | batch id  | `{ total, remaining }`                  |
-| `mail.schedule.batch_reorder`   | `schedule_batch` | batch id  | `{ total, remaining, moved }`           |
-| `mail.schedule.batch_remove`    | `schedule_batch` | batch id  | `{ total, remaining, removed, gap }`    |
+| Action                             | Target type      | Target id | Metadata                                |
+| ---------------------------------- | ---------------- | --------- | --------------------------------------- |
+| `mail.schedule.batch_create`       | `schedule_batch` | batch id  | `{ total, intervalSeconds, timeZone }`  |
+| `mail.schedule.batch_pause`        | `schedule_batch` | batch id  | `{ total, remaining }`                  |
+| `mail.schedule.batch_resume`       | `schedule_batch` | batch id  | `{ total, remaining }`                  |
+| `mail.schedule.batch_cancel`       | `schedule_batch` | batch id  | `{ total, cancelled, remaining }`       |
+| `mail.schedule.batch_spacing`      | `schedule_batch` | batch id  | `{ total, remaining, intervalSeconds }` |
+| `mail.schedule.batch_shift`        | `schedule_batch` | batch id  | `{ total, remaining, timeZone }`        |
+| `mail.schedule.batch_send_next`    | `schedule_batch` | batch id  | `{ total, remaining }`                  |
+| `mail.schedule.batch_reorder`      | `schedule_batch` | batch id  | `{ total, remaining, moved }`           |
+| `mail.schedule.batch_remove`       | `schedule_batch` | batch id  | `{ total, remaining, removed, gap }`    |
+| `mail.schedule.batch_message_edit` | `schedule_batch` | batch id  | `{ total, remaining, edited }`          |
 
 The actor is the authenticated owner id threaded from the route. Metadata
 contains no addresses, subjects, bodies, draft ids or provider text. Actions are
@@ -839,11 +869,10 @@ one of the ten active-batch slots forever.
 
 ## Deferred
 
-- **Per-message content editing.** Remove and reorder waiting messages, choose
-  whether a removed slot stays a gap or closes, and edit the whole remainder's
-  timing exist. There is no per-message subject/body editor, no drag-reorder
-  (the accessible Earlier/Later buttons are the reorder control) and no
-  per-message reschedule outside the batch. Sent messages remain immutable.
+- **Per-message editing scope.** The owner can change the subject/body of a
+  waiting message and reorder/remove waiting rows. There is no drag-reorder (the
+  accessible Earlier/Later buttons are the reorder control) or per-message
+  reschedule outside the batch. Sent and claimed messages remain immutable.
 - **Calendar grouping.** A batch still appears as individual rows in
   `/scheduled`; there is no one-block-per-batch calendar entry or timeline.
 - **Attachments.** Attachments on the source draft are not copied. Generated
@@ -950,9 +979,12 @@ depend on a request body.
   completes the batch; claimed, alien and malformed removals are rejected;
 - resume moves the waiting remainder to the resume instant at the stored
   spacing, preserves positions and leaves a sent row immutable;
-- spacing, shift, send-next, reorder and remove audit entries carry only counts,
-  interval/zone/order counts or the gap choice, and an audit failure does not
-  undo a committed change.
+- spacing, shift, send-next, reorder, remove and content-edit audit entries carry
+  only counts, interval/zone/order counts, the gap choice or `{ edited: 1 }`, and
+  an audit failure does not undo a committed change;
+- per-message content editing changes the private draft and queue version
+  atomically, leaves recipient/schedule/idempotency unchanged, and rejects stale
+  versions, unsafe subjects, claimed/terminal rows and oversized bodies;
 
 `tests/unit/batch-remainder-route.test.ts` covers the three remainder routes:
 same-origin, owner auth, malformed ids, bounded JSON, strict spacing and
@@ -965,6 +997,11 @@ the reorder/remove routes: owner auth for the read, no action-limit slot for the
 read, strict UUID/ordered-list/gap bodies, bounded JSON, actor threading, the
 shared per-owner action limit, fail-closed 503, 400/404/409/422 mapping,
 hardening headers and the absence of addresses or ids in errors.
+
+`tests/unit/batch-message-content-route.test.ts` covers the per-message editor
+load and save routes: owner auth, same-origin, strict versioned body, body bound,
+actor threading, shared action rate limit, fail-closed 503, stale conflict
+mapping, hardening headers and no content echoed on errors.
 
 `tests/unit/batch-ui.test.ts` covers the composer-side pure helpers:
 comma/semicolon/newline recipient parsing with names, invalid fragments,
@@ -991,11 +1028,12 @@ The suite then opens `/scheduled/batches`, asserts the progress card and
 seconds-free summary, pauses and resumes the batch, and exercises the remainder
 controls end to end: it changes the spacing to two minutes and checks the stored
 interval and row gap, clicks **Move remaining** on the prefilled next minute,
-clicks **Send next now** and checks the head is due, swaps the two waiting
-recipients with the accessible **Earlier** button and verifies the new database
-order, removes one message with **Close the gap** and verifies its private draft
-is deleted while the other remains, then confirms **Cancel remaining** for the
-last message. It verifies the cancelled state in the UI and database, both rows
+clicks **Send next now** and checks the head is due, edits Ada's subject and
+checks both the private draft and queue version, swaps the two waiting recipients
+with the accessible **Earlier** button and verifies the new database order,
+removes one message with **Close the gap** and verifies its private draft is
+deleted while the other remains, then confirms **Cancel remaining** for the last
+message. It verifies the cancelled state in the UI and database, both rows
 are `cancelled`, both private drafts are gone, and Drafts contains no batch
 copy. No provider is called.
 

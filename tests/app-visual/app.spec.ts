@@ -774,6 +774,45 @@ test("owner setup and authenticated screens", async ({ page }) => {
   await expect(waitingMessages.getByRole("listitem")).toHaveCount(2);
   await expect(waitingMessages).toContainText("ada.batch@example.com");
   await expect(waitingMessages).toContainText("grace@example.com");
+
+  // Edit one message's content. The private draft and the queue row's captured
+  // version move together; the recipient and schedule do not change.
+  const initialWaitingRows = await batchSql<
+    { id: string; to_addresses: { address: string; name: string | null }[] | null }[]
+  >`
+    SELECT s.id, d.to_addresses
+    FROM scheduled_emails s
+    JOIN drafts d ON d.id = s.draft_id
+    WHERE s.batch_id = ${batchId} AND s.state = 'scheduled'
+    ORDER BY s.batch_position
+  `;
+  const adaWaiting = initialWaitingRows.find(
+    (row) => row.to_addresses?.[0]?.address === "ada.batch@example.com",
+  );
+  if (!adaWaiting) throw new Error("Ada's waiting message is missing");
+
+  await messagesRemainderDialog
+    .getByRole("button", { name: "Edit content for ada.batch@example.com" })
+    .click();
+  await expect(messagesRemainderDialog.getByText("Edit message content")).toBeVisible();
+  await messagesRemainderDialog
+    .getByLabel("Subject", { exact: true })
+    .fill("Edited private subject");
+  await messagesRemainderDialog.getByRole("button", { name: "Plain text" }).click();
+  await expect(messagesRemainderDialog.getByLabel("Message body, plain text")).toBeVisible();
+  await messagesRemainderDialog.getByRole("button", { name: "Rich text" }).click();
+  await messagesRemainderDialog.getByRole("button", { name: "Save message" }).click();
+  await expect(page.getByRole("status").filter({ hasText: "Message updated" })).toBeVisible();
+  await expect(waitingMessages).toContainText("Edited private subject");
+
+  const [editedDraft] = await batchSql<{ subject: string; version: number }[]>`
+    SELECT d.subject, d.version
+    FROM drafts d
+    JOIN scheduled_emails s ON s.draft_id = d.id
+    WHERE s.id = ${adaWaiting.id}
+  `;
+  expect(editedDraft).toMatchObject({ subject: "Edited private subject", version: 2 });
+
   await messagesRemainderDialog
     .getByRole("button", { name: /Move Grace <grace@example.com> earlier/ })
     .click();

@@ -108,7 +108,8 @@ export type ScheduleBatchActionAuditAction =
   | "mail.schedule.batch_shift"
   | "mail.schedule.batch_send_next"
   | "mail.schedule.batch_reorder"
-  | "mail.schedule.batch_remove";
+  | "mail.schedule.batch_remove"
+  | "mail.schedule.batch_message_edit";
 
 export interface ScheduleBatchActionAuditInput {
   action: ScheduleBatchActionAuditAction;
@@ -129,6 +130,8 @@ export interface ScheduleBatchActionAuditInput {
   removed?: number;
   /** Present only for `batch_remove`; whether later instants closed the gap. */
   gap?: "close" | "keep";
+  /** Present only for `batch_message_edit`; the one edited waiting row. */
+  edited?: number;
 }
 
 /**
@@ -157,6 +160,7 @@ export async function appendScheduleBatchActionAudit(
       ...(input.moved === undefined ? {} : { moved: input.moved }),
       ...(input.removed === undefined ? {} : { removed: input.removed }),
       ...(input.gap === undefined ? {} : { gap: input.gap }),
+      ...(input.edited === undefined ? {} : { edited: input.edited }),
     },
   };
 
