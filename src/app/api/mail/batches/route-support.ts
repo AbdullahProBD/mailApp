@@ -4,9 +4,11 @@ import { z } from "zod";
 import { assertSameOrigin } from "@/lib/security/request-context";
 import type {
   BatchActionResult,
+  BatchMessageContentResult,
   BatchMessageMutationResult,
   BatchMessagesResult,
   BatchRemainderResult,
+  EditBatchMessageResult,
 } from "@/server/services/mail-send/batch-actions.service";
 import { getOwner } from "@/server/services/auth.service";
 import { consumeDistributedRateLimit } from "@/server/services/rate-limit.service";
@@ -76,15 +78,55 @@ export async function authorizeBatchRequest(request: Request): Promise<BatchRout
   return { ok: true, ownerId: authenticated.owner.id };
 }
 
-/** Reads and parses a JSON body with a hard text bound; never echoes it. */
+/**
+ * Reads and parses a JSON body with a hard streaming byte bound; never echoes
+ * it. Checking after `request.text()` would still buffer an attacker-controlled
+ * body before rejecting it, so this reader stops as soon as the cap is crossed.
+ */
 export async function readBatchJson(
   request: Request,
   maxBytes: number,
 ): Promise<{ ok: true; value: unknown } | { ok: false }> {
   const declared = Number(request.headers.get("content-length") ?? "0");
   if (Number.isFinite(declared) && declared > maxBytes) return { ok: false };
-  const text = await request.text();
-  if (Buffer.byteLength(text, "utf8") > maxBytes) return { ok: false };
+
+  const body = request.body;
+  if (body === null) return { ok: false };
+  const reader = body.getReader();
+
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (totalBytes <= maxBytes) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel();
+        return { ok: false };
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return { ok: false };
+  } finally {
+    reader.releaseLock();
+  }
+
+  const bytes = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return { ok: false };
+  }
+
   try {
     return { ok: true, value: JSON.parse(text) as unknown };
   } catch {
@@ -164,6 +206,42 @@ export function batchMessageMutationResponse(result: BatchMessageMutationResult)
       nextSendAtUtc: result.nextSendAtUtc?.toISOString() ?? null,
       lastSendAtUtc: result.lastSendAtUtc?.toISOString() ?? null,
       removedCount: result.removedCount,
+    },
+    { headers: BATCH_RESPONSE_HEADERS },
+  );
+}
+
+/** Content for the owner-only per-message editor. */
+export function batchMessageContentResponse(result: BatchMessageContentResult): NextResponse {
+  if (!result.ok) return batchError(result.error, result.status);
+  return NextResponse.json(
+    {
+      ok: true,
+      state: result.state,
+      totalCount: result.totalCount,
+      message: {
+        id: result.message.id,
+        sendAtUtc: result.message.sendAtUtc.toISOString(),
+        recipient: result.message.recipient,
+        subject: result.message.subject,
+        bodyHtml: result.message.bodyHtml,
+        bodyText: result.message.bodyText,
+        version: result.message.version,
+      },
+    },
+    { headers: BATCH_RESPONSE_HEADERS },
+  );
+}
+
+/** One edited message; only the new version and counts cross the boundary. */
+export function batchMessageEditResponse(result: EditBatchMessageResult): NextResponse {
+  if (!result.ok) return batchError(result.error, result.status);
+  return NextResponse.json(
+    {
+      ok: true,
+      state: result.state,
+      remainingCount: result.remainingCount,
+      version: result.version,
     },
     { headers: BATCH_RESPONSE_HEADERS },
   );

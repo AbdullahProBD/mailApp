@@ -37,6 +37,44 @@ export interface BatchRemainderMessage {
   subject: string;
 }
 
+/** The editable content of one waiting batch message. */
+export interface BatchRemainderMessageContent {
+  id: string;
+  sendAtUtc: Date;
+  recipient: { address: string; name: string | null } | null;
+  subject: string;
+  bodyHtml: string;
+  bodyText: string;
+  /** Draft version the editor must send back to save. */
+  version: number;
+}
+
+export type BatchMessageContentOutcome =
+  | {
+      outcome: "found";
+      state: ScheduleBatchState;
+      totalCount: number;
+      message: BatchRemainderMessageContent;
+    }
+  | BatchRemainderFailure;
+
+export interface UpdateBatchMessageContentRecord {
+  subject: string;
+  bodyHtml: string;
+  bodyText: string;
+  version: number;
+}
+
+export type EditBatchMessageOutcome =
+  | {
+      outcome: "updated";
+      state: ScheduleBatchState;
+      totalCount: number;
+      remainingCount: number;
+      version: number;
+    }
+  | BatchRemainderFailure;
+
 export interface BatchMessageMutationTiming {
   state: ScheduleBatchState;
   totalCount: number;
@@ -319,6 +357,138 @@ async function retimeLockedRemainder(
  * limited to the waiting rows and to the recipient and subject the owner needs
  * to identify a message; bodies, Cc/Bcc, draft ids and provider values stay out.
  */
+export async function getScheduleBatchMessageContent(
+  batchId: string,
+  messageId: string,
+  db: DbExecutor = getDb(),
+): Promise<BatchMessageContentOutcome> {
+  const batches = await db
+    .select({ state: scheduleBatches.state, totalCount: scheduleBatches.totalCount })
+    .from(scheduleBatches)
+    .where(eq(scheduleBatches.id, batchId))
+    .limit(1);
+  const batch = batches[0];
+  if (!batch) return { outcome: "not-found" };
+  if (!isActiveState(batch.state)) return conflict(batch.state);
+
+  const rows = await db
+    .select({
+      id: scheduledEmails.id,
+      state: scheduledEmails.state,
+      draftId: scheduledEmails.draftId,
+      sendAtUtc: scheduledEmails.sendAtUtc,
+      version: drafts.version,
+      toAddresses: drafts.toAddresses,
+      subject: drafts.subject,
+      bodyHtml: drafts.bodyHtml,
+      bodyText: drafts.bodyText,
+    })
+    .from(scheduledEmails)
+    .leftJoin(drafts, eq(drafts.id, scheduledEmails.draftId))
+    .where(and(eq(scheduledEmails.id, messageId), eq(scheduledEmails.batchId, batchId)))
+    .limit(1);
+  const row = rows[0];
+  if (!row) return { outcome: "not-found" };
+  if (row.state !== "scheduled" || row.draftId === null || row.version === null) {
+    return conflict(batch.state);
+  }
+
+  const parsed = recipientListSchema.safeParse(row.toAddresses);
+  const recipient = parsed.success ? parsed.data[0] : undefined;
+  return {
+    outcome: "found",
+    state: batch.state as ScheduleBatchState,
+    totalCount: batch.totalCount,
+    message: {
+      id: row.id,
+      sendAtUtc: row.sendAtUtc,
+      recipient: recipient ? { address: recipient.address, name: recipient.name } : null,
+      subject: row.subject ?? "",
+      bodyHtml: row.bodyHtml ?? "",
+      bodyText: row.bodyText ?? "",
+      version: row.version,
+    },
+  };
+}
+
+/**
+ * Updates only the content of one waiting batch message. The scheduled row and
+ * private draft are locked in one transaction; the draft version predicate and
+ * current queue state make a concurrent autosave or dispatcher claim a stable
+ * conflict. Recipient, alias, timing, position and idempotency key are intact.
+ */
+export async function updateScheduleBatchMessageContent(
+  batchId: string,
+  messageId: string,
+  input: UpdateBatchMessageContentRecord,
+  now: Date,
+  db: DbExecutor = getDb(),
+): Promise<EditBatchMessageOutcome> {
+  return withTransaction(db, async (transaction) => {
+    const locked = await lockBatch(batchId, transaction);
+    if (!locked.ok) return locked.failure;
+
+    const rows = await transaction
+      .select({
+        id: scheduledEmails.id,
+        state: scheduledEmails.state,
+        draftId: scheduledEmails.draftId,
+        draftVersion: scheduledEmails.draftVersion,
+        sendAtUtc: scheduledEmails.sendAtUtc,
+        version: drafts.version,
+        accountId: drafts.accountId,
+      })
+      .from(scheduledEmails)
+      .leftJoin(drafts, eq(drafts.id, scheduledEmails.draftId))
+      .where(and(eq(scheduledEmails.id, messageId), eq(scheduledEmails.batchId, batchId)))
+      .limit(1)
+      .for("update", { of: scheduledEmails });
+    const row = rows[0];
+    if (!row) return { outcome: "not-found" };
+    if (
+      row.state !== "scheduled" ||
+      row.draftId === null ||
+      row.version === null ||
+      row.draftVersion === null ||
+      row.accountId === null
+    ) {
+      return conflict(locked.batch.state);
+    }
+    if (row.version !== input.version || row.draftVersion !== input.version) {
+      return conflict(locked.batch.state);
+    }
+
+    const updatedDraft = await transaction
+      .update(drafts)
+      .set({
+        subject: input.subject,
+        bodyHtml: input.bodyHtml,
+        bodyText: input.bodyText,
+        version: input.version + 1,
+        updatedAt: now,
+      })
+      .where(and(eq(drafts.id, row.draftId), eq(drafts.version, input.version)))
+      .returning({ version: drafts.version });
+    const nextDraft = updatedDraft[0];
+    if (!nextDraft) return conflict(locked.batch.state);
+
+    const updatedQueue = await transaction
+      .update(scheduledEmails)
+      .set({ draftVersion: nextDraft.version, updatedAt: now })
+      .where(and(eq(scheduledEmails.id, messageId), eq(scheduledEmails.state, "scheduled")))
+      .returning({ id: scheduledEmails.id });
+    if (updatedQueue.length !== 1) return conflict(locked.batch.state);
+
+    return {
+      outcome: "updated",
+      state: locked.batch.state as ScheduleBatchState,
+      totalCount: locked.batch.totalCount,
+      remainingCount: await countDeliveryRows(transaction, batchId),
+      version: nextDraft.version,
+    };
+  });
+}
+
 export async function listScheduleBatchMessages(
   batchId: string,
   db: DbExecutor = getDb(),

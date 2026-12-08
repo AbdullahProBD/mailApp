@@ -8,11 +8,13 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { DateTimePicker } from "@/components/ui/datetime-picker";
 import { Dialog } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
 import { Progress } from "@/components/ui/progress";
 import { Radio } from "@/components/ui/radio";
 import { Select } from "@/components/ui/select";
 import { EmptyState, ErrorState } from "@/components/ui/states";
 import { useToast } from "@/components/ui/toast";
+import { ComposeEditor, type ComposeEditorHandle } from "@/features/compose/compose-editor";
 import { BatchListSkeleton } from "@/components/skeletons";
 import { formatDateTime } from "@/lib/datetime/format";
 import { dateKeyInZone, type DateTimeValue } from "@/lib/datetime/timezone";
@@ -30,10 +32,17 @@ import {
   batchProgressPercent,
   batchSpacingLabel,
   isActiveScheduleBatchState,
+  type BatchMessageContent,
   type BatchProgressItem,
   type BatchRemainderMessage,
   type ScheduleBatchState,
 } from "@/lib/mail/batches";
+import {
+  MAX_DRAFT_BODY_CHARS,
+  MAX_DRAFT_SUBJECT_CHARS,
+  hasHeaderControlChars,
+  plainTextToHtml,
+} from "@/lib/mail/compose";
 import { MAX_SCHEDULE_AHEAD_MS, scheduleBoundsError } from "@/lib/mail/schedule";
 
 interface BatchListProps {
@@ -67,6 +76,13 @@ interface MessagesPayload extends ActionPayload {
   totalCount?: number;
   intervalSeconds?: number;
   messages?: BatchRemainderMessage[];
+}
+
+interface MessageContentPayload extends ActionPayload {
+  totalCount?: number;
+  message?: BatchMessageContent;
+  version?: number;
+  remainingCount?: number;
 }
 
 type BatchAction = "pause" | "resume" | "cancel";
@@ -120,6 +136,40 @@ async function fetchBatchMessages(
     headers: { accept: "application/json" },
   });
   const payload = (await response.json().catch(() => null)) as MessagesPayload | null;
+  return { status: response.status, payload };
+}
+
+async function fetchBatchMessageContent(
+  id: string,
+  messageId: string,
+): Promise<{ status: number; payload: MessageContentPayload | null }> {
+  const response = await fetch(
+    `/api/mail/batches/${encodeURIComponent(id)}/messages/${encodeURIComponent(messageId)}`,
+    {
+      method: "GET",
+      cache: "no-store",
+      headers: { accept: "application/json" },
+    },
+  );
+  const payload = (await response.json().catch(() => null)) as MessageContentPayload | null;
+  return { status: response.status, payload };
+}
+
+async function saveBatchMessageContent(
+  id: string,
+  messageId: string,
+  body: { subject: string; bodyHtml: string; bodyText: string; version: number },
+): Promise<{ status: number; payload: MessageContentPayload | null }> {
+  const response = await fetch(
+    `/api/mail/batches/${encodeURIComponent(id)}/messages/${encodeURIComponent(messageId)}`,
+    {
+      method: "PATCH",
+      cache: "no-store",
+      headers: { accept: "application/json", "content-type": "application/json" },
+      body: JSON.stringify(body),
+    },
+  );
+  const payload = (await response.json().catch(() => null)) as MessageContentPayload | null;
   return { status: response.status, payload };
 }
 
@@ -210,9 +260,22 @@ export function BatchList({ initialItems, timeZone, hourCycle, locale }: BatchLi
   const [messageBusy, setMessageBusy] = useState<MessageAction | null>(null);
   const [removeTarget, setRemoveTarget] = useState<BatchRemainderMessage | null>(null);
   const [removeGap, setRemoveGap] = useState<"close" | "keep">("close");
+  const [contentTarget, setContentTarget] = useState<BatchRemainderMessage | null>(null);
+  const [content, setContent] = useState<BatchMessageContent | null>(null);
+  const [contentLoading, setContentLoading] = useState(false);
+  const [contentError, setContentError] = useState<string | null>(null);
+  const [contentSubject, setContentSubject] = useState("");
+  const [contentHtml, setContentHtml] = useState("");
+  const [contentText, setContentText] = useState("");
+  const [contentPlainMode, setContentPlainMode] = useState(false);
+  const [contentVersion, setContentVersion] = useState(1);
+  const [contentBusy, setContentBusy] = useState(false);
   const messageRequest = useRef(0);
+  const contentRequest = useRef(0);
+  const editorRef = useRef<ComposeEditorHandle>(null);
   const spacingId = useId();
-  const dialogBusy = remainderBusy !== null || messageBusy !== null;
+  const subjectId = useId();
+  const dialogBusy = remainderBusy !== null || messageBusy !== null || contentBusy;
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -232,10 +295,16 @@ export function BatchList({ initialItems, timeZone, hourCycle, locale }: BatchLi
   }
 
   function clearMessageState(): void {
+    contentRequest.current += 1;
     setMessages([]);
     setMessageOrder([]);
     setMessagesError(null);
     setRemoveTarget(null);
+    setContentTarget(null);
+    setContent(null);
+    setContentLoading(false);
+    setContentError(null);
+    setContentBusy(false);
   }
 
   function openEdit(batch: BatchProgressItem): void {
@@ -534,6 +603,138 @@ export function BatchList({ initialItems, timeZone, hourCycle, locale }: BatchLi
       setEditError("Could not reach the server. Check your connection and try again.");
     } finally {
       setMessageBusy(null);
+    }
+  }
+
+  function closeContentEditor(): void {
+    if (contentBusy) return;
+    contentRequest.current += 1;
+    setContentTarget(null);
+    setContent(null);
+    setContentError(null);
+  }
+
+  async function openContentEditor(message: BatchRemainderMessage): Promise<void> {
+    const batch = editTarget;
+    if (!batch || dialogBusy) return;
+    const requestId = ++contentRequest.current;
+    setContentTarget(message);
+    setContent(null);
+    setContentLoading(true);
+    setContentError(null);
+    setContentSubject("");
+    setContentHtml("");
+    setContentText("");
+    setContentPlainMode(false);
+
+    try {
+      const { status, payload } = await fetchBatchMessageContent(batch.id, message.id);
+      if (requestId !== contentRequest.current) return;
+      if (status === 200 && payload?.ok && payload.message) {
+        setContent(payload.message);
+        setContentSubject(payload.message.subject);
+        setContentHtml(payload.message.bodyHtml);
+        setContentText(payload.message.bodyText);
+        setContentPlainMode(
+          payload.message.bodyHtml.trim() === "" && payload.message.bodyText !== "",
+        );
+        setContentVersion(payload.message.version);
+        return;
+      }
+      if (status === 404 || status === 409) {
+        setContentTarget(null);
+        toast({
+          tone: "danger",
+          title: "That message is no longer editable",
+          description: "It may have been claimed or removed. The list has been refreshed.",
+        });
+        await loadMessages(batch.id);
+        return;
+      }
+      if (status === 401) {
+        setContentError("Your session expired. Reload the page and try again.");
+        return;
+      }
+      if (status === 429) {
+        setContentError("Too many batch changes in a row. Wait a minute and try again.");
+        return;
+      }
+      if (status === 503) {
+        setContentError("Batch changes are temporarily unavailable. Try again shortly.");
+        return;
+      }
+      setContentError("Could not load that message. Try again.");
+    } catch {
+      if (requestId === contentRequest.current) {
+        setContentError("Could not reach the server. Check your connection and try again.");
+      }
+    } finally {
+      if (requestId === contentRequest.current) setContentLoading(false);
+    }
+  }
+
+  async function saveContentEditor(): Promise<void> {
+    const batch = editTarget;
+    const target = contentTarget;
+    const loaded = content;
+    if (!batch || !target || !loaded || contentBusy) return;
+
+    const subject = contentSubject.trim();
+    if (subject.length > MAX_DRAFT_SUBJECT_CHARS || hasHeaderControlChars(subject)) {
+      setContentError(
+        "Enter a subject without header control characters and within the subject limit.",
+      );
+      return;
+    }
+    if (contentHtml.length > MAX_DRAFT_BODY_CHARS || contentText.length > MAX_DRAFT_BODY_CHARS) {
+      setContentError("The message body is too long. Shorten it and try again.");
+      return;
+    }
+
+    setContentBusy(true);
+    setContentError(null);
+    try {
+      const { status, payload } = await saveBatchMessageContent(batch.id, target.id, {
+        subject,
+        bodyHtml: contentHtml,
+        bodyText: contentText,
+        version: contentVersion,
+      });
+      if (status === 200 && payload?.ok && typeof payload.version === "number") {
+        toast({
+          tone: "success",
+          title: "Message updated",
+          description: "The waiting message content was saved.",
+        });
+        setContentTarget(null);
+        setContent(null);
+        setContentError(null);
+        await loadMessages(batch.id);
+        return;
+      }
+      if (status === 404 || status === 409) {
+        setContentError(
+          "This message changed or was claimed by the dispatcher. Reload it before editing again.",
+        );
+        return;
+      }
+      if (status === 401) {
+        setContentError("Your session expired. Reload the page and try again.");
+        return;
+      }
+      if (status === 429) {
+        setContentError("Too many batch changes in a row. Wait a minute and try again.");
+        return;
+      }
+      if (status === 503) {
+        setContentError("Batch changes are temporarily unavailable. Try again shortly.");
+        return;
+      }
+      setContentError("Could not save the message. Check the content and try again.");
+    } catch {
+      setContentError("Could not reach the server. Check your connection and try again.");
+    } finally {
+      setContentBusy(false);
     }
   }
 
@@ -842,6 +1043,7 @@ export function BatchList({ initialItems, timeZone, hourCycle, locale }: BatchLi
     .filter((message): message is BatchRemainderMessage => message !== undefined);
   const orderDirty =
     orderedMessages.length > 0 && messageOrder.some((id, index) => messages[index]?.id !== id);
+  const setupLocked = dialogBusy || contentTarget !== null || removeTarget !== null;
 
   return (
     <>
@@ -925,8 +1127,8 @@ export function BatchList({ initialItems, timeZone, hourCycle, locale }: BatchLi
                 Waiting messages
               </h3>
               <p className="mt-1 text-xs leading-5 text-muted-foreground">
-                Reorder or remove only messages the dispatcher has not claimed. Saving a new order
-                recomputes the times from the first waiting message at the current spacing.
+                Reorder, edit or remove only messages the dispatcher has not claimed. Saving a new
+                order recomputes the times from the first waiting message at the current spacing.
               </p>
 
               {messagesLoading ? (
@@ -991,7 +1193,7 @@ export function BatchList({ initialItems, timeZone, hourCycle, locale }: BatchLi
                               <Button
                                 size="sm"
                                 variant="ghost"
-                                disabled={dialogBusy || index === 0}
+                                disabled={setupLocked || index === 0}
                                 aria-label={`Move ${recipient} earlier`}
                                 onClick={() => {
                                   setMessageOrder((current) =>
@@ -1005,7 +1207,7 @@ export function BatchList({ initialItems, timeZone, hourCycle, locale }: BatchLi
                               <Button
                                 size="sm"
                                 variant="ghost"
-                                disabled={dialogBusy || index === orderedMessages.length - 1}
+                                disabled={setupLocked || index === orderedMessages.length - 1}
                                 aria-label={`Move ${recipient} later`}
                                 onClick={() => {
                                   setMessageOrder((current) => moveBatchMessage(current, index, 1));
@@ -1017,7 +1219,18 @@ export function BatchList({ initialItems, timeZone, hourCycle, locale }: BatchLi
                               <Button
                                 size="sm"
                                 variant="ghost"
-                                disabled={dialogBusy}
+                                disabled={setupLocked || orderDirty}
+                                aria-label={`Edit content for ${recipient}`}
+                                onClick={() => {
+                                  void openContentEditor(message);
+                                }}
+                              >
+                                Edit content
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                disabled={setupLocked || orderDirty}
                                 aria-label={`Remove ${recipient}`}
                                 onClick={() => {
                                   setRemoveTarget(message);
@@ -1039,7 +1252,7 @@ export function BatchList({ initialItems, timeZone, hourCycle, locale }: BatchLi
                       <Button
                         size="sm"
                         variant="ghost"
-                        disabled={dialogBusy}
+                        disabled={setupLocked}
                         onClick={() => {
                           setMessageOrder(messages.map((message) => message.id));
                         }}
@@ -1050,7 +1263,7 @@ export function BatchList({ initialItems, timeZone, hourCycle, locale }: BatchLi
                         size="sm"
                         variant="secondary"
                         loading={messageBusy === "reorder"}
-                        disabled={dialogBusy}
+                        disabled={setupLocked}
                         onClick={() => {
                           void runReorder();
                         }}
@@ -1061,6 +1274,134 @@ export function BatchList({ initialItems, timeZone, hourCycle, locale }: BatchLi
                   ) : null}
                 </>
               )}
+
+              {contentTarget ? (
+                <div className="mt-4 rounded-lg border border-border bg-surface-2 p-3">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold text-foreground">Edit message content</p>
+                      <p className="mt-0.5 truncate text-xs text-muted-foreground" dir="auto">
+                        {messageRecipientLabel(contentTarget)}
+                      </p>
+                      <p className="mt-0.5 text-xs text-muted-foreground">
+                        Recipient, account and send time stay fixed. Only this message changes.
+                      </p>
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={contentBusy}
+                      onClick={closeContentEditor}
+                    >
+                      Back
+                    </Button>
+                  </div>
+
+                  {contentLoading ? (
+                    <p role="status" className="mt-3 text-sm text-muted-foreground">
+                      Loading message…
+                    </p>
+                  ) : content ? (
+                    <div className="mt-3">
+                      <label htmlFor={subjectId} className="text-xs font-medium text-foreground">
+                        Subject
+                      </label>
+                      <Input
+                        id={subjectId}
+                        className="mt-1"
+                        value={contentSubject}
+                        maxLength={MAX_DRAFT_SUBJECT_CHARS}
+                        disabled={contentBusy}
+                        onChange={(event) => {
+                          setContentSubject(event.target.value);
+                          setContentError(null);
+                        }}
+                      />
+                      <div className="mt-3 flex items-center justify-between gap-3">
+                        <p className="text-xs font-medium text-foreground">Body</p>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          disabled={contentBusy}
+                          aria-pressed={contentPlainMode}
+                          onClick={() => {
+                            if (!contentPlainMode) {
+                              const text = editorRef.current?.getText() ?? contentText;
+                              setContentText(text);
+                              setContentPlainMode(true);
+                              return;
+                            }
+                            const html = plainTextToHtml(contentText);
+                            setContentHtml(html);
+                            editorRef.current?.setHtml(html);
+                            setContentPlainMode(false);
+                          }}
+                        >
+                          {contentPlainMode ? "Rich text" : "Plain text"}
+                        </Button>
+                      </div>
+                      <div className="mt-1 h-64 overflow-hidden rounded-md border border-border bg-surface">
+                        <ComposeEditor
+                          key={content.id}
+                          ref={editorRef}
+                          initialHtml={contentHtml}
+                          plainMode={contentPlainMode}
+                          plainText={contentText}
+                          onPlainTextChange={(text) => {
+                            setContentText(text);
+                            setContentHtml(plainTextToHtml(text));
+                          }}
+                          onChange={(html, text) => {
+                            setContentHtml(html);
+                            setContentText(text);
+                          }}
+                          className="h-full"
+                        />
+                      </div>
+                    </div>
+                  ) : null}
+
+                  {contentError ? (
+                    <p role="alert" className="mt-3 text-sm text-danger">
+                      {contentError}
+                    </p>
+                  ) : null}
+
+                  <div className="mt-3 flex flex-wrap justify-end gap-2">
+                    {!content && !contentLoading ? (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={contentBusy}
+                        onClick={() => {
+                          void openContentEditor(contentTarget);
+                        }}
+                      >
+                        Try again
+                      </Button>
+                    ) : null}
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      disabled={contentBusy}
+                      onClick={closeContentEditor}
+                    >
+                      Cancel
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      loading={contentBusy}
+                      disabled={contentBusy || content === null}
+                      onClick={() => {
+                        void saveContentEditor();
+                      }}
+                    >
+                      Save message
+                    </Button>
+                  </div>
+                </div>
+              ) : null}
 
               {removeTarget ? (
                 <div

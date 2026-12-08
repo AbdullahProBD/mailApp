@@ -4,19 +4,24 @@ import { getDb, type DbExecutor } from "@/lib/db/client";
 import {
   removeBatchMessageSchema,
   reorderBatchMessagesSchema,
+  updateBatchMessageContentSchema,
   updateBatchSpacingSchema,
 } from "@/lib/mail/batch";
+import { hasHeaderControlChars } from "@/lib/mail/compose";
 import type { ScheduleBatchState } from "@/lib/mail/batches";
 import { rescheduleScheduledEmailSchema, resolveScheduledSend } from "@/lib/mail/schedule";
 import {
   countBatchDeliveryRows,
+  getScheduleBatchMessageContent,
   listScheduleBatchMessages,
   removeScheduleBatchMessage,
   reorderScheduleBatchRemainder,
   resumeScheduleBatchWithRetime,
   retimeScheduleBatchRemainder,
   sendNextScheduleBatchMessage,
+  updateScheduleBatchMessageContent,
   type BatchRemainderMessage as BatchRemainderMessageRecord,
+  type BatchRemainderMessageContent,
 } from "@/server/repositories/schedule-batch-remainder.repository";
 import {
   cancelScheduleBatchRemaining,
@@ -216,6 +221,7 @@ interface RemainderAuditExtra {
   moved?: number;
   removed?: number;
   gap?: "close" | "keep";
+  edited?: number;
 }
 
 async function auditRemainder(
@@ -369,6 +375,24 @@ export type BatchMessageMutationResult =
     }
   | RemainderFailureResult;
 
+export type BatchMessageContentResult =
+  | {
+      ok: true;
+      state: ScheduleBatchState;
+      totalCount: number;
+      message: BatchRemainderMessageContent;
+    }
+  | RemainderFailureResult;
+
+export type EditBatchMessageResult =
+  | {
+      ok: true;
+      state: ScheduleBatchState;
+      remainingCount: number;
+      version: number;
+    }
+  | RemainderFailureResult;
+
 /**
  * Lists the waiting messages for the owner-only reorder/remove editor.
  *
@@ -483,6 +507,71 @@ export async function removeDripBatchMessage(
     nextSendAtUtc: outcome.nextSendAtUtc,
     lastSendAtUtc: outcome.lastSendAtUtc,
     removedCount: outcome.removedCount,
+  };
+}
+
+/**
+ * Loads the editable content of one waiting message.
+ *
+ * Only the owner and only a `scheduled` row with a private draft can be edited.
+ * The response carries the draft version so the save is optimistic and a
+ * concurrent change cannot silently overwrite newer content.
+ */
+export async function getDripBatchMessageContent(
+  batchId: string,
+  messageId: string,
+  options: BatchActionOptions = {},
+): Promise<BatchMessageContentResult> {
+  const db = options.db ?? getDb();
+  const outcome = await getScheduleBatchMessageContent(batchId, messageId, db);
+  if (outcome.outcome === "not-found") return remainderFailure("not-found");
+  if (outcome.outcome === "conflict") return remainderFailure("conflict");
+  return {
+    ok: true,
+    state: outcome.state,
+    totalCount: outcome.totalCount,
+    message: outcome.message,
+  };
+}
+
+/**
+ * Updates the subject and body of one waiting message.
+ *
+ * The private draft and the queue row are locked and bumped in one transaction,
+ * so the dispatcher always sees the version that belongs to the new content.
+ * Recipient, alias, timing, position and idempotency key never change. A
+ * version mismatch or a dispatcher claim is a stable conflict.
+ */
+export async function updateDripBatchMessageContent(
+  batchId: string,
+  messageId: string,
+  input: unknown,
+  options: BatchActionOptions = {},
+): Promise<EditBatchMessageResult> {
+  const parsed = updateBatchMessageContentSchema.safeParse(input);
+  if (!parsed.success) return remainderFailure("invalid");
+  if (hasHeaderControlChars(parsed.data.subject)) return remainderFailure("invalid");
+
+  const now = options.now ?? new Date();
+  const db = options.db ?? getDb();
+  const outcome = await updateScheduleBatchMessageContent(batchId, messageId, parsed.data, now, db);
+  if (outcome.outcome === "not-found") return remainderFailure("not-found");
+  if (outcome.outcome === "conflict") return remainderFailure("conflict");
+
+  await auditRemainder(
+    "mail.schedule.batch_message_edit",
+    batchId,
+    { total: outcome.totalCount, remaining: outcome.remainingCount },
+    { edited: 1 },
+    options,
+    db,
+  );
+
+  return {
+    ok: true,
+    state: outcome.state,
+    remainingCount: outcome.remainingCount,
+    version: outcome.version,
   };
 }
 

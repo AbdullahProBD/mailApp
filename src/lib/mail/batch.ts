@@ -1,6 +1,10 @@
 import { z } from "zod";
 
-import { MAX_RECIPIENT_NAME_CHARS } from "@/lib/mail/compose";
+import {
+  MAX_DRAFT_BODY_CHARS,
+  MAX_DRAFT_SUBJECT_CHARS,
+  MAX_RECIPIENT_NAME_CHARS,
+} from "@/lib/mail/compose";
 import { LOCAL_DATE_PATTERN, LOCAL_TIME_PATTERN } from "@/lib/mail/schedule";
 
 /**
@@ -75,9 +79,26 @@ export const removeBatchMessageSchema = z
   })
   .strict();
 
+/**
+ * Strict body accepted by `POST /api/mail/batches/[id]/messages/{messageId}`.
+ *
+ * Only the content changes; the recipient, account and queue placement stay
+ * fixed. `version` is the draft version the editor loaded, so a concurrent
+ * change is a stable conflict instead of an overwrite.
+ */
+export const updateBatchMessageContentSchema = z
+  .object({
+    subject: z.string().max(MAX_DRAFT_SUBJECT_CHARS),
+    bodyHtml: z.string().max(MAX_DRAFT_BODY_CHARS),
+    bodyText: z.string().max(MAX_DRAFT_BODY_CHARS),
+    version: z.int().min(1),
+  })
+  .strict();
+
 export type UpdateBatchSpacingInput = z.input<typeof updateBatchSpacingSchema>;
 export type ReorderBatchMessagesInput = z.infer<typeof reorderBatchMessagesSchema>;
 export type RemoveBatchMessageInput = z.input<typeof removeBatchMessageSchema>;
+export type UpdateBatchMessageContentInput = z.input<typeof updateBatchMessageContentSchema>;
 
 export type CreateDripBatchInput = z.input<typeof createDripBatchSchema>;
 export type CreateDripBatchRequest = z.infer<typeof createDripBatchSchema>;

@@ -276,6 +276,7 @@ describe("POST /api/mail/batches/[id]/reorder", () => {
     ["an empty list", { body: { messageIds: [] } }],
     ["a non-UUID id", { body: { messageIds: ["not-a-uuid"] } }],
     ["an unknown field", { body: { messageIds: [MESSAGE_A], extra: true } }],
+    ["invalid UTF-8", { rawBody: String.fromCharCode(0xff) }],
   ])("rejects %s with a stable 400", async (_label, options) => {
     const response = await reorder(
       request(`/api/mail/batches/${BATCH_ID}/reorder`, options),

@@ -23,6 +23,7 @@ import {
 } from "@/server/repositories/schedule-batches.repository";
 import {
   changeDripBatchSpacing,
+  getDripBatchMessageContent,
   listDripBatchMessages,
   pauseDripBatch,
   removeDripBatchMessage,
@@ -30,6 +31,7 @@ import {
   resumeDripBatch,
   sendNextDripBatchMessage,
   shiftDripBatchRemainder,
+  updateDripBatchMessageContent,
 } from "@/server/services/mail-send/batch-actions.service";
 import { createDripBatch } from "@/server/services/mail-send/batch.service";
 import { runScheduledSendTick } from "@/server/services/mail-send/scheduled-send.service";
@@ -583,9 +585,11 @@ describe("drip batch waiting messages", () => {
       "timeZone",
     ]);
     const serialized = JSON.stringify(result.messages);
-    expect(serialized).not.toContain("body");
-    expect(serialized).not.toContain("draft");
-    expect(serialized).not.toContain("cc");
+    expect(serialized).not.toContain("bodyHtml");
+    expect(serialized).not.toContain("bodyText");
+    expect(serialized).not.toContain("draftId");
+    expect(serialized).not.toContain("ccAddresses");
+    expect(serialized).not.toContain("bccAddresses");
   });
 
   it("refuses terminal batches and reports a missing batch", async () => {
@@ -952,6 +956,207 @@ describe("drip batch message audit", () => {
     const serialized = JSON.stringify(entries);
     expect(serialized).not.toContain("remainder-0@example.com");
     expect(serialized).not.toContain("Remainder template");
+  });
+});
+
+describe("drip batch message content", () => {
+  it("loads the private draft content and version for one waiting message", async () => {
+    const batchId = await createBatch(2);
+    const rows = await rowsFor(batchId);
+    const target = rows[0];
+    if (!target) throw new Error("Batch is empty");
+
+    const result = await getDripBatchMessageContent(batchId, target.id, { db: database.db });
+    expect(result).toMatchObject({ ok: true, state: "scheduled", totalCount: 2 });
+    if (!result.ok) throw new Error("Content load failed");
+    expect(result.message).toMatchObject({
+      id: target.id,
+      recipient: { address: "remainder-0@example.com", name: "Recipient 0" },
+      subject: "Remainder template",
+      bodyHtml: "<p>Remainder template</p>",
+      bodyText: "Remainder template",
+      version: 1,
+    });
+    expect(Object.keys(result.message).sort()).toEqual([
+      "bodyHtml",
+      "bodyText",
+      "id",
+      "recipient",
+      "sendAtUtc",
+      "subject",
+      "version",
+    ]);
+    expect(JSON.stringify(result.message)).not.toContain("draftId");
+  });
+
+  it("updates the draft and queue version atomically so the dispatcher sends the edit", async () => {
+    const batchId = await createBatch(1);
+    const rows = await rowsFor(batchId);
+    const target = rows[0];
+    if (!target) throw new Error("Batch is empty");
+    const originalDraftId = target.draftId;
+    const originalKey = target.idempotencyKey;
+    const originalSendAt = target.sendAtUtc.toISOString();
+
+    const result = await updateDripBatchMessageContent(
+      batchId,
+      target.id,
+      {
+        subject: "Edited subject",
+        bodyHtml: "<p>Edited body</p>",
+        bodyText: "Edited body",
+        version: 1,
+      },
+      { now: NOW, db: database.db, actor: "owner-audit" },
+    );
+    expect(result).toMatchObject({
+      ok: true,
+      state: "scheduled",
+      remainingCount: 1,
+      version: 2,
+    });
+
+    const [draft] = await database.db
+      .select({
+        subject: drafts.subject,
+        bodyHtml: drafts.bodyHtml,
+        bodyText: drafts.bodyText,
+        version: drafts.version,
+      })
+      .from(drafts)
+      .where(eq(drafts.id, originalDraftId ?? ""));
+    expect(draft).toMatchObject({
+      subject: "Edited subject",
+      bodyHtml: "<p>Edited body</p>",
+      bodyText: "Edited body",
+      version: 2,
+    });
+
+    const after = await rowsFor(batchId);
+    expect(after[0]).toMatchObject({
+      draftId: originalDraftId,
+      draftVersion: 2,
+      idempotencyKey: originalKey,
+      state: "scheduled",
+    });
+    expect(after[0]?.sendAtUtc.toISOString()).toBe(originalSendAt);
+
+    const entries = (await listAuditEntries(100, database.db)).filter(
+      (entry) => entry.targetId === batchId && entry.action === "mail.schedule.batch_message_edit",
+    );
+    expect(entries).toHaveLength(1);
+    expect(entries[0]?.metadata).toEqual({ total: 1, remaining: 1, edited: 1 });
+
+    let sentVersion: number | null = null;
+    const tick = await runScheduledSendTick({
+      now: BATCH_START,
+      limit: 1,
+      db: database.db,
+      sendDraftImpl: (_draftId, input) => {
+        sentVersion = input.version;
+        return Promise.resolve({ ok: true, messageId: "<edited@example.com>" });
+      },
+    });
+    expect(tick).toMatchObject({ sent: 1, attempted: 1 });
+    expect(sentVersion).toBe(2);
+  });
+
+  it("rejects stale versions, claimed or terminal rows and unsafe content", async () => {
+    const batchId = await createBatch(2);
+    const rows = await rowsFor(batchId);
+    const [target, other] = rows;
+    if (!target || !other) throw new Error("Batch rows are missing");
+    const draftId = target.draftId;
+    if (!draftId) throw new Error("Target row has no draft");
+
+    const good = {
+      subject: "Edited subject",
+      bodyHtml: "<p>Edited body</p>",
+      bodyText: "Edited body",
+      version: 1,
+    };
+
+    expect(
+      await updateDripBatchMessageContent(
+        batchId,
+        target.id,
+        { ...good, version: 9 },
+        { db: database.db },
+      ),
+    ).toMatchObject({ ok: false, error: "conflict", status: 409 });
+    expect(
+      await updateDripBatchMessageContent(
+        batchId,
+        target.id,
+        { ...good, subject: "Hello\nBcc: victim@example.com" },
+        { db: database.db },
+      ),
+    ).toMatchObject({ ok: false, error: "invalid", status: 422 });
+    expect(
+      await updateDripBatchMessageContent(
+        batchId,
+        target.id,
+        { ...good, to: "attacker@example.com" },
+        { db: database.db },
+      ),
+    ).toMatchObject({ ok: false, error: "invalid", status: 422 });
+    expect(
+      await updateDripBatchMessageContent(
+        batchId,
+        target.id,
+        { ...good, bodyText: "x".repeat(500_001) },
+        { db: database.db },
+      ),
+    ).toMatchObject({ ok: false, error: "invalid", status: 422 });
+    expect(
+      await updateDripBatchMessageContent(batchId, randomUUID(), good, { db: database.db }),
+    ).toMatchObject({ ok: false, error: "not-found", status: 404 });
+
+    await database.db
+      .update(scheduledEmails)
+      .set({ state: "sending" })
+      .where(eq(scheduledEmails.id, target.id));
+    expect(
+      await updateDripBatchMessageContent(batchId, target.id, good, { db: database.db }),
+    ).toMatchObject({ ok: false, error: "conflict", status: 409 });
+
+    await database.db
+      .update(scheduleBatches)
+      .set({ state: "completed" })
+      .where(eq(scheduleBatches.id, batchId));
+    expect(
+      await updateDripBatchMessageContent(batchId, other.id, good, { db: database.db }),
+    ).toMatchObject({ ok: false, error: "conflict", status: 409 });
+
+    const [draft] = await database.db
+      .select({ subject: drafts.subject, version: drafts.version })
+      .from(drafts)
+      .where(eq(drafts.id, draftId));
+    expect(draft).toMatchObject({ subject: "Remainder template", version: 1 });
+  });
+
+  it("keeps a committed edit when the audit writer fails", async () => {
+    const batchId = await createBatch(1);
+    const [target] = await rowsFor(batchId);
+    if (!target) throw new Error("Batch is empty");
+
+    const result = await updateDripBatchMessageContent(
+      batchId,
+      target.id,
+      {
+        subject: "Audit-safe",
+        bodyHtml: "<p>Audit-safe</p>",
+        bodyText: "Audit-safe",
+        version: 1,
+      },
+      {
+        db: database.db,
+        audit: () => Promise.reject(new Error("audit unavailable")),
+      },
+    );
+    expect(result).toMatchObject({ ok: true, version: 2 });
+    const [row] = await rowsFor(batchId);
+    expect(row?.draftVersion).toBe(2);
   });
 });
 
