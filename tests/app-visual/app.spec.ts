@@ -684,7 +684,11 @@ test("owner setup and authenticated screens", async ({ page }) => {
   await expect(page.locator("body")).not.toContainText(/\b\d{1,2}:\d{2}:\d{2}\b/);
   await expect(page).toHaveScreenshot("batches-list.png", {
     fullPage: true,
-    mask: [page.locator("[data-batch-time]"), page.locator("[data-batch-summary]")],
+    mask: [
+      page.locator("[data-batch-time]"),
+      page.locator("[data-batch-summary]"),
+      page.locator("[data-batch-next]"),
+    ],
   });
 
   await page.getByRole("button", { name: /Pause batch for/ }).click();
@@ -694,6 +698,69 @@ test("owner setup and authenticated screens", async ({ page }) => {
   await page.getByRole("button", { name: /Resume batch for/ }).click();
   await expect(page.getByRole("status").filter({ hasText: "Batch resumed" })).toBeVisible();
   await expect(activeBatches.getByText("Scheduled", { exact: true })).toBeVisible();
+
+  // Remainder controls: change the spacing, move the remainder to its
+  // prefilled next minute, and make the head due now. Each action is a real
+  // request; the list refreshes and every rendered clock stays seconds-free.
+  await page.getByRole("button", { name: /Edit the remaining messages for/ }).click();
+  const editRemainderDialog = page.getByRole("dialog", { name: "Edit remaining messages" });
+  await expect(editRemainderDialog).toBeVisible();
+  await expect(editRemainderDialog).toContainText("2 messages remain");
+  await expect(editRemainderDialog).toContainText("Next message");
+  await expect(editRemainderDialog).not.toContainText(/\b\d{1,2}:\d{2}:\d{2}\b/);
+  await editRemainderDialog
+    .getByRole("button", { name: /Spacing between remaining messages:/ })
+    .click();
+  await page.getByRole("option", { name: "2 minutes" }).click();
+  await editRemainderDialog.getByRole("button", { name: "Update spacing" }).click();
+  await expect(page.getByRole("status").filter({ hasText: "Spacing updated" })).toBeVisible();
+  await expect(activeBatches).toContainText("1 every 2 minutes");
+
+  const [spacedBatch] = await batchSql<{ interval_seconds: number }[]>`
+    SELECT interval_seconds FROM schedule_batches WHERE id = ${batchId}
+  `;
+  expect(spacedBatch?.interval_seconds).toBe(120);
+  const spacedRows = await batchSql<{ send_at_utc: Date }[]>`
+    SELECT send_at_utc FROM scheduled_emails
+    WHERE batch_id = ${batchId}
+    ORDER BY batch_position
+  `;
+  expect(spacedRows).toHaveLength(2);
+  const [spacedFirst, spacedSecond] = spacedRows;
+  if (!spacedFirst || !spacedSecond) throw new Error("Spaced batch rows are missing");
+  expect(spacedSecond.send_at_utc.getTime() - spacedFirst.send_at_utc.getTime()).toBe(120_000);
+
+  await page.getByRole("button", { name: /Edit the remaining messages for/ }).click();
+  const shiftRemainderDialog = page.getByRole("dialog", { name: "Edit remaining messages" });
+  await shiftRemainderDialog.getByRole("button", { name: "Move remaining" }).click();
+  await expect(
+    page.getByRole("status").filter({ hasText: "Remaining messages moved" }),
+  ).toBeVisible();
+
+  interface BatchHeadRow {
+    send_at_utc: Date;
+  }
+  const [shiftedHead] = await batchSql<BatchHeadRow[]>`
+    SELECT send_at_utc FROM scheduled_emails
+    WHERE batch_id = ${batchId}
+    ORDER BY batch_position
+    LIMIT 1
+  `;
+  expect(shiftedHead?.send_at_utc.getTime()).toBeGreaterThan(Date.now());
+
+  await page.getByRole("button", { name: /Edit the remaining messages for/ }).click();
+  const sendNextRemainderDialog = page.getByRole("dialog", { name: "Edit remaining messages" });
+  await sendNextRemainderDialog.getByRole("button", { name: "Send next now" }).click();
+  await expect(page.getByRole("status").filter({ hasText: "Next message queued" })).toBeVisible();
+
+  const [queuedHead] = await batchSql<BatchHeadRow[]>`
+    SELECT send_at_utc FROM scheduled_emails
+    WHERE batch_id = ${batchId}
+    ORDER BY batch_position
+    LIMIT 1
+  `;
+  expect(queuedHead?.send_at_utc.getTime()).toBeLessThanOrEqual(Date.now() + 5_000);
+  await expect(page.locator("body")).not.toContainText(/\b\d{1,2}:\d{2}:\d{2}\b/);
 
   await page.getByRole("button", { name: /Cancel remaining messages for/ }).click();
   const cancelBatchDialog = page.getByRole("dialog", { name: "Cancel remaining messages" });

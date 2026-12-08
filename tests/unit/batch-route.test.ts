@@ -25,6 +25,8 @@ interface BatchOptionsLike {
 
 const state = vi.hoisted(() => ({
   authenticated: true,
+  rateAllowed: true,
+  rateThrows: false,
   result: null as MockResult | null,
   calls: 0,
   lastInput: null as BatchLike | null,
@@ -36,6 +38,18 @@ vi.mock("@/server/services/auth.service", () => ({
     Promise.resolve(
       state.authenticated ? { owner: { id: "owner" }, session: { id: "session" } } : null,
     ),
+}));
+
+vi.mock("@/server/services/rate-limit.service", () => ({
+  consumeDistributedRateLimit: () => {
+    if (state.rateThrows) return Promise.reject(new Error("limiter unavailable"));
+    return Promise.resolve({
+      allowed: state.rateAllowed,
+      limit: 10,
+      remaining: state.rateAllowed ? 9 : 0,
+      resetAt: new Date("2026-03-10T10:01:00Z"),
+    });
+  },
 }));
 
 vi.mock("@/server/services/mail-send/batch.service", () => ({
@@ -95,6 +109,8 @@ function expectHardeningHeaders(response: Response): void {
 
 beforeEach(() => {
   state.authenticated = true;
+  state.rateAllowed = true;
+  state.rateThrows = false;
   state.result = {
     ok: true,
     batchId: "batch-id",
@@ -170,6 +186,24 @@ describe("batch creation route", () => {
     expect(response.status).toBe(403);
     expect(await response.json()).toEqual({ ok: false, error: "invalid" });
     expectHardeningHeaders(response);
+    expect(state.calls).toBe(0);
+  });
+
+  it("rate limits creation per owner and fails closed when the limiter is down", async () => {
+    state.rateAllowed = false;
+    const limited = await POST(request(BODY));
+    expect(limited.status).toBe(429);
+    expect(await limited.json()).toEqual({ ok: false, error: "rate-limited" });
+    expect(limited.headers.get("retry-after")).toBe("60");
+    expectHardeningHeaders(limited);
+    expect(state.calls).toBe(0);
+
+    state.rateAllowed = true;
+    state.rateThrows = true;
+    const unavailable = await POST(request(BODY));
+    expect(unavailable.status).toBe(503);
+    expect(await unavailable.json()).toEqual({ ok: false, error: "unavailable" });
+    expectHardeningHeaders(unavailable);
     expect(state.calls).toBe(0);
   });
 

@@ -101,7 +101,12 @@ export async function appendScheduleBatchAudit(
 }
 
 export type ScheduleBatchActionAuditAction =
-  "mail.schedule.batch_pause" | "mail.schedule.batch_resume" | "mail.schedule.batch_cancel";
+  | "mail.schedule.batch_pause"
+  | "mail.schedule.batch_resume"
+  | "mail.schedule.batch_cancel"
+  | "mail.schedule.batch_spacing"
+  | "mail.schedule.batch_shift"
+  | "mail.schedule.batch_send_next";
 
 export interface ScheduleBatchActionAuditInput {
   action: ScheduleBatchActionAuditAction;
@@ -112,13 +117,18 @@ export interface ScheduleBatchActionAuditInput {
   remaining: number;
   /** Present only for `batch_cancel`; the rows moved by this action. */
   cancelled?: number;
+  /** Present only for `batch_spacing`; the new spacing. */
+  intervalSeconds?: number;
+  /** Present only for `batch_shift`; the IANA zone the owner chose. */
+  timeZone?: string;
 }
 
 /**
- * Appends one pause/resume/cancel audit entry after the state change.
+ * Appends one batch-action audit entry after the state change.
  *
- * The metadata is deliberately limited to counts. A failed write logs the same
- * fixed event used by creation and never rolls back the committed transition.
+ * The metadata is deliberately limited to counts plus the new spacing or zone.
+ * A failed write logs the same fixed event used by creation and never rolls back
+ * the committed transition.
  */
 export async function appendScheduleBatchActionAudit(
   input: ScheduleBatchActionAuditInput,
@@ -134,6 +144,8 @@ export async function appendScheduleBatchActionAudit(
       total: input.total,
       remaining: input.remaining,
       ...(input.cancelled === undefined ? {} : { cancelled: input.cancelled }),
+      ...(input.intervalSeconds === undefined ? {} : { intervalSeconds: input.intervalSeconds }),
+      ...(input.timeZone === undefined ? {} : { timeZone: input.timeZone }),
     },
   };
 

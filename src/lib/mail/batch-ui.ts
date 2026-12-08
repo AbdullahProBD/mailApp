@@ -1,5 +1,6 @@
 import { formatTime } from "@/lib/datetime/format";
-import { dateKeyInZone, dateTimePartsInZone } from "@/lib/datetime/timezone";
+import { resolveDateTimePreset } from "@/lib/datetime/presets";
+import { dateKeyInZone, dateTimePartsInZone, type DateTimeValue } from "@/lib/datetime/timezone";
 import {
   MAX_BATCH_INTERVAL_SECONDS,
   MAX_BATCH_RECIPIENTS,
@@ -140,6 +141,36 @@ export function batchTimelineSummary(input: {
   return { total, firstAt, lastAt, firstTime, lastTime, rate, summary };
 }
 
+/**
+ * The initial value for the batch "shift remainder" picker.
+ *
+ * The picker works at minute precision, so a stored instant with seconds is
+ * rounded up to the next whole minute instead of silently moving the value
+ * backwards. A missing or already-past next instant falls back to "later today"
+ * in the owner's zone, or tomorrow morning when that preset is less than the
+ * one-minute lead away.
+ */
+export function initialBatchShiftValue(
+  nextSendAtUtc: string | null,
+  timeZone: string,
+  now: Date,
+): DateTimeValue {
+  const next = nextSendAtUtc ? new Date(nextSendAtUtc) : null;
+  if (next && !Number.isNaN(next.getTime())) {
+    const rounded = new Date(Math.ceil(next.getTime() / 60_000) * 60_000);
+    if (scheduleBoundsError(rounded, now) === null) {
+      return { instant: rounded, timeZone };
+    }
+  }
+
+  const laterToday = resolveDateTimePreset("later-today", timeZone, now);
+  const rounded = new Date(Math.ceil(laterToday.instant.getTime() / 60_000) * 60_000);
+  if (scheduleBoundsError(rounded, now) === null) {
+    return { instant: rounded, timeZone };
+  }
+  return resolveDateTimePreset("tomorrow-morning", timeZone, now);
+}
+
 export interface BatchWallClockParts {
   localDate: string;
   localTime: string;
@@ -205,6 +236,8 @@ export const BATCH_ERRORS: Record<string, string> = {
   "not-found": "This draft no longer exists.",
   "account-unavailable": "This account is no longer available for sending.",
   "send-paused": "Sending is paused. Resume it in Settings, then try again.",
+  "rate-limited": "Too many batches in a row. Wait a minute and try again.",
+  unavailable: "Batch creation is temporarily unavailable. Try again shortly.",
   unauthorized: "Your session expired. Reload the page and try again.",
 };
 
@@ -218,7 +251,9 @@ export function batchErrorMessage(code: string | null | undefined): string {
 /**
  * Failures that prove the server did not create a batch. A network error, a
  * timeout or an unexpected status may have created one, so the key must be
- * kept and reused to make the retry idempotent.
+ * kept and reused to make the retry idempotent. `rate-limited` and
+ * `unavailable` are also kept: the limiter runs before the idempotency replay
+ * check, so an earlier attempt with this key may already have committed.
  */
 export const DEFINITIVE_BATCH_ERRORS: ReadonlySet<string> = new Set([
   "invalid",

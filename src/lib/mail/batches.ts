@@ -49,6 +49,12 @@ export interface BatchProgressItem {
   cancelledCount: number;
   /** `scheduled` plus a row already claimed by a dispatcher (`sending`). */
   remainingCount: number;
+  /**
+   * Earliest not-yet-claimed instant, or null when no row is waiting. This is
+   * derived from the queue, not from the original batch start, so a shifted
+   * or re-spaced remainder is reported honestly.
+   */
+  nextSendAtUtc: string | null;
 }
 
 export type BatchStateTone = "neutral" | "accent" | "success" | "warning" | "danger";
