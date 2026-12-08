@@ -762,10 +762,66 @@ test("owner setup and authenticated screens", async ({ page }) => {
   expect(queuedHead?.send_at_utc.getTime()).toBeLessThanOrEqual(Date.now() + 5_000);
   await expect(page.locator("body")).not.toContainText(/\b\d{1,2}:\d{2}:\d{2}\b/);
 
+  // Per-message controls: swap the two waiting recipients, save the order,
+  // then remove one and close the gap. Each action is a real request and the
+  // dialog stays open with the refreshed remainder.
+  await page.getByRole("button", { name: /Edit the remaining messages for/ }).click();
+  const messagesRemainderDialog = page.getByRole("dialog", { name: "Edit remaining messages" });
+  await expect(messagesRemainderDialog).toContainText("Waiting messages");
+  const waitingMessages = messagesRemainderDialog.getByRole("list", {
+    name: "Waiting batch messages",
+  });
+  await expect(waitingMessages.getByRole("listitem")).toHaveCount(2);
+  await expect(waitingMessages).toContainText("ada.batch@example.com");
+  await expect(waitingMessages).toContainText("grace@example.com");
+  await messagesRemainderDialog
+    .getByRole("button", { name: /Move Grace <grace@example.com> earlier/ })
+    .click();
+  await messagesRemainderDialog.getByRole("button", { name: "Save order" }).click();
+  await expect(page.getByRole("status").filter({ hasText: "Order updated" })).toBeVisible();
+  await expect(waitingMessages.getByRole("listitem").first()).toContainText("grace@example.com");
+
+  interface BatchRecipientRow {
+    id: string;
+    state: string;
+    draft_id: string | null;
+    to_addresses: { address: string; name: string | null }[] | null;
+  }
+  const reorderedRows = await batchSql<BatchRecipientRow[]>`
+    SELECT s.id, s.state, s.draft_id, d.to_addresses
+    FROM scheduled_emails s
+    JOIN drafts d ON d.id = s.draft_id
+    WHERE s.batch_id = ${batchId} AND s.state = 'scheduled'
+    ORDER BY s.batch_position
+  `;
+  expect(reorderedRows.map((row) => row.to_addresses?.[0]?.address)).toEqual([
+    "grace@example.com",
+    "ada.batch@example.com",
+  ]);
+  const adaMessageId = reorderedRows[1]?.id;
+  if (!adaMessageId) throw new Error("Ada's waiting message is missing");
+
+  await messagesRemainderDialog
+    .getByRole("button", { name: "Remove ada.batch@example.com" })
+    .click();
+  await expect(messagesRemainderDialog.getByText("Remove this message?")).toBeVisible();
+  await messagesRemainderDialog.getByRole("radio", { name: /Close the gap/ }).check();
+  await messagesRemainderDialog.getByRole("button", { name: "Remove message" }).click();
+  await expect(page.getByRole("status").filter({ hasText: "Message removed" })).toBeVisible();
+  await expect(waitingMessages.getByRole("listitem")).toHaveCount(1);
+  await expect(waitingMessages).toContainText("grace@example.com");
+
+  const [removedAda] = await batchSql<{ state: string; draft_id: string | null }[]>`
+    SELECT state, draft_id FROM scheduled_emails WHERE id = ${adaMessageId}
+  `;
+  expect(removedAda?.state).toBe("cancelled");
+  expect(removedAda?.draft_id).toBeNull();
+  await messagesRemainderDialog.getByRole("button", { name: "Done" }).click();
+
   await page.getByRole("button", { name: /Cancel remaining messages for/ }).click();
   const cancelBatchDialog = page.getByRole("dialog", { name: "Cancel remaining messages" });
   await expect(cancelBatchDialog).toBeVisible();
-  await expect(cancelBatchDialog).toContainText("2 messages will be cancelled");
+  await expect(cancelBatchDialog).toContainText("1 message will be cancelled");
   await cancelBatchDialog.getByRole("button", { name: "Cancel remaining" }).click();
   await expect(page.getByRole("status").filter({ hasText: "Batch cancelled" })).toBeVisible();
 

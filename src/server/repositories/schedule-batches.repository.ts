@@ -320,20 +320,6 @@ export async function pauseScheduleBatch(
   return rows.length === 1;
 }
 
-/** Resumes only a paused batch. Stored row times are deliberately untouched. */
-export async function resumeScheduleBatch(
-  batchId: string,
-  now: Date = new Date(),
-  db: DbExecutor = getDb(),
-): Promise<boolean> {
-  const rows = await db
-    .update(scheduleBatches)
-    .set({ state: "scheduled", updatedAt: now })
-    .where(and(eq(scheduleBatches.id, batchId), eq(scheduleBatches.state, "paused")))
-    .returning({ id: scheduleBatches.id });
-  return rows.length === 1;
-}
-
 export type CancelScheduleBatchOutcome =
   | {
       outcome: "cancelled";

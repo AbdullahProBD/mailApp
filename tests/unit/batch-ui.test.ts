@@ -15,6 +15,7 @@ import {
   defaultBatchIntervalSeconds,
   formatBatchIntervalLabel,
   initialBatchShiftValue,
+  moveBatchMessage,
   parseBatchRecipientList,
   retainBatchKey,
   validateBatchIntent,
@@ -156,6 +157,17 @@ describe("batch timeline summary", () => {
     expect(initialBatchShiftValue("2027-04-01T12:00:00.000Z", "Asia/Karachi", now)).toEqual(
       fallback,
     );
+  });
+
+  it("moves one waiting message without mutating the current order", () => {
+    const order = ["a", "b", "c"];
+
+    expect(moveBatchMessage(order, 0, 1)).toEqual(["b", "a", "c"]);
+    expect(moveBatchMessage(order, 2, -1)).toEqual(["a", "c", "b"]);
+    expect(moveBatchMessage(order, 0, -1)).toEqual(order);
+    expect(moveBatchMessage(order, 2, 1)).toEqual(order);
+    expect(moveBatchMessage(order, 9, -1)).toEqual(order);
+    expect(order).toEqual(["a", "b", "c"]);
   });
 
   it("uses tomorrow morning when later today is inside the one-minute lead", () => {

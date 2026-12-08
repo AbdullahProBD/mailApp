@@ -1,20 +1,28 @@
 import "server-only";
 
 import { getDb, type DbExecutor } from "@/lib/db/client";
-import { updateBatchSpacingSchema } from "@/lib/mail/batch";
+import {
+  removeBatchMessageSchema,
+  reorderBatchMessagesSchema,
+  updateBatchSpacingSchema,
+} from "@/lib/mail/batch";
 import type { ScheduleBatchState } from "@/lib/mail/batches";
 import { rescheduleScheduledEmailSchema, resolveScheduledSend } from "@/lib/mail/schedule";
 import {
   countBatchDeliveryRows,
+  listScheduleBatchMessages,
+  removeScheduleBatchMessage,
+  reorderScheduleBatchRemainder,
+  resumeScheduleBatchWithRetime,
   retimeScheduleBatchRemainder,
   sendNextScheduleBatchMessage,
+  type BatchRemainderMessage as BatchRemainderMessageRecord,
 } from "@/server/repositories/schedule-batch-remainder.repository";
 import {
   cancelScheduleBatchRemaining,
   findScheduleBatchById,
   getScheduleBatchStateCounts,
   pauseScheduleBatch,
-  resumeScheduleBatch,
 } from "@/server/repositories/schedule-batches.repository";
 import {
   appendScheduleBatchActionAudit,
@@ -108,11 +116,12 @@ export async function pauseDripBatch(
 }
 
 /**
- * Resumes a paused batch by flipping only the batch state.
+ * Resumes a paused batch and re-times its remainder from the resume instant.
  *
- * Row times are untouched. If the paused window made the head overdue, the
- * normal dispatcher/re-pacing path sends one message and shifts the remainder;
- * resuming never fast-forwards or bursts.
+ * A resumed batch never keeps the times that elapsed during the pause: the
+ * earliest waiting message is due at `now` and the rest follow at the stored
+ * spacing, preserving order. A claimed `sending` row may still finish; the
+ * dispatcher's post-send re-pacing keeps the rest at least one interval behind.
  */
 export async function resumeDripBatch(
   batchId: string,
@@ -120,15 +129,14 @@ export async function resumeDripBatch(
 ): Promise<BatchActionResult> {
   const now = options.now ?? new Date();
   const db = options.db ?? getDb();
-  if (!(await resumeScheduleBatch(batchId, now, db))) {
-    return failure((await findScheduleBatchById(batchId, db)) ? "conflict" : "not-found");
-  }
+  const outcome = await resumeScheduleBatchWithRetime(batchId, now, db);
+  if (outcome.outcome === "not-found") return failure("not-found");
+  if (outcome.outcome === "conflict") return failure("conflict");
 
-  const counts = await getScheduleBatchStateCounts(batchId, db);
   await auditTransition(
     "mail.schedule.batch_resume",
     batchId,
-    { total: counts?.totalCount ?? 0, remaining: counts?.remainingCount ?? 0 },
+    { total: outcome.totalCount, remaining: outcome.remainingCount },
     options,
     db,
   );
@@ -136,7 +144,7 @@ export async function resumeDripBatch(
     ok: true,
     state: "scheduled",
     cancelledCount: 0,
-    remainingCount: counts?.remainingCount ?? 0,
+    remainingCount: outcome.remainingCount,
   };
 }
 
@@ -178,6 +186,8 @@ export async function cancelDripBatchRemaining(
 
 export type BatchRemainderError = "invalid" | BatchActionError;
 
+type RemainderFailureResult = { ok: false; error: BatchRemainderError; status: number };
+
 export type BatchRemainderResult =
   | {
       ok: true;
@@ -188,7 +198,7 @@ export type BatchRemainderResult =
       nextSendAtUtc: Date;
       lastSendAtUtc: Date;
     }
-  | { ok: false; error: BatchRemainderError; status: number };
+  | RemainderFailureResult;
 
 const REMAINDER_ERROR_STATUS: Record<BatchRemainderError, number> = {
   invalid: 422,
@@ -196,13 +206,16 @@ const REMAINDER_ERROR_STATUS: Record<BatchRemainderError, number> = {
   conflict: 409,
 };
 
-function remainderFailure(error: BatchRemainderError): BatchRemainderResult {
+function remainderFailure(error: BatchRemainderError): RemainderFailureResult {
   return { ok: false, error, status: REMAINDER_ERROR_STATUS[error] };
 }
 
 interface RemainderAuditExtra {
   intervalSeconds?: number;
   timeZone?: string;
+  moved?: number;
+  removed?: number;
+  gap?: "close" | "keep";
 }
 
 async function auditRemainder(
@@ -331,6 +344,145 @@ export async function shiftDripBatchRemainder(
     remainingCount,
     nextSendAtUtc: outcome.nextSendAtUtc,
     lastSendAtUtc: outcome.lastSendAtUtc,
+  };
+}
+
+export type BatchMessagesResult =
+  | {
+      ok: true;
+      state: ScheduleBatchState;
+      totalCount: number;
+      intervalSeconds: number;
+      messages: BatchRemainderMessageRecord[];
+    }
+  | { ok: false; error: BatchActionError; status: number };
+
+export type BatchMessageMutationResult =
+  | {
+      ok: true;
+      state: ScheduleBatchState;
+      intervalSeconds: number;
+      remainingCount: number;
+      nextSendAtUtc: Date | null;
+      lastSendAtUtc: Date | null;
+      removedCount: number;
+    }
+  | RemainderFailureResult;
+
+/**
+ * Lists the waiting messages for the owner-only reorder/remove editor.
+ *
+ * This is the only batch response that carries per-message metadata. It is
+ * scoped to `scheduled` rows and to the recipient and subject needed to
+ * identify a message; no body, Cc/Bcc, draft id or provider value is returned.
+ */
+export async function listDripBatchMessages(
+  batchId: string,
+  options: BatchActionOptions = {},
+): Promise<BatchMessagesResult> {
+  const db = options.db ?? getDb();
+  const outcome = await listScheduleBatchMessages(batchId, db);
+  if (outcome.outcome === "not-found") {
+    return { ok: false, error: "not-found", status: ERROR_STATUS["not-found"] };
+  }
+  if (outcome.outcome === "conflict") {
+    return { ok: false, error: "conflict", status: ERROR_STATUS.conflict };
+  }
+  return {
+    ok: true,
+    state: outcome.state,
+    totalCount: outcome.totalCount,
+    intervalSeconds: outcome.intervalSeconds,
+    messages: outcome.messages,
+  };
+}
+
+/**
+ * Reorders the complete waiting remainder.
+ *
+ * The body must name every currently `scheduled` row exactly once; a stale set
+ * (a dispatcher claim or another tab) is a conflict, never a partial reorder.
+ * Times are recomputed from the earliest waiting instant at the stored spacing.
+ */
+export async function reorderDripBatchMessages(
+  batchId: string,
+  input: unknown,
+  options: BatchActionOptions = {},
+): Promise<BatchMessageMutationResult> {
+  const parsed = reorderBatchMessagesSchema.safeParse(input);
+  if (!parsed.success) return remainderFailure("invalid");
+
+  const now = options.now ?? new Date();
+  const db = options.db ?? getDb();
+  const outcome = await reorderScheduleBatchRemainder(batchId, parsed.data.messageIds, now, db);
+  if (outcome.outcome === "not-found") return remainderFailure("not-found");
+  if (outcome.outcome === "conflict") return remainderFailure("conflict");
+
+  await auditRemainder(
+    "mail.schedule.batch_reorder",
+    batchId,
+    { total: outcome.totalCount, remaining: outcome.remainingCount },
+    { moved: parsed.data.messageIds.length },
+    options,
+    db,
+  );
+
+  return {
+    ok: true,
+    state: outcome.state,
+    intervalSeconds: outcome.intervalSeconds,
+    remainingCount: outcome.remainingCount,
+    nextSendAtUtc: outcome.nextSendAtUtc,
+    lastSendAtUtc: outcome.lastSendAtUtc,
+    removedCount: 0,
+  };
+}
+
+/**
+ * Removes one waiting message and deletes its private draft.
+ *
+ * Closing the gap (the default) re-times the remaining messages from the
+ * earliest waiting instant; keeping the gap leaves their instants untouched.
+ * A claimed message is a conflict, and removing the last waiting row completes
+ * the batch unless a dispatcher claim is still in flight.
+ */
+export async function removeDripBatchMessage(
+  batchId: string,
+  input: unknown,
+  options: BatchActionOptions = {},
+): Promise<BatchMessageMutationResult> {
+  const parsed = removeBatchMessageSchema.safeParse(input);
+  if (!parsed.success) return remainderFailure("invalid");
+
+  const now = options.now ?? new Date();
+  const db = options.db ?? getDb();
+  const outcome = await removeScheduleBatchMessage(
+    batchId,
+    parsed.data.messageId,
+    parsed.data.gap,
+    now,
+    db,
+  );
+  if (outcome.outcome === "not-found") return remainderFailure("not-found");
+  if (outcome.outcome === "conflict") return remainderFailure("conflict");
+
+  await auditRemainder(
+    "mail.schedule.batch_remove",
+    batchId,
+    { total: outcome.totalCount, remaining: outcome.remainingCount },
+    { removed: outcome.removedCount, gap: parsed.data.gap },
+    options,
+    db,
+  );
+
+  return {
+    ok: true,
+    state: outcome.state,
+    intervalSeconds: outcome.intervalSeconds,
+    remainingCount: outcome.remainingCount,
+    nextSendAtUtc: outcome.nextSendAtUtc,
+    lastSendAtUtc: outcome.lastSendAtUtc,
+    removedCount: outcome.removedCount,
   };
 }
 

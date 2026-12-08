@@ -40,8 +40,9 @@ export default async function BatchesPage() {
           <h1 className="text-2xl font-semibold tracking-tight">Batches</h1>
           <p className="mt-1 max-w-2xl text-sm leading-6 text-muted-foreground">
             Drip batches send one private message per recipient at a fixed spacing. Pause or resume
-            the remainder, change its spacing or start, send the next message now, or cancel every
-            message that has not gone out. Times use {owner.timezone} and never show seconds.
+            the remainder, reorder or remove waiting messages, change its spacing or start, send the
+            next message now, or cancel every message that has not gone out. Times use{" "}
+            {owner.timezone} and never show seconds.
           </p>
         </header>
 
