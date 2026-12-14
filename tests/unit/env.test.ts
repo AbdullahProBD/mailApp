@@ -34,6 +34,7 @@ describe("server environment validation", () => {
     expect(env.DEFAULT_DAILY_SEND_CAP).toBe(500);
     expect(env.SEND_DAILY_CAP).toBe(500);
     expect(env.SEND_MIN_INTERVAL_SECONDS).toBe(3);
+    expect(env.SCHEDULED_OVERDUE_HOLD_HOURS).toBe(6);
   });
 
   it("accepts send-quota values at their bounds", () => {
@@ -76,6 +77,16 @@ describe("server environment validation", () => {
     expect(() => parseServerEnv({ ...REQUIRED_ENV, SEND_MIN_INTERVAL_SECONDS: "3601" })).toThrow(
       /SEND_MIN_INTERVAL_SECONDS/,
     );
+    expect(() => parseServerEnv({ ...REQUIRED_ENV, SCHEDULED_OVERDUE_HOLD_HOURS: "0" })).toThrow(
+      /SCHEDULED_OVERDUE_HOLD_HOURS/,
+    );
+    expect(() => parseServerEnv({ ...REQUIRED_ENV, SCHEDULED_OVERDUE_HOLD_HOURS: "721" })).toThrow(
+      /SCHEDULED_OVERDUE_HOLD_HOURS/,
+    );
+    expect(
+      parseServerEnv({ ...REQUIRED_ENV, SCHEDULED_OVERDUE_HOLD_HOURS: "720" })
+        .SCHEDULED_OVERDUE_HOLD_HOURS,
+    ).toBe(720);
   });
 
   it("fails fast and names the missing variable", () => {

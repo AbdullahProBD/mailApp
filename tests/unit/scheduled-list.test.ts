@@ -160,6 +160,7 @@ describe("listActiveScheduledEmails", () => {
       draftId: scheduledDraft,
       sendAtUtc: LATER.toISOString(),
       timeZone: "Asia/Karachi",
+      heldAt: null,
       subject: "Quarterly update",
       recipients: ["ada@example.com", "shared@example.com", "cc@example.com", "bcc@example.com"],
       accountName: "Scheduler",

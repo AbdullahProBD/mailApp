@@ -9,7 +9,13 @@ import type { DraftFields } from "@/lib/mail/compose";
 import type { MailSendErrorCode } from "@/lib/mail/send";
 import { createMailAccount } from "@/server/repositories/mail-accounts.repository";
 import { createDraftWithFields, getDraft } from "@/server/repositories/drafts.repository";
-import { enqueueScheduledEmail } from "@/server/repositories/scheduled-emails.repository";
+import {
+  claimDueScheduledEmails,
+  enqueueScheduledEmail,
+  listActiveScheduledEmails,
+  markScheduledEmailSendNow,
+  rescheduleScheduledEmail,
+} from "@/server/repositories/scheduled-emails.repository";
 import {
   DEFINITIVE_SEND_FAILURES,
   MISSING_DRAFT_REASON,
@@ -162,6 +168,139 @@ describe("scheduled send tick", () => {
     expect(row).toMatchObject({ state: "sent", lastError: null, leaseExpiresAt: null });
     expect(row?.sentAt).toBeInstanceOf(Date);
     expect(await getDraft(draftId, database.db)).toBeNull();
+  });
+
+  it("holds a row more than the threshold overdue until the owner confirms", async () => {
+    const accountId = await seedAccount();
+    const draftId = await seedDraft(accountId);
+    const queued = await enqueueDue(
+      accountId,
+      draftId,
+      randomUUID(),
+      new Date(NOW.getTime() - 7 * 60 * MINUTE),
+    );
+    const calls = { count: 0 };
+
+    const summary = await runScheduledSendTick({
+      now: NOW,
+      limit: 3,
+      overdueHoldHours: 6,
+      db: database.db,
+      sendOptions: { fetchImpl: scriptedFetch(calls) },
+    });
+    expect(summary).toMatchObject({ held: 1, considered: 0, attempted: 0, sent: 0 });
+    expect(calls.count).toBe(0);
+
+    const row = await readRow(queued.id);
+    expect(row?.state).toBe("scheduled");
+    expect(row?.heldAt?.getTime()).toBe(NOW.getTime());
+    const [item] = await listActiveScheduledEmails(database.db);
+    expect(item?.heldAt).toBe(NOW.toISOString());
+
+    // A send-now confirmation clears the hold and makes the row due.
+    expect(await markScheduledEmailSendNow(queued.id, NOW, database.db)).toBe(true);
+    expect((await readRow(queued.id))?.heldAt).toBeNull();
+
+    const confirmed = await runScheduledSendTick({
+      now: NOW,
+      limit: 1,
+      overdueHoldHours: 6,
+      db: database.db,
+      sendOptions: { fetchImpl: scriptedFetch(calls) },
+    });
+    expect(confirmed).toMatchObject({ held: 0, considered: 1, attempted: 1, sent: 1 });
+    expect((await readRow(queued.id))?.state).toBe("sent");
+  });
+
+  it("sends exactly at the threshold and holds one second older", async () => {
+    const accountId = await seedAccount();
+    const exactDraft = await seedDraft(accountId);
+    const olderDraft = await seedDraft(accountId);
+    const exact = await enqueueDue(
+      accountId,
+      exactDraft,
+      randomUUID(),
+      new Date(NOW.getTime() - 6 * 60 * MINUTE),
+    );
+    const older = await enqueueDue(
+      accountId,
+      olderDraft,
+      randomUUID(),
+      new Date(NOW.getTime() - 6 * 60 * MINUTE - 1_000),
+    );
+
+    const summary = await runScheduledSendTick({
+      now: NOW,
+      limit: 3,
+      overdueHoldHours: 6,
+      db: database.db,
+      sendDraftImpl: () => Promise.resolve({ ok: true, messageId: "<boundary@example.com>" }),
+    });
+    expect(summary).toMatchObject({ held: 1, considered: 1, attempted: 1, sent: 1 });
+    expect((await readRow(exact.id))?.state).toBe("sent");
+    expect((await readRow(older.id))?.state).toBe("scheduled");
+    expect((await readRow(older.id))?.heldAt).not.toBeNull();
+  });
+
+  it("cannot claim an un-held row older than the threshold", async () => {
+    const accountId = await seedAccount();
+    const draftId = await seedDraft(accountId);
+    await enqueueDue(accountId, draftId, randomUUID(), new Date(NOW.getTime() - 7 * 60 * MINUTE));
+
+    const claimed = await claimDueScheduledEmails(
+      1,
+      NOW,
+      120,
+      database.db,
+      new Date(NOW.getTime() - 6 * 60 * MINUTE),
+    );
+    expect(claimed).toEqual([]);
+  });
+
+  it("still sends an ordinary overdue row within the threshold", async () => {
+    const accountId = await seedAccount();
+    const draftId = await seedDraft(accountId);
+    await enqueueDue(accountId, draftId, randomUUID(), new Date(NOW.getTime() - 2 * 60 * MINUTE));
+
+    const summary = await runScheduledSendTick({
+      now: NOW,
+      limit: 3,
+      overdueHoldHours: 6,
+      db: database.db,
+      sendDraftImpl: () => Promise.resolve({ ok: true, messageId: "<within@example.com>" }),
+    });
+    expect(summary).toMatchObject({ held: 0, considered: 1, attempted: 1, sent: 1 });
+  });
+
+  it("clears a hold when the owner reschedules the row", async () => {
+    const accountId = await seedAccount();
+    const draftId = await seedDraft(accountId);
+    const queued = await enqueueDue(
+      accountId,
+      draftId,
+      randomUUID(),
+      new Date(NOW.getTime() - 7 * 60 * MINUTE),
+    );
+    await runScheduledSendTick({
+      now: NOW,
+      limit: 1,
+      overdueHoldHours: 6,
+      db: database.db,
+      sendDraftImpl: () => Promise.resolve({ ok: true, messageId: "<never@example.com>" }),
+    });
+    expect((await readRow(queued.id))?.heldAt).not.toBeNull();
+
+    const next = new Date(NOW.getTime() + 60 * MINUTE);
+    const updated = await rescheduleScheduledEmail(
+      queued.id,
+      { sendAtUtc: next, timeZone: "Europe/London", localSendTime: next },
+      NOW,
+      database.db,
+    );
+    expect(updated?.toISOString()).toBe(next.toISOString());
+    const row = await readRow(queued.id);
+    expect(row?.heldAt).toBeNull();
+    expect(row?.sendAtUtc.toISOString()).toBe(next.toISOString());
   });
 
   it("puts a transient failure back with exponential backoff", async () => {

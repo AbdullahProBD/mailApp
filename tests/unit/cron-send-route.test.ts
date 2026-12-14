@@ -10,6 +10,7 @@ const state = vi.hoisted(() => ({
     retried: 1,
     failed: 0,
     skipped: 1,
+    held: 0,
     durationMs: 12,
     autoPauseReason: null as string | null,
   },
@@ -32,6 +33,7 @@ beforeEach(() => {
     retried: 1,
     failed: 0,
     skipped: 1,
+    held: 0,
     durationMs: 12,
     autoPauseReason: null as string | null,
   };
@@ -65,6 +67,7 @@ describe("cron send route", () => {
       retried: 0,
       failed: 0,
       skipped: 0,
+      held: 0,
       durationMs: 4,
       autoPauseReason: "repeated-failures",
     };

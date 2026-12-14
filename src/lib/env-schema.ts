@@ -92,6 +92,16 @@ export const serverEnvSchema = z.object({
     .min(1, "MAX_PENDING_SCHEDULED_EMAILS must be at least 1")
     .max(100_000, "MAX_PENDING_SCHEDULED_EMAILS must be at most 100000")
     .default(2000),
+  /**
+   * How many hours late a scheduled row may be before the dispatcher holds it
+   * for owner confirmation instead of sending it automatically.
+   */
+  SCHEDULED_OVERDUE_HOLD_HOURS: z.coerce
+    .number()
+    .int()
+    .min(1, "SCHEDULED_OVERDUE_HOLD_HOURS must be at least 1")
+    .max(720, "SCHEDULED_OVERDUE_HOLD_HOURS must be at most 720")
+    .default(6),
   /** Default per-account daily send cap until the owner changes it. */
   DEFAULT_DAILY_SEND_CAP: z.coerce
     .number()

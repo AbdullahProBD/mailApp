@@ -1,6 +1,7 @@
 import "server-only";
 
 import { getDb, type DbExecutor } from "@/lib/db/client";
+import { getServerEnv } from "@/lib/env";
 import { logger } from "@/lib/logger";
 import type { AutoPauseReason } from "@/lib/mail/batches";
 import type { MailSendErrorCode } from "@/lib/mail/send";
@@ -17,6 +18,7 @@ import {
   claimDueScheduledEmails,
   countDueScheduledEmails,
   deadLetterScheduledEmail,
+  holdOverdueScheduledEmails,
   markScheduledEmailFailed,
   markScheduledEmailSent,
   reclaimExpiredLeases,
@@ -91,6 +93,8 @@ export interface RunScheduledSendOptions {
   maxAttempts?: number;
   /** Bound for expired-lease maintenance in the same tick. */
   reclaimLimit?: number;
+  /** Hours late before a row is held for confirmation; defaults to env. */
+  overdueHoldHours?: number;
   /** Database override used by tests; production uses the shared client. */
   db?: DbExecutor;
   /** Forwarded to the send pipeline (fetch/transport test seams). */
@@ -117,6 +121,8 @@ export interface ScheduledSendSummary {
   failed: number;
   /** Due rows left for the next tick because the budget or limit ran out. */
   skipped: number;
+  /** Rows held for owner confirmation because they were too far overdue. */
+  held: number;
   durationMs: number;
   /** Fixed code when a batch paused itself during this tick, otherwise null. */
   autoPauseReason: AutoPauseReason | null;
@@ -366,13 +372,45 @@ export async function runScheduledSendTick(
       retried: 0,
       failed: 0,
       skipped: 0,
+      held: 0,
       durationMs: clock() - startedAt,
       autoPauseReason: null,
     };
   }
 
   await reclaimExpiredLeases(now, db, reclaimLimit);
-  const considered = await countDueScheduledEmails(now, limit, db);
+
+  // A row hours past its instant is held for the owner instead of being sent
+  // silently. Holding is best effort: a failure must not stop the tick.
+  let held = 0;
+  let overdueHoldHours = options.overdueHoldHours ?? 6;
+  if (options.overdueHoldHours === undefined) {
+    try {
+      overdueHoldHours = getServerEnv().SCHEDULED_OVERDUE_HOLD_HOURS;
+    } catch {
+      overdueHoldHours = 6;
+    }
+  }
+  // The threshold is also passed to count/claim, so a hold pass that was
+  // bounded by the maintenance limit or failed can never leak an old row into
+  // the send phase.
+  const holdBefore = new Date(now.getTime() - overdueHoldHours * 3_600_000);
+  try {
+    held = await holdOverdueScheduledEmails(now, holdBefore, reclaimLimit, db);
+    if (held > 0) {
+      logger.info(
+        { event: "mail.schedule.overdue_held", count: held },
+        "Held overdue scheduled rows for confirmation",
+      );
+    }
+  } catch {
+    logger.warn(
+      { event: "mail.schedule.overdue_hold_failed" },
+      "Could not hold overdue scheduled rows",
+    );
+  }
+
+  const considered = await countDueScheduledEmails(now, limit, db, holdBefore);
 
   let paused = false;
   let attempted = 0;
@@ -386,7 +424,7 @@ export async function runScheduledSendTick(
     // still makes forward progress, and everything else is reported as skipped.
     if (attempted > 0 && clock() - startedAt >= maxDurationMs) break;
 
-    const [row] = await claimDueScheduledEmails(1, now, leaseSeconds, db);
+    const [row] = await claimDueScheduledEmails(1, now, leaseSeconds, db, holdBefore);
     if (!row) break;
     attempted += 1;
 
@@ -456,6 +494,7 @@ export async function runScheduledSendTick(
     retried,
     failed,
     skipped: Math.max(considered - attempted, 0),
+    held,
     durationMs: clock() - startedAt,
     autoPauseReason,
   };

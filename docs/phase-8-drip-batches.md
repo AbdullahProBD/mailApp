@@ -59,6 +59,9 @@ Implemented:
   response or an account authentication error pauses the batch (all active
   batches for an auth error) with a fixed `pause_reason`. A success or a resume
   clears the failure streak.
+- Overdue hold: a row more than `SCHEDULED_OVERDUE_HOLD_HOURS` (default 6) late
+  is marked `held_at` and excluded from claims until the owner sends it now,
+  reschedules it or cancels it. `/scheduled` shows a **Needs confirmation** badge.
 - Per-owner rate limits on batch creation and every batch action, with a
   fail-closed 503 when the limiter is unavailable.
 - Dispatcher claim/count queries exclude rows in paused or cancelled batches.
@@ -95,7 +98,9 @@ CREATE INDEX schedule_batches_active_state_idx
 Migration `0032_batch_auto_pause.sql` adds `consecutive_failures` (integer,
 default 0, checked non-negative) and `pause_reason` (fixed code or null) to the
 same table. They hold the dispatcher's failure streak and the explanation for an
-automatic pause.
+automatic pause. Migration `0033_overdue_hold.sql` adds the nullable
+`scheduled_emails.held_at` marker; the existing due indexes still serve the
+claim query.
 
 The partial index keeps active-batch counting proportional to active work. A
 finished batch moves to `completed` and stops counting against the cap.
@@ -663,6 +668,7 @@ per-account daily send cap and minimum interval, which still apply at dispatch.
 | Creation body            | 512 KB  | route                                      |
 | Creation rate            | 10/min  | route, per owner                           |
 | Batch action rate        | 30/min  | route, per owner (all actions share a key) |
+| Overdue hold threshold   | 6 h     | `SCHEDULED_OVERDUE_HOLD_HOURS` (1–720)     |
 
 The owner's `maxBatchSize` is authoritative when lower than the environment
 cap. Pending means rows in `scheduled` or `sending` state across every account.
@@ -796,6 +802,27 @@ Example: a 20-second batch is due at 20:00:00 but the dispatcher runs at
 20:01:00. Position 0 sends then; position 1 moves to 20:01:20, position 2 to
 20:01:40, and so on. Nothing bursts. If the next tick also runs late, the
 operation repeats from that actual send time.
+
+### Overdue hold
+
+Before counting or claiming due rows, the tick holds every `scheduled` row older
+than `SCHEDULED_OVERDUE_HOLD_HOURS` (1–720, default 6) by setting `held_at`.
+Held rows stay `scheduled` for history and counts but the count and claim queries
+require `held_at IS NULL`, so they never send automatically. Rows in a paused or
+cancelled batch are skipped; their batch state already controls them.
+
+The hold pass is bounded by the maintenance limit, so the due count and claim
+queries also enforce the same threshold directly (`send_at_utc > holdBefore`).
+A backlog larger than one hold pass or a failed hold write therefore cannot
+leak an old row into the send phase. Rows in retry backoff are held too when
+they cross the threshold; the owner confirmation is the deliberate recovery
+path.
+
+A row is released only by an explicit owner action: **Send now** (sets it due now), **Reschedule**
+(clears the hold and applies the new wall clock) or **Cancel**. The `/scheduled`
+list exposes `heldAt` and renders a **Needs confirmation** badge with those
+instructions; local send-now and reschedule updates clear the badge immediately.
+The tick summary and cron response include the number of rows newly held.
 
 The existing per-account daily cap and `SEND_MIN_INTERVAL_SECONDS` reservation
 still run inside `sendDraft`, so re-pacing is defence in depth rather than the
@@ -956,6 +983,11 @@ one of the ten active-batch slots forever.
   the next tick cannot burst, the batch completes when drained, and a failing
   re-pacing write is logged without marking the sent row failed.
 
+`tests/unit/scheduled-send.test.ts` covers the overdue hold: a row older than
+the threshold is marked `held_at`, excluded from claims, exposed by the scheduled
+list, and released by send-now or reschedule; an ordinary overdue row within the
+threshold still sends.
+
 `tests/unit/batch-route.test.ts` covers owner auth, same-origin, actor
 threading, strict body shape, the 512 KB bound (including a maximal
 500-recipient request that fits), hardening headers, stable error mapping
@@ -1083,7 +1115,7 @@ the existing interval/position constraints.
 
 ## Operations
 
-Apply migrations through `0032` before enabling batch creation. The pending cap
+Apply migrations through `0033` before enabling batch creation. The pending cap
 comes from `MAX_PENDING_SCHEDULED_EMAILS` (default 2,000) and the per-batch cap
 from the owner profile (default 500) bounded by `MAX_BATCH_SIZE`. Batch creation
 serializes on the singleton owner row; this is one short row-lock wait per
