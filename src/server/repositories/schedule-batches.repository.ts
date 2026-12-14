@@ -5,6 +5,10 @@ import { and, desc, eq, gt, inArray, sql } from "drizzle-orm";
 import { getDb, withTransaction, type DbExecutor } from "@/lib/db/client";
 import {
   ACTIVE_SCHEDULE_BATCH_STATES,
+  batchAutoPauseReason,
+  isAccountAuthError,
+  isAutoPauseReason,
+  type AutoPauseReason,
   type BatchProgressItem,
   type ScheduleBatchState,
 } from "@/lib/mail/batches";
@@ -31,6 +35,8 @@ export interface ScheduleBatch {
   intervalSeconds: number;
   totalCount: number;
   state: string;
+  consecutiveFailures: number;
+  pauseReason: AutoPauseReason | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -46,6 +52,9 @@ function toScheduleBatch(row: typeof scheduleBatches.$inferSelect): ScheduleBatc
     intervalSeconds: row.intervalSeconds,
     totalCount: row.totalCount,
     state: row.state,
+    consecutiveFailures: row.consecutiveFailures,
+    pauseReason:
+      row.pauseReason !== null && isAutoPauseReason(row.pauseReason) ? row.pauseReason : null,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
@@ -175,6 +184,7 @@ export async function listScheduleBatchSummaries(
       startAtUtc: scheduleBatches.startAtUtc,
       intervalSeconds: scheduleBatches.intervalSeconds,
       totalCount: scheduleBatches.totalCount,
+      pauseReason: scheduleBatches.pauseReason,
       accountName: mailAccounts.displayName,
       accountColor: mailAccounts.iconColor,
     })
@@ -268,6 +278,10 @@ export async function listScheduleBatchSummaries(
       cancelledCount: counts.cancelled,
       remainingCount: counts.remaining,
       nextSendAtUtc: nextByBatch.get(batch.id)?.toISOString() ?? null,
+      pauseReason:
+        batch.pauseReason !== null && isAutoPauseReason(batch.pauseReason)
+          ? batch.pauseReason
+          : null,
     };
   });
 }
@@ -309,7 +323,7 @@ export async function pauseScheduleBatch(
 ): Promise<boolean> {
   const rows = await db
     .update(scheduleBatches)
-    .set({ state: "paused", updatedAt: now })
+    .set({ state: "paused", pauseReason: null, updatedAt: now })
     .where(
       and(
         eq(scheduleBatches.id, batchId),
@@ -318,6 +332,105 @@ export async function pauseScheduleBatch(
     )
     .returning({ id: scheduleBatches.id });
   return rows.length === 1;
+}
+
+/** Resets the failure streak after a successful batch send. */
+export async function recordScheduleBatchSendSuccess(
+  batchId: string,
+  db: DbExecutor = getDb(),
+): Promise<void> {
+  await db
+    .update(scheduleBatches)
+    .set({ consecutiveFailures: 0 })
+    .where(
+      and(
+        eq(scheduleBatches.id, batchId),
+        inArray(scheduleBatches.state, ["scheduled", "running"]),
+      ),
+    );
+}
+
+export interface BatchAutoPauseOutcome {
+  paused: boolean;
+  reason: AutoPauseReason | null;
+  consecutiveFailures: number;
+  totalCount: number;
+  remainingCount: number;
+}
+
+/**
+ * Records one failed batch send attempt and pauses the batch when the failure
+ * streak, a provider rate-limit or an account authentication error demands it.
+ *
+ * The counter is incremented atomically, so concurrent dispatchers cannot both
+ * miss the threshold. An authentication error pauses every active batch for the
+ * account in the same transaction; the caller only ever sees a fixed reason.
+ */
+export async function recordScheduleBatchSendFailure(
+  input: { batchId: string; accountId: string; errorCode: string; now: Date },
+  db: DbExecutor = getDb(),
+): Promise<BatchAutoPauseOutcome> {
+  return withTransaction(db, async (transaction) => {
+    const rows = await transaction
+      .update(scheduleBatches)
+      .set({
+        consecutiveFailures: sql`${scheduleBatches.consecutiveFailures} + 1`,
+        updatedAt: input.now,
+      })
+      .where(eq(scheduleBatches.id, input.batchId))
+      .returning({
+        state: scheduleBatches.state,
+        consecutiveFailures: scheduleBatches.consecutiveFailures,
+        totalCount: scheduleBatches.totalCount,
+      });
+    const row = rows[0];
+    if (!row) {
+      return {
+        paused: false,
+        reason: null,
+        consecutiveFailures: 0,
+        totalCount: 0,
+        remainingCount: 0,
+      };
+    }
+
+    const reason = batchAutoPauseReason(input.errorCode, row.consecutiveFailures);
+    if (
+      reason !== null &&
+      (ACTIVE_SCHEDULE_BATCH_STATES as readonly string[]).includes(row.state)
+    ) {
+      await transaction
+        .update(scheduleBatches)
+        .set({ state: "paused", pauseReason: reason, updatedAt: input.now })
+        .where(
+          and(
+            eq(scheduleBatches.id, input.batchId),
+            inArray(scheduleBatches.state, ACTIVE_SCHEDULE_BATCH_STATES),
+          ),
+        );
+    }
+
+    if (reason === "account-needs-reauth" && isAccountAuthError(input.errorCode)) {
+      await transaction
+        .update(scheduleBatches)
+        .set({ state: "paused", pauseReason: reason, updatedAt: input.now })
+        .where(
+          and(
+            eq(scheduleBatches.accountId, input.accountId),
+            inArray(scheduleBatches.state, ACTIVE_SCHEDULE_BATCH_STATES),
+          ),
+        );
+    }
+
+    const counts = await getScheduleBatchStateCounts(input.batchId, transaction);
+    return {
+      paused: reason !== null,
+      reason,
+      consecutiveFailures: row.consecutiveFailures,
+      totalCount: row.totalCount,
+      remainingCount: counts?.remainingCount ?? 0,
+    };
+  });
 }
 
 export type CancelScheduleBatchOutcome =

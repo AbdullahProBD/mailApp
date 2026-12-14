@@ -35,6 +35,50 @@ export function isActiveScheduleBatchState(value: string): boolean {
   return (ACTIVE_SCHEDULE_BATCH_STATES as readonly string[]).includes(value);
 }
 
+/** Consecutive failed attempts before a batch pauses itself. */
+export const BATCH_FAILURE_PAUSE_THRESHOLD = 3;
+
+/**
+ * Fixed reasons for an automatic pause. A code is stored instead of provider
+ * text so the management page can explain the pause without echoing content.
+ */
+export const AUTO_PAUSE_REASONS = [
+  "repeated-failures",
+  "provider-rate-limit",
+  "account-needs-reauth",
+] as const;
+
+export type AutoPauseReason = (typeof AUTO_PAUSE_REASONS)[number];
+
+/** Provider errors that mean every batch for the account must stop. */
+export const ACCOUNT_AUTH_ERROR_CODES = [
+  "account-needs-reauth",
+  "provider-auth",
+  "smtp-credentials-missing",
+] as const;
+
+export function isAutoPauseReason(value: string): value is AutoPauseReason {
+  return (AUTO_PAUSE_REASONS as readonly string[]).includes(value);
+}
+
+/** The automatic pause a failure triggers, if any. */
+export function batchAutoPauseReason(
+  errorCode: string,
+  consecutiveFailures: number,
+): AutoPauseReason | null {
+  if (errorCode === "rate-limited") return "provider-rate-limit";
+  if ((ACCOUNT_AUTH_ERROR_CODES as readonly string[]).includes(errorCode)) {
+    return "account-needs-reauth";
+  }
+  if (consecutiveFailures >= BATCH_FAILURE_PAUSE_THRESHOLD) return "repeated-failures";
+  return null;
+}
+
+/** True when the failure must pause every active batch for the account. */
+export function isAccountAuthError(errorCode: string): boolean {
+  return (ACCOUNT_AUTH_ERROR_CODES as readonly string[]).includes(errorCode);
+}
+
 /** One row of `GET /api/mail/batches`. Times are ISO strings, never seconds. */
 export interface BatchProgressItem {
   id: string;
@@ -55,6 +99,8 @@ export interface BatchProgressItem {
    * or re-spaced remainder is reported honestly.
    */
   nextSendAtUtc: string | null;
+  /** Fixed code when the dispatcher paused the batch, or null otherwise. */
+  pauseReason: AutoPauseReason | null;
 }
 
 /**

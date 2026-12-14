@@ -29,7 +29,10 @@ import {
 } from "@/server/services/mail-send/batch-actions.service";
 import { createDripBatch } from "@/server/services/mail-send/batch.service";
 import { cancelScheduledSend } from "@/server/services/mail-send/scheduled-actions.service";
-import { runScheduledSendTick } from "@/server/services/mail-send/scheduled-send.service";
+import {
+  runScheduledSendTick,
+  type SendScheduledDraft,
+} from "@/server/services/mail-send/scheduled-send.service";
 import { createTestDatabase, type TestDatabase } from "../helpers/test-database";
 
 const NOW = new Date("2026-03-10T10:00:00Z");
@@ -510,5 +513,165 @@ describe("drip batch action audit", () => {
     });
     expect(result).toMatchObject({ ok: true, state: "paused" });
     expect((await findScheduleBatchById(batchId, database.db))?.state).toBe("paused");
+  });
+});
+
+describe("drip batch automatic pause", () => {
+  const allDue = new Date("2026-03-10T15:05:00Z");
+  const failDefinitive = () =>
+    Promise.resolve({ ok: false as const, error: "provider-rejected" as const, status: 422 });
+  const failRateLimited = () =>
+    Promise.resolve({ ok: false as const, error: "rate-limited" as const, status: 429 });
+  const failAuth = () =>
+    Promise.resolve({ ok: false as const, error: "provider-auth" as const, status: 401 });
+
+  it("pauses after three consecutive failures and leaves the rest scheduled", async () => {
+    const batchId = await createBatch(5);
+
+    const summary = await runScheduledSendTick({
+      now: allDue,
+      limit: 10,
+      db: database.db,
+      sendDraftImpl: failDefinitive,
+    });
+    expect(summary).toMatchObject({
+      attempted: 3,
+      failed: 3,
+      paused: true,
+      autoPauseReason: "repeated-failures",
+    });
+
+    const batch = await findScheduleBatchById(batchId, database.db);
+    expect(batch).toMatchObject({
+      state: "paused",
+      consecutiveFailures: 3,
+      pauseReason: "repeated-failures",
+    });
+    const rows = await rowsFor(batchId);
+    expect(rows.filter((row) => row.state === "failed")).toHaveLength(3);
+    expect(rows.filter((row) => row.state === "scheduled")).toHaveLength(2);
+
+    const audit = (await listAuditEntries(100, database.db)).filter(
+      (entry) => entry.targetId === batchId && entry.action === "mail.schedule.batch_auto_pause",
+    );
+    expect(audit).toHaveLength(1);
+    expect(audit[0]?.metadata).toEqual({
+      total: 5,
+      remaining: 2,
+      pauseReason: "repeated-failures",
+    });
+    expect(JSON.stringify(audit)).not.toContain("recipient-0@example.com");
+  });
+
+  it("resets the streak after a success so three later failures pause", async () => {
+    const batchId = await createBatch(6);
+    const runOne = (sendDraftImpl: SendScheduledDraft, now: Date = allDue) =>
+      runScheduledSendTick({ now, limit: 1, db: database.db, sendDraftImpl });
+
+    await runOne(failDefinitive);
+    expect((await findScheduleBatchById(batchId, database.db))?.consecutiveFailures).toBe(1);
+
+    await runOne(() => Promise.resolve({ ok: true, messageId: "<ok@example.com>" }));
+    expect((await findScheduleBatchById(batchId, database.db))?.consecutiveFailures).toBe(0);
+
+    // The successful send re-paced the remainder one interval after itself, so
+    // the later failure attempts move the clock forward too.
+    const afterSuccess = new Date("2026-03-10T15:06:00Z");
+    await runOne(failDefinitive, afterSuccess);
+    expect((await findScheduleBatchById(batchId, database.db))?.consecutiveFailures).toBe(1);
+    await runOne(failDefinitive, afterSuccess);
+    expect(await findScheduleBatchById(batchId, database.db)).toMatchObject({
+      state: "scheduled",
+      consecutiveFailures: 2,
+    });
+
+    const summary = await runOne(failDefinitive, afterSuccess);
+    expect(summary).toMatchObject({ paused: true, autoPauseReason: "repeated-failures" });
+    expect(await findScheduleBatchById(batchId, database.db)).toMatchObject({
+      state: "paused",
+      consecutiveFailures: 3,
+      pauseReason: "repeated-failures",
+    });
+  });
+
+  it("pauses on the first provider rate-limit response", async () => {
+    const batchId = await createBatch(3);
+    const summary = await runScheduledSendTick({
+      now: allDue,
+      limit: 10,
+      db: database.db,
+      sendDraftImpl: failRateLimited,
+    });
+
+    expect(summary).toMatchObject({
+      attempted: 1,
+      paused: true,
+      autoPauseReason: "provider-rate-limit",
+    });
+    expect(await findScheduleBatchById(batchId, database.db)).toMatchObject({
+      state: "paused",
+      consecutiveFailures: 1,
+      pauseReason: "provider-rate-limit",
+    });
+    // The rate-limited row is back on the queue with backoff; every row stays
+    // ready for the next tick after resume.
+    expect((await rowsFor(batchId)).filter((row) => row.state === "scheduled")).toHaveLength(3);
+  });
+
+  it("pauses every active batch for the account on an authentication error", async () => {
+    const first = await createBatch(2);
+    const second = await createBatch(2);
+
+    const summary = await runScheduledSendTick({
+      now: allDue,
+      limit: 10,
+      db: database.db,
+      sendDraftImpl: failAuth,
+    });
+    expect(summary).toMatchObject({
+      paused: true,
+      autoPauseReason: "account-needs-reauth",
+    });
+
+    expect(await findScheduleBatchById(first, database.db)).toMatchObject({
+      state: "paused",
+      pauseReason: "account-needs-reauth",
+    });
+    expect(await findScheduleBatchById(second, database.db)).toMatchObject({
+      state: "paused",
+      pauseReason: "account-needs-reauth",
+    });
+  });
+
+  it("clears the reason and streak on resume so a success can continue", async () => {
+    const batchId = await createBatch(4);
+    await runScheduledSendTick({
+      now: allDue,
+      limit: 10,
+      db: database.db,
+      sendDraftImpl: failRateLimited,
+    });
+    expect((await findScheduleBatchById(batchId, database.db))?.state).toBe("paused");
+
+    const resumeAt = new Date("2026-03-11T04:00:00Z");
+    expect(await resumeDripBatch(batchId, { now: resumeAt, db: database.db })).toMatchObject({
+      ok: true,
+      state: "scheduled",
+      remainingCount: 4,
+    });
+    expect(await findScheduleBatchById(batchId, database.db)).toMatchObject({
+      state: "scheduled",
+      consecutiveFailures: 0,
+      pauseReason: null,
+    });
+
+    const tick = await runScheduledSendTick({
+      now: resumeAt,
+      limit: 1,
+      db: database.db,
+      sendDraftImpl: () => Promise.resolve({ ok: true, messageId: "<resumed@example.com>" }),
+    });
+    expect(tick).toMatchObject({ sent: 1, paused: false, autoPauseReason: null });
+    expect((await rowsFor(batchId)).filter((row) => row.state === "scheduled")).toHaveLength(3);
   });
 });

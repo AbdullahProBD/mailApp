@@ -55,6 +55,10 @@ Implemented:
   queue row together, leaving recipient, alias, position and send time fixed.
 - Resume re-times the whole waiting remainder from the resume instant at the
   stored spacing, preserving order.
+- Automatic pause: three consecutive failed attempts, one provider rate-limit
+  response or an account authentication error pauses the batch (all active
+  batches for an auth error) with a fixed `pause_reason`. A success or a resume
+  clears the failure streak.
 - Per-owner rate limits on batch creation and every batch action, with a
   fail-closed 503 when the limiter is unavailable.
 - Dispatcher claim/count queries exclude rows in paused or cancelled batches.
@@ -64,10 +68,9 @@ Implemented:
   confirmations,
   skeletons and empty/error states.
 
-Not implemented: drag-reorder, calendar grouping, notifications,
-daily-quota confirmation, step-up above 50 emails, auto-pause after repeated
-in-batch failures, and copying attachments from the source draft. See
-**Deferred**.
+Not implemented: drag-reorder, calendar grouping, in-app notifications or an
+Outbox entry for an automatic pause, daily-quota confirmation, step-up above 50
+emails, and copying attachments from the source draft. See **Deferred**.
 
 ## Schema
 
@@ -88,6 +91,11 @@ CREATE INDEX schedule_batches_active_state_idx
   ON schedule_batches (state)
   WHERE state IN ('scheduled', 'running', 'paused');
 ```
+
+Migration `0032_batch_auto_pause.sql` adds `consecutive_failures` (integer,
+default 0, checked non-negative) and `pause_reason` (fixed code or null) to the
+same table. They hold the dispatcher's failure streak and the explanation for an
+automatic pause.
 
 The partial index keeps active-batch counting proportional to active work. A
 finished batch moves to `completed` and stops counting against the cap.
@@ -226,7 +234,8 @@ to the single owner, so authentication is the owner scope.
       "failedCount": 1,
       "cancelledCount": 0,
       "remainingCount": 17,
-      "nextSendAtUtc": "2026-03-10T15:04:00.000Z"
+      "nextSendAtUtc": "2026-03-10T15:04:00.000Z",
+      "pauseReason": null
     }
   ]
 }
@@ -246,6 +255,9 @@ state, or `null` when none are waiting. It is derived from the queue rather than
 the original batch start, so a shifted, re-spaced or partially sent remainder is
 reported accurately. Claimed rows in `sending` are excluded because their
 instant has already arrived; `remainingCount` still includes them.
+`pauseReason` is the fixed code for an automatic pause
+(`repeated-failures`, `provider-rate-limit` or `account-needs-reauth`) and is
+`null` for an active batch or a manual pause.
 
 `totalCount` is the stored creation count. The response deliberately omits
 recipient addresses, subjects, bodies, draft ids and provider data. The route
@@ -798,11 +810,28 @@ are unaffected, and the owner-wide emergency stop remains a separate global
 check before any maintenance or claim.
 
 Pause does not rewrite `send_at_utc`, `next_attempt_at` or the attempt count.
-Resume flips the batch back to `scheduled` and re-times the waiting remainder
-from the resume instant at the stored spacing, so the next dispatcher tick sees
-one due head and the rest one interval apart. A row already `sending` when
-pause/cancel commits may still finish; it is the single in-flight message
-outside the batch-state guard.
+Resume flips the batch back to `scheduled`, clears the automatic-pause reason and
+failure streak, and re-times the waiting remainder from the resume instant at the
+stored spacing, so the next dispatcher tick sees one due head and the rest one
+interval apart. A row already `sending` when pause/cancel commits may still
+finish; it is the single in-flight message outside the batch-state guard.
+
+### Automatic pause
+
+The dispatcher stops a batch that is failing instead of letting the remainder
+burn through the account:
+
+- three consecutive failed attempts pause the batch as `repeated-failures`;
+- one `rate-limited` provider response pauses it as `provider-rate-limit`;
+- an authentication error (`provider-auth`, `account-needs-reauth` or missing
+  SMTP credentials) pauses it as `account-needs-reauth` and pauses every other
+  active batch for the same account in the same transaction.
+
+The counter is incremented atomically, so overlapping dispatchers cannot both
+miss the threshold, and a successful send resets it to zero. A resume is a fresh
+owner intent and resets both the streak and the reason, so the batch does not
+immediately pause again. The management page explains an automatic pause from
+the fixed `pause_reason`; there is no in-app notification or Outbox entry yet.
 
 ## Audit trail
 
@@ -822,12 +851,14 @@ write a second entry.
 | `mail.schedule.batch_reorder`      | `schedule_batch` | batch id  | `{ total, remaining, moved }`           |
 | `mail.schedule.batch_remove`       | `schedule_batch` | batch id  | `{ total, remaining, removed, gap }`    |
 | `mail.schedule.batch_message_edit` | `schedule_batch` | batch id  | `{ total, remaining, edited }`          |
+| `mail.schedule.batch_auto_pause`   | `schedule_batch` | batch id  | `{ total, remaining, pauseReason }`     |
 
-The actor is the authenticated owner id threaded from the route. Metadata
-contains no addresses, subjects, bodies, draft ids or provider text. Actions are
-audited only after a real transition; a conflict, not-found or no-op writes
-nothing. A failed audit write logs `mail.schedule.batch_audit_failed` and never
-fails the request or rolls back the committed state change.
+The actor is the authenticated owner id threaded from the route, or the fixed
+`dispatcher` actor for an automatic pause. Metadata contains no addresses,
+subjects, bodies, draft ids or provider text. Actions are audited only after a
+real transition; a conflict, not-found or no-op writes nothing. A failed audit
+write logs `mail.schedule.batch_audit_failed` and never fails the request or
+rolls back the committed state change.
 
 ## Batch state machine
 
@@ -878,11 +909,12 @@ one of the ten active-batch slots forever.
 - **Attachments.** Attachments on the source draft are not copied. Generated
   drafts start without attachments, and the composer blocks batch creation
   while the template still has files.
-- **Notifications, daily-quota confirmation, provider Retry-After handling and
-  auto-pause after repeated failures inside a batch.** These reuse the existing
-  dispatcher failure rules only. Batch creation and action endpoints are rate
-  limited, but there is no pre-send daily-quota confirmation dialog and no
-  automatic batch pause on three consecutive failures.
+- **Notifications and the Outbox for an automatic pause.** The dispatcher
+  pauses the batch, records a fixed `pause_reason` and writes an audit entry,
+  but there is no in-app notification, browser push or Outbox entry yet.
+- **Daily-quota confirmation and provider Retry-After handling.** Batch creation
+  and action endpoints are rate limited, but there is no pre-send daily-quota
+  confirmation dialog that can continue the remainder on the next day.
 - **Step-up for large batches.** Caps are enforced, but a batch above 50 emails
   does not yet require a fresh owner step-up.
 - **Copying the source draft's recipients.** The request recipient list is the
@@ -941,7 +973,11 @@ limiter behaviour and the absence of addresses/content in failures.
   re-times the remainder from the resume instant, so only the head is due and
   the next row stays one interval later;
 - pause/resume/cancel audit entries carry only counts and an audit failure does
-  not undo a committed transition.
+  not undo a committed transition;
+- three consecutive failed attempts pause the batch and leave the rest
+  scheduled, a success resets the streak, the first provider rate-limit pauses
+  immediately, an authentication error pauses every active batch for the
+  account, and a resume clears the reason and streak before a later success.
 
 `tests/unit/batch-actions-route.test.ts` covers the list and three state-action
 routes: owner auth, same-origin, UUID validation, actor threading, safe success
@@ -1042,7 +1078,7 @@ the existing interval/position constraints.
 
 ## Operations
 
-Apply migrations through `0031` before enabling batch creation. The pending cap
+Apply migrations through `0032` before enabling batch creation. The pending cap
 comes from `MAX_PENDING_SCHEDULED_EMAILS` (default 2,000) and the per-batch cap
 from the owner profile (default 500) bounded by `MAX_BATCH_SIZE`. Batch creation
 serializes on the singleton owner row; this is one short row-lock wait per

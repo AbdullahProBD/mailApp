@@ -11,6 +11,7 @@ const state = vi.hoisted(() => ({
     failed: 0,
     skipped: 1,
     durationMs: 12,
+    autoPauseReason: null as string | null,
   },
 }));
 
@@ -32,6 +33,7 @@ beforeEach(() => {
     failed: 0,
     skipped: 1,
     durationMs: 12,
+    autoPauseReason: null as string | null,
   };
 });
 
@@ -64,6 +66,7 @@ describe("cron send route", () => {
       failed: 0,
       skipped: 0,
       durationMs: 4,
+      autoPauseReason: "repeated-failures",
     };
     const response = await POST(request("POST", `Bearer ${SECRET}`));
     expect(response.status).toBe(200);

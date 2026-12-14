@@ -535,6 +535,10 @@ export const scheduleBatches = pgTable(
     intervalSeconds: integer("interval_seconds").notNull().default(20),
     totalCount: integer("total_count").notNull(),
     state: text("state").notNull().default("scheduled"),
+    /** Consecutive failed send attempts; reset by a success or a resume. */
+    consecutiveFailures: integer("consecutive_failures").notNull().default(0),
+    /** Fixed code explaining an automatic pause, or null for a manual pause. */
+    pauseReason: text("pause_reason"),
     ...timestamps,
   },
   (table) => [

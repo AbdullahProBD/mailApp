@@ -2,12 +2,16 @@ import "server-only";
 
 import { getDb, type DbExecutor } from "@/lib/db/client";
 import { logger } from "@/lib/logger";
+import type { AutoPauseReason } from "@/lib/mail/batches";
 import type { MailSendErrorCode } from "@/lib/mail/send";
 import { findSendReceipt } from "@/server/repositories/draft-send.repository";
 import {
   completeScheduleBatchIfFinished,
   findScheduleBatchById,
+  recordScheduleBatchSendFailure,
+  recordScheduleBatchSendSuccess,
   repaceBatchRemainder,
+  type BatchAutoPauseOutcome,
 } from "@/server/repositories/schedule-batches.repository";
 import {
   claimDueScheduledEmails,
@@ -21,6 +25,7 @@ import {
   type ScheduledEmailState,
 } from "@/server/repositories/scheduled-emails.repository";
 import { safeCompleteScheduleBatchIfFinished } from "./batch-completion";
+import { appendScheduleBatchActionAudit } from "./schedule-audit";
 import { isSendPaused } from "./send-pause.service";
 import { sendDraft, type SendDraftOptions, type SendDraftServiceResult } from "./send.service";
 
@@ -113,6 +118,8 @@ export interface ScheduledSendSummary {
   /** Due rows left for the next tick because the budget or limit ran out. */
   skipped: number;
   durationMs: number;
+  /** Fixed code when a batch paused itself during this tick, otherwise null. */
+  autoPauseReason: AutoPauseReason | null;
 }
 
 function clamp(value: number, minimum: number, maximum: number): number {
@@ -121,6 +128,12 @@ function clamp(value: number, minimum: number, maximum: number): number {
 
 function failureOutcome(state: ScheduledEmailState): "retried" | "failed" {
   return state === "failed" ? "failed" : "retried";
+}
+
+interface ProcessedScheduledEmail {
+  outcome: "sent" | "retried" | "failed" | "paused";
+  /** Stable failure code for the batch failure/pause policy; never provider text. */
+  errorCode?: string;
 }
 
 /**
@@ -163,6 +176,70 @@ async function safeRepaceAfterBatchSend(
 }
 
 /**
+ * Records a failed batch attempt and applies the automatic pause policy.
+ *
+ * Best effort: a database error while classifying the failure must not abort
+ * the tick or lose the failure state that was already recorded on the row. The
+ * caller stops claiming when the returned outcome is paused.
+ */
+async function safeRecordBatchFailure(
+  row: ScheduledEmail,
+  errorCode: string,
+  now: Date,
+  db: DbExecutor,
+): Promise<BatchAutoPauseOutcome | null> {
+  if (row.batchId === null) return null;
+  try {
+    const outcome = await recordScheduleBatchSendFailure(
+      { batchId: row.batchId, accountId: row.accountId, errorCode, now },
+      db,
+    );
+    if (outcome.paused && outcome.reason !== null) {
+      logger.warn(
+        {
+          event: "mail.schedule.batch_auto_pause",
+          batchId: row.batchId,
+          reason: outcome.reason,
+          consecutiveFailures: outcome.consecutiveFailures,
+        },
+        "Drip batch paused automatically",
+      );
+      await appendScheduleBatchActionAudit(
+        {
+          action: "mail.schedule.batch_auto_pause",
+          actor: "dispatcher",
+          batchId: row.batchId,
+          total: outcome.totalCount,
+          remaining: outcome.remainingCount,
+          pauseReason: outcome.reason,
+        },
+        db,
+      );
+    }
+    return outcome;
+  } catch {
+    logger.warn(
+      { event: "mail.schedule.batch_auto_pause_failed", batchId: row.batchId },
+      "Could not record the drip-batch failure",
+    );
+    return null;
+  }
+}
+
+/** Clears the failure streak after a successful batch send. Best effort. */
+async function safeRecordBatchSuccess(row: ScheduledEmail, db: DbExecutor): Promise<void> {
+  if (row.batchId === null) return;
+  try {
+    await recordScheduleBatchSendSuccess(row.batchId, db);
+  } catch {
+    logger.warn(
+      { event: "mail.schedule.batch_failure_reset_failed", batchId: row.batchId },
+      "Could not reset the drip-batch failure streak",
+    );
+  }
+}
+
+/**
  * Sends one claimed row through the same idempotent pipeline as an immediate
  * send. The row's own lease is separate from the draft claim inside
  * `sendDraft`; together they make a reclaimed lease safe: a receipt short-
@@ -178,7 +255,7 @@ async function processScheduledEmail(
     sendOptions: Omit<SendDraftOptions, "now" | "db">;
     repaceAfterSendImpl: RepaceAfterSend;
   },
-): Promise<"sent" | "retried" | "failed" | "paused"> {
+): Promise<ProcessedScheduledEmail> {
   if (!row.draftId) {
     // A successful send deletes the draft, which nulls `draft_id` through the
     // FK. If the worker died before marking this row sent, the receipt for the
@@ -188,14 +265,14 @@ async function processScheduledEmail(
     if (receipt) {
       await markScheduledEmailSent(row.id, options.now, options.db);
       await safeRepaceAfterBatchSend(row, options.now, options.db, options.repaceAfterSendImpl);
-      return "sent";
+      return { outcome: "sent" };
     }
     await deadLetterScheduledEmail(row.id, MISSING_DRAFT_REASON, options.now, options.db);
-    return "failed";
+    return { outcome: "failed", errorCode: MISSING_DRAFT_REASON };
   }
   if (row.draftVersion === null || row.draftVersion < 1) {
     await deadLetterScheduledEmail(row.id, "invalid", options.now, options.db);
-    return "failed";
+    return { outcome: "failed", errorCode: "invalid" };
   }
 
   let result: SendDraftServiceResult;
@@ -215,13 +292,13 @@ async function processScheduledEmail(
       options.now,
       options.db,
     );
-    return failureOutcome(updated.state);
+    return { outcome: failureOutcome(updated.state), errorCode: "send-failed" };
   }
 
   if (result.ok) {
     await markScheduledEmailSent(row.id, options.now, options.db);
     await safeRepaceAfterBatchSend(row, options.now, options.db, options.repaceAfterSendImpl);
-    return "sent";
+    return { outcome: "sent" };
   }
 
   // Only stable codes are stored. Provider responses, addresses and
@@ -232,7 +309,7 @@ async function processScheduledEmail(
     // ran. Return the row untouched instead of consuming a retry or creating a
     // backoff that would delay it after resume.
     await returnScheduledEmailToQueue(row.id, options.now, options.db);
-    return "paused";
+    return { outcome: "paused" };
   }
   if (TRANSIENT.has(code)) {
     const updated = await markScheduledEmailFailed(
@@ -242,11 +319,11 @@ async function processScheduledEmail(
       options.now,
       options.db,
     );
-    return failureOutcome(updated.state);
+    return { outcome: failureOutcome(updated.state), errorCode: code };
   }
 
   await deadLetterScheduledEmail(row.id, code, options.now, options.db);
-  return "failed";
+  return { outcome: "failed", errorCode: code };
 }
 
 /**
@@ -287,6 +364,7 @@ export async function runScheduledSendTick(
       failed: 0,
       skipped: 0,
       durationMs: clock() - startedAt,
+      autoPauseReason: null,
     };
   }
 
@@ -298,6 +376,7 @@ export async function runScheduledSendTick(
   let sent = 0;
   let retried = 0;
   let failed = 0;
+  let autoPauseReason: AutoPauseReason | null = null;
 
   for (let index = 0; index < limit; index += 1) {
     // The first row is always attempted, matching the sync tick: a zero budget
@@ -317,19 +396,45 @@ export async function runScheduledSendTick(
         sendOptions,
         repaceAfterSendImpl,
       });
-      if (outcome === "sent") sent += 1;
-      else if (outcome === "retried") retried += 1;
-      else if (outcome === "paused") {
+
+      if (outcome.outcome === "sent") {
+        sent += 1;
+        await safeRecordBatchSuccess(row, db);
+      } else if (outcome.outcome === "retried") {
+        retried += 1;
+        const autoPause = await safeRecordBatchFailure(
+          row,
+          outcome.errorCode ?? "send-failed",
+          now,
+          db,
+        );
+        if (autoPause?.paused) {
+          paused = true;
+          autoPauseReason = autoPause.reason;
+          break;
+        }
+      } else if (outcome.outcome === "paused") {
         // The pause was enabled mid-tick. Stop claiming; the returned row is
         // already back in `scheduled` for the next tick after resume.
         paused = true;
         break;
       } else {
         failed += 1;
+        const autoPause = await safeRecordBatchFailure(
+          row,
+          outcome.errorCode ?? "send-failed",
+          now,
+          db,
+        );
         // A definitive failure, an exhausted retry budget or a missing draft
         // can be the last row in a batch. Complete a drained batch here as well
         // as after a successful send, without changing the failed outcome.
         await safeCompleteScheduleBatchIfFinished(row.batchId, db);
+        if (autoPause?.paused) {
+          paused = true;
+          autoPauseReason = autoPause.reason;
+          break;
+        }
       }
     } catch {
       // A database failure while recording the outcome must not abort the tick.
@@ -348,5 +453,6 @@ export async function runScheduledSendTick(
     failed,
     skipped: Math.max(considered - attempted, 0),
     durationMs: clock() - startedAt,
+    autoPauseReason,
   };
 }

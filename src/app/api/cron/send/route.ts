@@ -38,6 +38,7 @@ async function run(request: Request): Promise<NextResponse> {
         failed: summary.failed,
         skipped: summary.skipped,
         durationMs: summary.durationMs,
+        autoPauseReason: summary.autoPauseReason,
       },
       { headers: HEADERS },
     );
