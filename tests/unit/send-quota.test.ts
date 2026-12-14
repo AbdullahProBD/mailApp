@@ -749,4 +749,112 @@ describe("owner daily cap enforcement", () => {
       dailyCap: 10_000,
     });
   });
+
+  it("defers an over-cap row to the next UTC day instead of retrying inside the day", async () => {
+    await setOwnerDailyCap(1);
+    const accountId = await seedAccount();
+    const firstDraft = await seedDraft(accountId);
+    const secondDraft = await seedDraft(accountId);
+    const calls = { count: 0 };
+    const fetchImpl = scriptedFetch(200, calls);
+    const due = new Date(NOW.getTime() - MINUTE);
+
+    await enqueueScheduledEmail(
+      {
+        accountId,
+        draftId: firstDraft,
+        draftVersion: 1,
+        draftPayload: {},
+        sendAtUtc: due,
+        timeZone: "Europe/London",
+        localSendTime: due,
+        idempotencyKey: randomUUID(),
+      },
+      database.db,
+    );
+    const second = await enqueueScheduledEmail(
+      {
+        accountId,
+        draftId: secondDraft,
+        draftVersion: 1,
+        draftPayload: {},
+        sendAtUtc: new Date(due.getTime() + 1),
+        timeZone: "Europe/London",
+        localSendTime: due,
+        idempotencyKey: randomUUID(),
+      },
+      database.db,
+    );
+
+    const tick = await runScheduledSendTick({
+      now: NOW,
+      limit: 2,
+      db: database.db,
+      sendOptions: { fetchImpl },
+    });
+    expect(tick).toMatchObject({
+      attempted: 2,
+      sent: 1,
+      retried: 0,
+      deferred: 1,
+      failed: 0,
+      paused: false,
+    });
+    expect(calls.count).toBe(1);
+
+    const [deferred] = await database.db
+      .select()
+      .from(scheduledEmails)
+      .where(eq(scheduledEmails.id, second.id));
+    expect(deferred).toMatchObject({
+      state: "scheduled",
+      attempts: 0,
+      lastError: null,
+      nextAttemptAt: null,
+    });
+    // NOW is 2026-05-04T09:00Z, so the next UTC day starts at midnight.
+    expect(deferred?.sendAtUtc.toISOString()).toBe("2026-05-05T00:00:00.000Z");
+  });
+
+  it("still retries a rate-limited row while the day has quota left", async () => {
+    await setOwnerDailyCap(3);
+    const accountId = await seedAccount();
+    const fetchImpl = scriptedFetch(200, { count: 0 });
+    expect((await seedAndSend(accountId, NOW, fetchImpl)).ok).toBe(true);
+    expect(
+      (await seedAndSend(accountId, new Date(NOW.getTime() + INTERVAL_MS), fetchImpl)).ok,
+    ).toBe(true);
+
+    const draftId = await seedDraft(accountId);
+    const due = new Date(NOW.getTime() - MINUTE);
+    const row = await enqueueScheduledEmail(
+      {
+        accountId,
+        draftId,
+        draftVersion: 1,
+        draftPayload: {},
+        sendAtUtc: due,
+        timeZone: "Europe/London",
+        localSendTime: due,
+        idempotencyKey: randomUUID(),
+      },
+      database.db,
+    );
+
+    const tick = await runScheduledSendTick({
+      now: new Date(NOW.getTime() + 2 * INTERVAL_MS),
+      limit: 1,
+      db: database.db,
+      sendDraftImpl: () =>
+        Promise.resolve({ ok: false as const, error: "rate-limited" as const, status: 429 }),
+    });
+    expect(tick).toMatchObject({ retried: 1, deferred: 0, sent: 0, failed: 0 });
+
+    const [updated] = await database.db
+      .select()
+      .from(scheduledEmails)
+      .where(eq(scheduledEmails.id, row.id));
+    expect(updated).toMatchObject({ state: "scheduled", lastError: "rate-limited", attempts: 1 });
+    expect(updated?.nextAttemptAt).not.toBeNull();
+  });
 });

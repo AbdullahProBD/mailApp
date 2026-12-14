@@ -93,6 +93,20 @@ export const serverEnvSchema = z.object({
     .max(100_000, "MAX_PENDING_SCHEDULED_EMAILS must be at most 100000")
     .default(2000),
   /**
+   * A drip batch above this many recipients needs a fresh owner step-up before
+   * it is created. Bounded by `MAX_BATCH_SIZE`; the effective threshold is the
+   * smaller of the two.
+   */
+  BATCH_STEP_UP_THRESHOLD: z.coerce
+    .number()
+    .int()
+    .min(1, "BATCH_STEP_UP_THRESHOLD must be at least 1")
+    .max(500, "BATCH_STEP_UP_THRESHOLD must be at most 500")
+    // Kept in step with `BATCH_STEP_UP_THRESHOLD_DEFAULT` in `lib/mail/batch.ts`.
+    // This schema runs in the `next.config.ts` transpile context, which cannot
+    // resolve the `@/` aliases that module uses.
+    .default(50),
+  /**
    * How many hours late a scheduled row may be before the dispatcher holds it
    * for owner confirmation instead of sending it automatically.
    */

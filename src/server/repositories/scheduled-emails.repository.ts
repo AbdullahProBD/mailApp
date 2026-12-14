@@ -546,6 +546,37 @@ export async function returnScheduledEmailToQueue(
     .where(and(eq(scheduledEmails.id, emailId), eq(scheduledEmails.state, "sending")));
 }
 
+/**
+ * Defers a claimed row to a later instant without spending a retry.
+ *
+ * The dispatcher uses this when the account's per-day quota is exhausted: the
+ * row is not a failure, so the claim's attempt increment is reversed, any
+ * backoff is cleared and the row is moved to the next UTC day. Moving
+ * `send_at_utc` (not just `next_attempt_at`) keeps the row out of the overdue
+ * hold pass, which only looks at the stored send instant. The naive local wall
+ * clock advances by the same delta so the display value stays in step.
+ */
+export async function deferScheduledEmailToSendTime(
+  emailId: string,
+  until: Date,
+  now: Date = new Date(),
+  db: DbExecutor = getDb(),
+): Promise<void> {
+  await db
+    .update(scheduledEmails)
+    .set({
+      state: "scheduled",
+      sendAtUtc: until,
+      localSendTime: sql`${scheduledEmails.localSendTime} + (${until.toISOString()}::timestamptz - ${scheduledEmails.sendAtUtc})`,
+      nextAttemptAt: null,
+      leaseExpiresAt: null,
+      attempts: sql`GREATEST(${scheduledEmails.attempts} - 1, 0)`,
+      lastError: null,
+      updatedAt: now,
+    })
+    .where(and(eq(scheduledEmails.id, emailId), eq(scheduledEmails.state, "sending")));
+}
+
 export async function markScheduledEmailSent(
   emailId: string,
   now: Date = new Date(),

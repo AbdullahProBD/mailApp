@@ -13,6 +13,7 @@ import {
   type KeyboardEvent,
 } from "react";
 
+import { beginStepUpAction, completeStepUpAction } from "@/app/settings/actions";
 import { Icon } from "@/components/icons/icon";
 import { Button } from "@/components/ui/button";
 import { DateTimePicker } from "@/components/ui/datetime-picker";
@@ -26,13 +27,15 @@ import { formatDateTime, formatTime } from "@/lib/datetime/format";
 import { resolveDateTimePreset } from "@/lib/datetime/presets";
 import { dateKeyInZone, dateTimePartsInZone, type DateTimeValue } from "@/lib/datetime/timezone";
 import { attachmentLimitError, formatFileSize, type DraftAttachment } from "@/lib/mail/attachments";
-import { MAX_BATCH_RECIPIENTS } from "@/lib/mail/batch";
+import { BATCH_STEP_UP_THRESHOLD_DEFAULT, MAX_BATCH_RECIPIENTS } from "@/lib/mail/batch";
 import {
   BATCH_ERRORS,
   batchAttachmentGate,
   batchErrorMessage,
   batchIdempotencyKey,
   batchIntervalOptions,
+  batchQuotaCheck,
+  batchQuotaOverflowMessage,
   batchRecipientPayload,
   batchTimelineSummary,
   batchWallClockParts,
@@ -250,6 +253,18 @@ export function ComposeWindow({
   );
   const [batchError, setBatchError] = useState<string | null>(null);
   const [batchCreating, setBatchCreating] = useState(false);
+  const [confirmBatchOpen, setConfirmBatchOpen] = useState(false);
+  const [batchStepUpRequired, setBatchStepUpRequired] = useState(false);
+  const [batchOverflowAcknowledged, setBatchOverflowAcknowledged] = useState(false);
+  const [batchServerOverflow, setBatchServerOverflow] = useState(false);
+  const [stepUpPassword, setStepUpPassword] = useState("");
+  const [stepUpCode, setStepUpCode] = useState("");
+  const [stepUpChallenge, setStepUpChallenge] = useState<{
+    challengeId: string;
+    challengeToken: string;
+  } | null>(null);
+  const [stepUpBusy, setStepUpBusy] = useState(false);
+  const [stepUpError, setStepUpError] = useState<string | null>(null);
   const [pendingWarnings, setPendingWarnings] = useState<SendWarningKey[] | null>(null);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [discarding, setDiscarding] = useState(false);
@@ -314,6 +329,18 @@ export function ComposeWindow({
   const batchPausedMessage = BATCH_ERRORS["send-paused"] ?? batchErrorMessage("send-paused");
   const batchPaused = bootstrap.sendPaused === true || batchError === batchPausedMessage;
   const batchAttachmentWarning = batchAttachmentGate(draft.attachments.length);
+  const batchQuota = batchQuotaCheck({
+    sentCount: account?.dailySentCount ?? 0,
+    cap: account?.dailySendCap ?? 0,
+    total: batchPreview.recipients.length,
+    startAt: batchValue.instant,
+    now: batchNow,
+  });
+  const batchStepUpThreshold = bootstrap.batchStepUpThreshold ?? BATCH_STEP_UP_THRESHOLD_DEFAULT;
+  const batchNeedsStepUp = batchPreview.recipients.length > batchStepUpThreshold;
+  // The client warns from its own data; the server may still report a fresh
+  // overflow, so either source reveals the acknowledgement step.
+  const batchOverflow = batchQuota.overflow || batchServerOverflow;
 
   const applyFields = useCallback((fields: DraftFields, version?: number) => {
     editSeqRef.current += 1;
@@ -831,7 +858,73 @@ export function ComposeWindow({
     setBatchNow(now);
     setBatchValue(initialScheduleValue(bootstrap.timeZone, now));
     setBatchError(null);
+    setBatchStepUpRequired(false);
+    setBatchOverflowAcknowledged(false);
+    setBatchServerOverflow(false);
+    setStepUpChallenge(null);
+    setStepUpCode("");
+    setStepUpPassword("");
+    setStepUpError(null);
+    setConfirmBatchOpen(false);
     setBatchOpen(true);
+  }
+
+  /** Opens the read-only confirmation step after the form is valid. */
+  function openConfirmBatchDialog(): void {
+    if (batchCreating) return;
+    setBatchError(null);
+    setBatchStepUpRequired(false);
+    setBatchOverflowAcknowledged(false);
+    setBatchServerOverflow(false);
+    setStepUpChallenge(null);
+    setStepUpCode("");
+    setStepUpPassword("");
+    setStepUpError(null);
+    setConfirmBatchOpen(true);
+  }
+
+  async function beginBatchStepUp(): Promise<void> {
+    if (stepUpBusy) return;
+    setStepUpBusy(true);
+    setStepUpError(null);
+    try {
+      const result = await beginStepUpAction({ password: stepUpPassword });
+      if (!result.ok) {
+        setStepUpError("That password did not match. Try again.");
+        return;
+      }
+      setStepUpPassword("");
+      setStepUpChallenge({
+        challengeId: result.challengeId,
+        challengeToken: result.challengeToken,
+      });
+    } catch {
+      setStepUpError("Could not start the security check. Try again.");
+    } finally {
+      setStepUpBusy(false);
+    }
+  }
+
+  async function completeBatchStepUp(): Promise<void> {
+    if (stepUpBusy || !stepUpChallenge) return;
+    setStepUpBusy(true);
+    setStepUpError(null);
+    try {
+      const result = await completeStepUpAction({ ...stepUpChallenge, code: stepUpCode });
+      if (!result.ok) {
+        setStepUpError("That code is not valid. Try again.");
+        return;
+      }
+      setStepUpChallenge(null);
+      setStepUpCode("");
+      setStepUpPassword("");
+      setBatchStepUpRequired(false);
+      await handleCreateBatch();
+    } catch {
+      setStepUpError("Could not confirm the security check. Try again.");
+    } finally {
+      setStepUpBusy(false);
+    }
   }
 
   /**
@@ -905,6 +998,7 @@ export function ComposeWindow({
           localTime,
           intervalSeconds: batchIntervalSeconds,
           recipients: batchRecipientPayload(latestRecipients),
+          acknowledgeDailyOverflow: batchOverflowAcknowledged,
         }),
       });
       const payload = (await response.json().catch(() => null)) as {
@@ -926,6 +1020,18 @@ export function ComposeWindow({
         // Only forget the key when the server proved no batch exists. Network
         // and unknown outcomes keep it so a retry cannot create a second one.
         if (!retainBatchKey(code)) batchKeyRef.current = null;
+        if (code === "step-up-required") {
+          // Nothing was created. The confirmation dialog reveals the step-up
+          // form and retries with the same idempotency key.
+          setBatchStepUpRequired(true);
+          setStepUpError(null);
+          return;
+        }
+        if (code === "daily-cap-confirmation") {
+          // The fresh server count overflowed; the owner must acknowledge.
+          setBatchServerOverflow(true);
+          setBatchOverflowAcknowledged(false);
+        }
         setBatchError(batchErrorMessage(code));
         return;
       }
@@ -933,6 +1039,10 @@ export function ComposeWindow({
       batchKeyRef.current = null;
       clearRecovery(draftRef.current.id);
       setBatchOpen(false);
+      setConfirmBatchOpen(false);
+      setBatchStepUpRequired(false);
+      setBatchOverflowAcknowledged(false);
+      setBatchServerOverflow(false);
       const startAt = new Date(payload.startAtUtc);
       // Use the server's final instant so a replayed batch shows its original
       // schedule even if the dialog values changed after a lost response.
@@ -1043,6 +1153,17 @@ export function ComposeWindow({
     new Date(batchNow.getTime() + MAX_SCHEDULE_AHEAD_MS),
     batchValue.timeZone,
   );
+  const batchStartLabel = formatDateTime(batchValue.instant, {
+    timeZone: batchValue.timeZone,
+    hourCycle: bootstrap.hourCycle,
+    locale: bootstrap.locale,
+  });
+  const batchEndLabel = formatTime(batchSummary.lastAt, {
+    timeZone: batchValue.timeZone,
+    hourCycle: bootstrap.hourCycle,
+    locale: bootstrap.locale,
+  });
+  const batchAccountLabel = account ? `${account.displayName} <${account.address}>` : "Unavailable";
 
   return (
     <div
@@ -1659,11 +1780,9 @@ export function ComposeWindow({
                 batchPreview.recipients.length === 0 ||
                 batchPreview.recipients.length > MAX_BATCH_RECIPIENTS
               }
-              onClick={() => {
-                void handleCreateBatch();
-              }}
+              onClick={openConfirmBatchDialog}
             >
-              Create batch
+              Review batch
             </Button>
           </>
         }
@@ -1839,6 +1958,193 @@ export function ComposeWindow({
             </p>
           ) : null}
         </fieldset>
+      </Dialog>
+
+      <Dialog
+        open={confirmBatchOpen}
+        onOpenChange={(open) => {
+          if (!open && !batchCreating && !stepUpBusy) {
+            setConfirmBatchOpen(false);
+            setBatchError(null);
+            setStepUpError(null);
+          }
+        }}
+        title="Confirm batch"
+        description="Review the batch, then create it. Each recipient gets a private copy."
+        dismissible={!batchCreating && !stepUpBusy}
+        className="max-h-[calc(100dvh-2rem)] overflow-y-auto"
+        footer={
+          <>
+            <Button
+              variant="secondary"
+              disabled={batchCreating || stepUpBusy}
+              onClick={() => {
+                setConfirmBatchOpen(false);
+                setBatchError(null);
+                setStepUpError(null);
+              }}
+            >
+              Back
+            </Button>
+            <Button
+              variant="primary"
+              loading={batchCreating}
+              disabled={
+                batchPaused ||
+                (!batchOverflowAcknowledged && batchOverflow) ||
+                (batchNeedsStepUp && batchStepUpRequired)
+              }
+              onClick={() => {
+                void handleCreateBatch();
+              }}
+            >
+              Create batch
+            </Button>
+          </>
+        }
+      >
+        <dl className="space-y-2 text-sm">
+          <div className="flex items-baseline justify-between gap-4">
+            <dt className="text-muted-foreground">Messages</dt>
+            <dd className="font-medium tabular-nums text-foreground">{batchSummary.total}</dd>
+          </div>
+          <div className="flex items-baseline justify-between gap-4">
+            <dt className="text-muted-foreground">Sending from</dt>
+            <dd className="min-w-0 truncate font-medium text-foreground" title={batchAccountLabel}>
+              {batchAccountLabel}
+            </dd>
+          </div>
+          <div className="flex items-baseline justify-between gap-4">
+            <dt className="text-muted-foreground">Start</dt>
+            <dd className="text-foreground">{batchStartLabel}</dd>
+          </div>
+          <div className="flex items-baseline justify-between gap-4">
+            <dt className="text-muted-foreground">End</dt>
+            <dd className="text-foreground">{batchEndLabel}</dd>
+          </div>
+          <div className="flex items-baseline justify-between gap-4">
+            <dt className="text-muted-foreground">Spacing</dt>
+            <dd className="text-foreground">{batchSummary.rate}</dd>
+          </div>
+          {account ? (
+            <div className="flex items-baseline justify-between gap-4">
+              <dt className="text-muted-foreground">Daily quota</dt>
+              <dd className="text-foreground">
+                {batchQuota.sameDay
+                  ? `${String(batchQuota.sentCount)} of ${String(batchQuota.cap)} used today (UTC)`
+                  : `${String(batchQuota.cap)} per day available on the start date (UTC)`}
+              </dd>
+            </div>
+          ) : null}
+        </dl>
+
+        {batchOverflow ? (
+          <div
+            role="alert"
+            className="mt-4 rounded-md border border-warning/40 bg-warning-soft px-3 py-2 text-xs text-warning"
+          >
+            <p className="font-semibold">This batch exceeds today&apos;s remaining daily limit</p>
+            <p className="mt-1 leading-5">
+              {batchQuota.overflow
+                ? batchQuotaOverflowMessage(batchQuota)
+                : "The account's remaining daily limit is lower than this batch. The remainder will continue on the next UTC day."}
+            </p>
+            <label className="mt-2 flex items-start gap-2">
+              <input
+                type="checkbox"
+                checked={batchOverflowAcknowledged}
+                disabled={batchCreating}
+                onChange={(event) => {
+                  setBatchOverflowAcknowledged(event.target.checked);
+                  setBatchError(null);
+                }}
+                className="mt-0.5 size-4 shrink-0 rounded border-border"
+              />
+              <span>Continue the remainder on the next UTC day</span>
+            </label>
+          </div>
+        ) : null}
+
+        {batchStepUpRequired ? (
+          <div className="mt-4 rounded-md border border-border bg-surface-2 px-3 py-3">
+            <p className="text-sm font-semibold text-foreground">Verify it is you</p>
+            <p className="mt-1 text-xs text-muted-foreground">
+              A batch of this size needs a fresh security check before it is created.
+            </p>
+            {stepUpChallenge ? (
+              <form
+                className="mt-3 space-y-2"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  void completeBatchStepUp();
+                }}
+              >
+                <label
+                  className="block text-xs font-medium text-muted-foreground"
+                  htmlFor={`${batchRecipientsId}-step-up-code`}
+                >
+                  Authentication code
+                </label>
+                <input
+                  id={`${batchRecipientsId}-step-up-code`}
+                  value={stepUpCode}
+                  onChange={(event) => {
+                    setStepUpCode(event.target.value);
+                    setStepUpError(null);
+                  }}
+                  autoComplete="one-time-code"
+                  inputMode="numeric"
+                  disabled={stepUpBusy}
+                  className="h-9 w-full rounded-md border border-border bg-surface px-3 text-sm text-foreground outline-none focus:border-accent focus:ring-2 focus:ring-[var(--accent-ring)]"
+                />
+                <Button type="submit" variant="primary" size="sm" loading={stepUpBusy}>
+                  Confirm and create
+                </Button>
+              </form>
+            ) : (
+              <form
+                className="mt-3 space-y-2"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  void beginBatchStepUp();
+                }}
+              >
+                <label
+                  className="block text-xs font-medium text-muted-foreground"
+                  htmlFor={`${batchRecipientsId}-step-up-password`}
+                >
+                  Your password
+                </label>
+                <input
+                  id={`${batchRecipientsId}-step-up-password`}
+                  type="password"
+                  value={stepUpPassword}
+                  onChange={(event) => {
+                    setStepUpPassword(event.target.value);
+                    setStepUpError(null);
+                  }}
+                  autoComplete="current-password"
+                  disabled={stepUpBusy}
+                  className="h-9 w-full rounded-md border border-border bg-surface px-3 text-sm text-foreground outline-none focus:border-accent focus:ring-2 focus:ring-[var(--accent-ring)]"
+                />
+                <Button type="submit" variant="primary" size="sm" loading={stepUpBusy}>
+                  Continue
+                </Button>
+              </form>
+            )}
+          </div>
+        ) : null}
+
+        {batchError ? (
+          <p role="alert" className="mt-3 text-sm text-danger">
+            {batchError}
+          </p>
+        ) : null}
+        {stepUpError ? (
+          <p role="alert" className="mt-2 text-sm text-danger">
+            {stepUpError}
+          </p>
+        ) : null}
       </Dialog>
 
       <Dialog

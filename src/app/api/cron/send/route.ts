@@ -35,6 +35,7 @@ async function run(request: Request): Promise<NextResponse> {
         attempted: summary.attempted,
         sent: summary.sent,
         retried: summary.retried,
+        deferred: summary.deferred,
         failed: summary.failed,
         skipped: summary.skipped,
         held: summary.held,

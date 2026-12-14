@@ -9,6 +9,8 @@ import {
   batchIdempotencyKey,
   batchIntervalOptions,
   batchRecipientPayload,
+  batchQuotaCheck,
+  batchQuotaOverflowMessage,
   batchSpacingRate,
   batchTimelineSummary,
   batchWallClockParts,
@@ -264,6 +266,8 @@ describe("batch error mapping", () => {
       "send-paused",
       "rate-limited",
       "unavailable",
+      "step-up-required",
+      "daily-cap-confirmation",
     ];
     for (const code of codes) {
       expect(batchErrorMessage(code)).toBe(BATCH_ERRORS[code]);
@@ -272,5 +276,61 @@ describe("batch error mapping", () => {
     expect(batchErrorMessage("send-failed")).toBe(BATCH_FALLBACK_ERROR);
     expect(batchErrorMessage(null)).toBe(BATCH_FALLBACK_ERROR);
     expect(batchErrorMessage(undefined)).toBe(BATCH_FALLBACK_ERROR);
+  });
+});
+
+describe("batch daily quota check", () => {
+  it("reports remaining quota and the overflow that would continue the next day", () => {
+    const sameDay = batchQuotaCheck({
+      sentCount: 40,
+      cap: 50,
+      total: 30,
+      startAt: new Date("2026-03-10T15:00:00Z"),
+      now: new Date("2026-03-10T10:00:00Z"),
+    });
+    expect(sameDay).toEqual({
+      cap: 50,
+      sentCount: 40,
+      sameDay: true,
+      remaining: 10,
+      overflow: true,
+      overflowCount: 20,
+    });
+    expect(batchQuotaOverflowMessage(sameDay)).toContain("20 messages");
+    expect(batchQuotaOverflowMessage(sameDay)).not.toMatch(/\b\d{1,2}:\d{2}:\d{2}\b/u);
+  });
+
+  it("treats a batch that fits exactly as no overflow", () => {
+    expect(
+      batchQuotaCheck({
+        sentCount: 40,
+        cap: 50,
+        total: 10,
+        startAt: new Date("2026-03-10T15:00:00Z"),
+        now: new Date("2026-03-10T10:00:00Z"),
+      }),
+    ).toMatchObject({ remaining: 10, overflow: false, overflowCount: 0 });
+  });
+
+  it("uses a fresh cap when the batch starts on a later UTC day", () => {
+    const laterDay = batchQuotaCheck({
+      sentCount: 50,
+      cap: 50,
+      total: 30,
+      startAt: new Date("2026-03-11T15:00:00Z"),
+      now: new Date("2026-03-10T10:00:00Z"),
+    });
+    expect(laterDay).toMatchObject({
+      sameDay: false,
+      sentCount: 0,
+      remaining: 50,
+      overflow: false,
+    });
+  });
+
+  it("names a single overflow message without pluralising", () => {
+    const one = batchQuotaCheck({ sentCount: 9, cap: 10, total: 2 });
+    expect(batchQuotaOverflowMessage(one)).toContain("1 message");
+    expect(batchQuotaOverflowMessage(one)).not.toContain("1 messages");
   });
 });

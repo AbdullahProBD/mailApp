@@ -11,6 +11,7 @@ import {
   ownerProfile,
   scheduleBatches,
   scheduledEmails,
+  accountSendQuota,
 } from "@/lib/db/schema";
 import { createDripBatchSchema, type CreateDripBatchInput } from "@/lib/mail/batch";
 import type { DraftFields } from "@/lib/mail/compose";
@@ -46,11 +47,12 @@ beforeAll(async () => {
 beforeEach(async () => {
   await database.db.delete(scheduledEmails);
   await database.db.delete(scheduleBatches);
+  await database.db.delete(accountSendQuota);
   await database.db.delete(drafts);
   await database.db.delete(mailAccounts);
   await database.db
     .update(ownerProfile)
-    .set({ maxBatchSize: 500, sendPaused: false })
+    .set({ maxBatchSize: 500, sendPaused: false, defaultDailySendCap: 500 })
     .where(eq(ownerProfile.email, "owner@example.com"));
   resetServerEnvForTesting();
 });
@@ -959,5 +961,107 @@ describe("drip batch request schema", () => {
       startTimeZone: "Asia/Karachi",
     });
     expect(batch?.idempotencyKey).toMatch(/^[0-9a-f-]{36}$/u);
+  });
+});
+
+describe("batch creation step-up and daily-quota confirmation", () => {
+  function recipients(count: number) {
+    return Array.from({ length: count }, (_, index) => ({
+      address: `recipient-${String(index)}@example.com`,
+      name: null,
+    }));
+  }
+
+  async function setCap(cap: number) {
+    await database.db
+      .update(ownerProfile)
+      .set({ defaultDailySendCap: cap })
+      .where(eq(ownerProfile.email, "owner@example.com"));
+  }
+
+  async function seedSentToday(accountId: string, sentCount: number) {
+    await database.db.insert(accountSendQuota).values({
+      accountId,
+      // The batch starts on 2026-03-10 UTC, the same day as NOW.
+      quotaDate: "2026-03-10",
+      sentCount,
+      dailyCap: sentCount,
+    });
+  }
+
+  it("requires a fresh step-up above the threshold and creates nothing without it", async () => {
+    const account = await seedAccount();
+    const draftId = await seedDraft(account.id);
+
+    const blocked = await createDripBatch(body(draftId, recipients(51)), {
+      now: NOW,
+      db: database.db,
+      stepUpVerified: false,
+    });
+    expect(blocked).toEqual({ ok: false, error: "step-up-required", status: 403 });
+    expect(await database.db.select().from(scheduleBatches)).toHaveLength(0);
+    expect(await database.db.select().from(drafts)).toHaveLength(1);
+
+    const created = await createDripBatch(body(draftId, recipients(51)), {
+      now: NOW,
+      db: database.db,
+      stepUpVerified: true,
+    });
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    const audit = (await listAuditEntries(20, database.db)).find(
+      (entry) => entry.targetId === created.batchId,
+    );
+    expect(audit?.metadata).toMatchObject({ stepUpVerified: true });
+  });
+
+  it("creates a batch at the threshold without a step-up", async () => {
+    const account = await seedAccount();
+    const draftId = await seedDraft(account.id);
+
+    const created = await createDripBatch(body(draftId, recipients(50)), {
+      now: NOW,
+      db: database.db,
+    });
+    expect(created.ok).toBe(true);
+  });
+
+  it("rejects an unacknowledged batch above the day's remaining quota", async () => {
+    const account = await seedAccount();
+    const draftId = await seedDraft(account.id);
+    await setCap(2);
+    await seedSentToday(account.id, 1);
+
+    const blocked = await createDripBatch(body(draftId, recipients(2)), {
+      now: NOW,
+      db: database.db,
+    });
+    expect(blocked).toEqual({ ok: false, error: "daily-cap-confirmation", status: 422 });
+
+    const created = await createDripBatch(
+      body(draftId, recipients(2), { acknowledgeDailyOverflow: true }),
+      { now: NOW, db: database.db },
+    );
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    const audit = (await listAuditEntries(20, database.db)).find(
+      (entry) => entry.targetId === created.batchId,
+    );
+    expect(audit?.metadata).toMatchObject({ dailyOverflowAcknowledged: true });
+  });
+
+  it("draws on a fresh cap when the batch starts on a later UTC day", async () => {
+    const account = await seedAccount();
+    const draftId = await seedDraft(account.id);
+    await setCap(2);
+    await seedSentToday(account.id, 2);
+
+    // 2026-03-11 20:00 Asia/Karachi is the next UTC day, so today's exhausted
+    // count does not apply and the fresh cap has room for both messages.
+    const created = await createDripBatch(
+      body(draftId, recipients(2), { localDate: "2026-03-11", localTime: "20:00" }),
+      { now: NOW, db: database.db },
+    );
+    expect(created.ok).toBe(true);
   });
 });

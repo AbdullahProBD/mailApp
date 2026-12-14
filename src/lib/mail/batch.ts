@@ -22,6 +22,8 @@ export const MAX_BATCH_INTERVAL_SECONDS = 3600;
 export const MAX_BATCH_RECIPIENTS = 500;
 /** Active batches across the installation (`scheduled`/`running`/`paused`). */
 export const MAX_ACTIVE_BATCHES = 10;
+/** Batches above this recipient count need a fresh owner step-up. */
+export const BATCH_STEP_UP_THRESHOLD_DEFAULT = 50;
 /** Request body ceiling for the creation route. */
 // 500 recipients at the schema maxima (320-char address + 120-char name) plus
 // JSON escaping and request fields stay well under this; the route enforces the
@@ -45,6 +47,12 @@ export const createDripBatchSchema = z
     localTime: z.string().regex(LOCAL_TIME_PATTERN),
     intervalSeconds: z.int().min(MIN_BATCH_INTERVAL_SECONDS).max(MAX_BATCH_INTERVAL_SECONDS),
     recipients: z.array(batchRecipientSchema).min(1).max(MAX_BATCH_RECIPIENTS),
+    /**
+     * The owner confirmed that a batch larger than today's remaining daily
+     * quota should continue on the next UTC day. Without it, the server rejects
+     * an overflowing batch so the warning cannot be bypassed.
+     */
+    acknowledgeDailyOverflow: z.boolean().default(false),
   })
   .strict();
 

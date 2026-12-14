@@ -34,6 +34,10 @@ export interface ScheduleBatchAuditInput {
   intervalSeconds: number;
   /** Only the IANA zone; addresses, subjects, bodies and provider text stay out. */
   timeZone: string;
+  /** True when a large batch was created after a fresh owner step-up. */
+  stepUpVerified?: boolean;
+  /** True when the owner accepted that the remainder continues the next day. */
+  dailyOverflowAcknowledged?: boolean;
 }
 
 /**
@@ -87,6 +91,8 @@ export async function appendScheduleBatchAudit(
       total: input.total,
       intervalSeconds: input.intervalSeconds,
       timeZone: input.timeZone,
+      ...(input.stepUpVerified ? { stepUpVerified: true } : {}),
+      ...(input.dailyOverflowAcknowledged ? { dailyOverflowAcknowledged: true } : {}),
     },
   };
 

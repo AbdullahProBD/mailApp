@@ -144,6 +144,7 @@ provider text or credentials:
   "attempted": 3,
   "sent": 2,
   "retried": 1,
+  "deferred": 0,
   "failed": 0,
   "skipped": 0,
   "durationMs": 1840
@@ -188,8 +189,12 @@ the secret in the scheduler's secret store, not in SQL or source control.
   throttling or a temporary provider/network failure. Growing `failed` means
   rows were dead-lettered and need owner inspection (missing draft, account
   reconnection, invalid recipient, provider rejection).
+- `deferred > 0` means an account reached its per-day send cap and the affected
+  rows (and their batch remainder) moved to the next UTC day. It is not a
+  failure; a count that appears at the same time daily is the expected quota
+  rollover. Raise the owner's `defaultDailySendCap` if batches routinely defer.
 - A 500 from either endpoint has no body by design; check the platform logs.
-- Apply migrations `0019` through `0031` before enabling either scheduler.
+- Apply migrations `0019` through `0033` before enabling either scheduler.
 
 ## Deferred
 

@@ -1,10 +1,11 @@
 import "server-only";
 
-import { getDb, type DbExecutor } from "@/lib/db/client";
+import { getDb, withTransaction, type DbExecutor } from "@/lib/db/client";
 import { getServerEnv } from "@/lib/env";
 import { logger } from "@/lib/logger";
 import type { AutoPauseReason } from "@/lib/mail/batches";
 import type { MailSendErrorCode } from "@/lib/mail/send";
+import { startOfNextSendQuotaDay } from "@/lib/mail/send-quota";
 import { findSendReceipt } from "@/server/repositories/draft-send.repository";
 import {
   completeScheduleBatchIfFinished,
@@ -18,6 +19,7 @@ import {
   claimDueScheduledEmails,
   countDueScheduledEmails,
   deadLetterScheduledEmail,
+  deferScheduledEmailToSendTime,
   holdOverdueScheduledEmails,
   markScheduledEmailFailed,
   markScheduledEmailSent,
@@ -26,6 +28,10 @@ import {
   type ScheduledEmail,
   type ScheduledEmailState,
 } from "@/server/repositories/scheduled-emails.repository";
+import {
+  getSendQuotaUsage,
+  isSendQuotaExhausted,
+} from "@/server/repositories/send-quota.repository";
 import { safeCompleteScheduleBatchIfFinished } from "./batch-completion";
 import { appendScheduleBatchActionAudit } from "./schedule-audit";
 import { isSendPaused } from "./send-pause.service";
@@ -117,9 +123,17 @@ export interface ScheduledSendSummary {
   sent: number;
   /** Transient failures put back on the queue with backoff. */
   retried: number;
+  /**
+   * Rows moved to the next UTC day because the account's daily cap was reached.
+   * Not a failure: the batch remainder continues on the fresh quota day.
+   */
+  deferred: number;
   /** Definitive failures and missing drafts, dead-lettered immediately. */
   failed: number;
-  /** Due rows left for the next tick because the budget or limit ran out. */
+  /**
+   * Due rows left for the next tick because the budget or limit ran out, or
+   * because a deferral re-anchored the remainder to the next day.
+   */
   skipped: number;
   /** Rows held for owner confirmation because they were too far overdue. */
   held: number;
@@ -137,9 +151,36 @@ function failureOutcome(state: ScheduledEmailState): "retried" | "failed" {
 }
 
 interface ProcessedScheduledEmail {
-  outcome: "sent" | "retried" | "failed" | "paused";
+  outcome: "sent" | "retried" | "failed" | "paused" | "deferred";
   /** Stable failure code for the batch failure/pause policy; never provider text. */
   errorCode?: string;
+}
+
+/**
+ * Moves a row whose account is out of daily quota to the next UTC day.
+ *
+ * This is not a provider rate-limit, so it must not pause the batch or count
+ * against the failure streak. The row moves to the fresh quota day and, when it
+ * belongs to a batch, the whole waiting remainder is re-anchored there at the
+ * stored spacing so the batch continues rather than bursting at midnight.
+ */
+async function deferAfterDailyCap(row: ScheduledEmail, now: Date, db: DbExecutor): Promise<void> {
+  const nextDay = startOfNextSendQuotaDay(now);
+  // The row move and the remainder re-anchor share one transaction so a failure
+  // cannot leave the head deferred while the remainder stays on the old day.
+  await withTransaction(db, async (transaction) => {
+    await deferScheduledEmailToSendTime(row.id, nextDay, now, transaction);
+    if (row.batchId === null || row.batchPosition === null) return;
+    const batch = await findScheduleBatchById(row.batchId, transaction);
+    if (!batch) return;
+    await repaceBatchRemainder(
+      batch.id,
+      row.batchPosition,
+      nextDay,
+      batch.intervalSeconds,
+      transaction,
+    );
+  });
 }
 
 /**
@@ -320,6 +361,23 @@ async function processScheduledEmail(
     await returnScheduledEmailToQueue(row.id, options.now, options.db);
     return { outcome: "paused" };
   }
+  if (code === "rate-limited") {
+    // `rate-limited` covers both provider throttling and the account's daily
+    // cap. An exhausted day is not a failure: defer the row and the batch
+    // remainder to the next UTC quota day instead of pausing the batch.
+    let exhausted = false;
+    try {
+      exhausted = isSendQuotaExhausted(
+        await getSendQuotaUsage(row.accountId, options.now, options.db),
+      );
+    } catch {
+      exhausted = false;
+    }
+    if (exhausted) {
+      await deferAfterDailyCap(row, options.now, options.db);
+      return { outcome: "deferred" };
+    }
+  }
   if (TRANSIENT.has(code)) {
     const updated = await markScheduledEmailFailed(
       row.id,
@@ -370,6 +428,7 @@ export async function runScheduledSendTick(
       attempted: 0,
       sent: 0,
       retried: 0,
+      deferred: 0,
       failed: 0,
       skipped: 0,
       held: 0,
@@ -416,6 +475,7 @@ export async function runScheduledSendTick(
   let attempted = 0;
   let sent = 0;
   let retried = 0;
+  let deferred = 0;
   let failed = 0;
   let autoPauseReason: AutoPauseReason | null = null;
 
@@ -441,6 +501,10 @@ export async function runScheduledSendTick(
       if (outcome.outcome === "sent") {
         sent += 1;
         await safeRecordBatchSuccess(row, db);
+      } else if (outcome.outcome === "deferred") {
+        // The account hit its daily cap. The row and its batch remainder moved
+        // to the next UTC day; this is not a failure and does not pause a batch.
+        deferred += 1;
       } else if (outcome.outcome === "retried") {
         retried += 1;
         const autoPause = await safeRecordBatchFailure(
@@ -492,6 +556,7 @@ export async function runScheduledSendTick(
     attempted,
     sent,
     retried,
+    deferred,
     failed,
     skipped: Math.max(considered - attempted, 0),
     held,

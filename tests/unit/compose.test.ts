@@ -191,10 +191,13 @@ describe("draft repository", () => {
   it("builds a credential-free composer bootstrap", async () => {
     const bootstrap = await getComposeBootstrap(database.db);
     expect(bootstrap.accounts.length).toBeGreaterThan(0);
+    expect(bootstrap.batchStepUpThreshold).toBe(50);
     for (const account of bootstrap.accounts) {
       expect(account).not.toHaveProperty("credentials");
       expect(account).not.toHaveProperty("oauthTokens");
       expect(account.aliases.every((alias) => !("createdAt" in alias))).toBe(true);
+      expect(account.dailySendCap).toBe(500);
+      expect(account.dailySentCount).toBe(0);
     }
     // Without an owner profile the composer falls back to safe defaults.
     expect(bootstrap).toMatchObject({ timeZone: "UTC", locale: "en-GB", hourCycle: 24 });

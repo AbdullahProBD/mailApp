@@ -35,6 +35,7 @@ describe("server environment validation", () => {
     expect(env.SEND_DAILY_CAP).toBe(500);
     expect(env.SEND_MIN_INTERVAL_SECONDS).toBe(3);
     expect(env.SCHEDULED_OVERDUE_HOLD_HOURS).toBe(6);
+    expect(env.BATCH_STEP_UP_THRESHOLD).toBe(50);
   });
 
   it("accepts send-quota values at their bounds", () => {
@@ -87,6 +88,15 @@ describe("server environment validation", () => {
       parseServerEnv({ ...REQUIRED_ENV, SCHEDULED_OVERDUE_HOLD_HOURS: "720" })
         .SCHEDULED_OVERDUE_HOLD_HOURS,
     ).toBe(720);
+    expect(() => parseServerEnv({ ...REQUIRED_ENV, BATCH_STEP_UP_THRESHOLD: "0" })).toThrow(
+      /BATCH_STEP_UP_THRESHOLD/,
+    );
+    expect(() => parseServerEnv({ ...REQUIRED_ENV, BATCH_STEP_UP_THRESHOLD: "501" })).toThrow(
+      /BATCH_STEP_UP_THRESHOLD/,
+    );
+    expect(
+      parseServerEnv({ ...REQUIRED_ENV, BATCH_STEP_UP_THRESHOLD: "500" }).BATCH_STEP_UP_THRESHOLD,
+    ).toBe(500);
   });
 
   it("fails fast and names the missing variable", () => {

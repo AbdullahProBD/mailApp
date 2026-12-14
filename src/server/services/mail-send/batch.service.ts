@@ -8,6 +8,7 @@ import { getDb, withTransaction, type DbExecutor } from "@/lib/db/client";
 import { getServerEnv } from "@/lib/env";
 import {
   MAX_ACTIVE_BATCHES,
+  MAX_BATCH_RECIPIENTS,
   batchTimeline,
   createDripBatchSchema,
   type CreateDripBatchInput,
@@ -22,6 +23,7 @@ import { normalizeMailAddress } from "@/lib/mail/edit-as-new";
 import { cleanQuoteName } from "@/lib/mail/quote";
 import { escapeHtml } from "@/lib/mail/sanitize";
 import { resolveScheduledSend } from "@/lib/mail/schedule";
+import { sendQuotaDate } from "@/lib/mail/send-quota";
 import { createDraftWithFields, getDraft } from "@/server/repositories/drafts.repository";
 import { listAllAliases } from "@/server/repositories/mail-account-aliases.repository";
 import { getMailAccount, listMailAccounts } from "@/server/repositories/mail-accounts.repository";
@@ -37,6 +39,8 @@ import {
   type ScheduleBatch,
 } from "@/server/repositories/schedule-batches.repository";
 import { enqueueScheduledEmail } from "@/server/repositories/scheduled-emails.repository";
+import { getSendQuotaUsage } from "@/server/repositories/send-quota.repository";
+import { isOwnerStepUpFreshFor } from "@/server/services/auth.service";
 import {
   appendScheduleBatchAudit,
   type ScheduleAuditWriter,
@@ -49,7 +53,9 @@ export type CreateDripBatchError =
   | "recipients-required"
   | "account-unavailable"
   | "cap-exceeded"
-  | "send-paused";
+  | "send-paused"
+  | "step-up-required"
+  | "daily-cap-confirmation";
 
 export type CreateDripBatchResult =
   | { ok: true; batchId: string; total: number; startAtUtc: Date; lastSendAtUtc: Date }
@@ -63,6 +69,8 @@ const ERROR_STATUS: Record<CreateDripBatchError, number> = {
   "account-unavailable": 409,
   "cap-exceeded": 422,
   "send-paused": 423,
+  "step-up-required": 403,
+  "daily-cap-confirmation": 422,
 };
 
 export interface CreateDripBatchOptions {
@@ -76,6 +84,11 @@ export interface CreateDripBatchOptions {
   audit?: ScheduleAuditWriter;
   /** Test seam for forcing a mid-transaction draft failure. */
   createDraftImpl?: typeof createDraftWithFields;
+  /**
+   * Test seam for the fresh owner step-up. Production omits it and the real
+   * session check decides; tests that create a large batch set it explicitly.
+   */
+  stepUpVerified?: boolean;
 }
 
 interface BatchRecipient {
@@ -259,7 +272,11 @@ export async function createDripBatch(
   const db = options.db ?? getDb();
   const env = getServerEnv();
   const createDraft = options.createDraftImpl ?? createDraftWithFields;
-  const createdBatch: { batch: ScheduleBatch | null } = { batch: null };
+  const createdBatch: {
+    batch: ScheduleBatch | null;
+    stepUpVerified: boolean;
+    dailyOverflowAcknowledged: boolean;
+  } = { batch: null, stepUpVerified: false, dailyOverflowAcknowledged: false };
 
   try {
     const result = await withTransaction(db, async (transaction) => {
@@ -311,6 +328,42 @@ export async function createDripBatch(
 
       const rendered = renderRecipients(recipients, draft);
       if (!rendered) return failure("invalid");
+
+      // A batch above the configurable threshold needs a fresh owner step-up,
+      // so a stolen session cannot fan out a large send without re-proving the
+      // second factor. The threshold is bounded by the batch cap.
+      const stepUpThreshold = Math.min(
+        env.BATCH_STEP_UP_THRESHOLD,
+        maxBatchSize,
+        MAX_BATCH_RECIPIENTS,
+      );
+      if (rendered.length > stepUpThreshold) {
+        let verified = options.stepUpVerified;
+        if (verified === undefined) {
+          // Fail closed: if the session cannot be read, treat it as unverified.
+          try {
+            verified = await isOwnerStepUpFreshFor(now, transaction);
+          } catch {
+            verified = false;
+          }
+        }
+        if (!verified) return failure("step-up-required");
+        createdBatch.stepUpVerified = true;
+      }
+
+      // The batch only competes for today's quota when it starts today. A start
+      // on a later UTC day draws on a fresh cap, so today's usage is irrelevant.
+      const dailyCap = profile?.defaultDailySendCap ?? env.SEND_DAILY_CAP;
+      const startsToday = sendQuotaDate(resolved.sendAtUtc) === sendQuotaDate(now);
+      const sentToday = startsToday
+        ? (await getSendQuotaUsage(draft.accountId, now, transaction)).sentCount
+        : 0;
+      if (sentToday + rendered.length > dailyCap) {
+        // The owner must acknowledge that the remainder continues on the next
+        // UTC day. Without it the honest warning cannot be bypassed.
+        if (!request.acknowledgeDailyOverflow) return failure("daily-cap-confirmation");
+        createdBatch.dailyOverflowAcknowledged = true;
+      }
 
       // Both caps are checked inside the transaction and before any insert, so a
       // rejected batch cannot leave orphan drafts or queue rows behind.
@@ -414,6 +467,8 @@ export async function createDripBatch(
           total: result.total,
           intervalSeconds: createdBatch.batch.intervalSeconds,
           timeZone: request.timeZone,
+          ...(createdBatch.stepUpVerified ? { stepUpVerified: true } : {}),
+          ...(createdBatch.dailyOverflowAcknowledged ? { dailyOverflowAcknowledged: true } : {}),
         },
         db,
         options.audit,

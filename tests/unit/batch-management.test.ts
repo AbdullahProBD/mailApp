@@ -11,6 +11,7 @@ import {
   ownerProfile,
   scheduleBatches,
   scheduledEmails,
+  accountSendQuota,
 } from "@/lib/db/schema";
 import type { CreateDripBatchInput } from "@/lib/mail/batch";
 import type { DraftFields } from "@/lib/mail/compose";
@@ -58,6 +59,7 @@ beforeEach(async () => {
   // `audit_log` is append-only by trigger; entries are filtered by target id.
   await database.db.delete(scheduledEmails);
   await database.db.delete(scheduleBatches);
+  await database.db.delete(accountSendQuota);
   await database.db.delete(drafts);
   await database.db.delete(mailAccounts);
   await database.db
@@ -768,5 +770,48 @@ describe("drip batch automatic pause", () => {
     });
     expect(tick).toMatchObject({ sent: 1, paused: false, autoPauseReason: null });
     expect((await rowsFor(batchId)).filter((row) => row.state === "scheduled")).toHaveLength(3);
+  });
+});
+
+describe("drip batch daily quota deferral", () => {
+  it("defers the whole remainder to the next UTC day without pausing the batch", async () => {
+    const batchId = await createBatch(3);
+    await database.db.insert(accountSendQuota).values({
+      accountId,
+      // The batch starts on 2026-03-10 UTC.
+      quotaDate: "2026-03-10",
+      sentCount: 1,
+      dailyCap: 1,
+    });
+
+    const tick = await runScheduledSendTick({
+      now: new Date("2026-03-10T15:01:00Z"),
+      limit: 3,
+      db: database.db,
+      sendDraftImpl: () => Promise.resolve({ ok: false, error: "rate-limited", status: 429 }),
+    });
+
+    // The first deferral re-anchors the remainder, so only one row is processed.
+    expect(tick).toMatchObject({
+      attempted: 1,
+      sent: 0,
+      retried: 0,
+      deferred: 1,
+      failed: 0,
+      paused: false,
+      autoPauseReason: null,
+    });
+    const batch = await findScheduleBatchById(batchId, database.db);
+    expect(batch).toMatchObject({ state: "scheduled", consecutiveFailures: 0, pauseReason: null });
+
+    const nextDay = Date.UTC(2026, 2, 11, 0, 0, 0, 0);
+    const rows = await rowsFor(batchId);
+    expect(rows.map((row) => row.sendAtUtc.getTime())).toEqual([
+      nextDay,
+      nextDay + 20_000,
+      nextDay + 40_000,
+    ]);
+    expect(rows.every((row) => row.state === "scheduled")).toBe(true);
+    expect(rows[0]).toMatchObject({ attempts: 0, lastError: null, nextAttemptAt: null });
   });
 });

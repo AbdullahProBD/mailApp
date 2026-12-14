@@ -110,6 +110,10 @@ export interface ComposeAccount {
   providerType: "gmail" | "microsoft" | "imap";
   signatureId: string | null;
   isDefaultSender: boolean;
+  /** Owner daily cap for a UTC day, applied to every account. */
+  dailySendCap: number;
+  /** Messages already sent from this account in the current UTC day. */
+  dailySentCount: number;
   aliases: ComposeAlias[];
 }
 
@@ -137,6 +141,8 @@ export interface ComposeBootstrap {
   dripIntervalSeconds?: number;
   /** Owner-wide emergency stop, when the bootstrap knows it. */
   sendPaused?: boolean;
+  /** A drip batch above this count needs a fresh step-up. */
+  batchStepUpThreshold?: number;
   accounts: ComposeAccount[];
   signatures: ComposeSignature[];
   templates: ComposeTemplate[];
