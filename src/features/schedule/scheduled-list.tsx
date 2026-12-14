@@ -518,7 +518,18 @@ export function ScheduledList({
                       Sending
                     </Badge>
                   ) : null}
+                  {item.heldAt ? (
+                    <Badge tone="danger" size="sm" dot>
+                      Needs confirmation
+                    </Badge>
+                  ) : null}
                 </div>
+                {item.heldAt ? (
+                  <p className="mt-1 text-xs text-danger">
+                    Held because it is too far overdue to send automatically. Send it now,
+                    reschedule or cancel to confirm.
+                  </p>
+                ) : null}
                 <p className="mt-1 truncate text-sm font-semibold text-foreground" dir="auto">
                   {subject}
                 </p>

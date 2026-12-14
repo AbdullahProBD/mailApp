@@ -573,6 +573,8 @@ export const scheduledEmails = pgTable(
     idempotencyKey: text("idempotency_key").notNull(),
     leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true }),
     nextAttemptAt: timestamp("next_attempt_at", { withTimezone: true }),
+    /** Set when the row is too overdue to send without owner confirmation. */
+    heldAt: timestamp("held_at", { withTimezone: true }),
     sentAt: timestamp("sent_at", { withTimezone: true }),
     ...timestamps,
   },

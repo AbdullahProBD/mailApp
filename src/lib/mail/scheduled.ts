@@ -21,6 +21,8 @@ export interface ScheduledSendItem {
   sendAtUtc: string;
   /** The IANA zone chosen when the send was scheduled. */
   timeZone: string;
+  /** Set when the row is too overdue to auto-send and awaits confirmation. */
+  heldAt: string | null;
   subject: string;
   recipients: string[];
   accountName: string;

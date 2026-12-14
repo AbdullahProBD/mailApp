@@ -1,9 +1,9 @@
 import "server-only";
 
-import { and, asc, eq, inArray, isNull, lte, notExists, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, lt, lte, notExists, or, sql } from "drizzle-orm";
 import { z } from "zod";
 
-import { getDb, type DbExecutor } from "@/lib/db/client";
+import { getDb, withTransaction, type DbExecutor } from "@/lib/db/client";
 import { drafts, mailAccounts, scheduleBatches, scheduledEmails } from "@/lib/db/schema";
 import { recipientListSchema } from "@/lib/mail/compose";
 import type { ActiveScheduledState, ScheduledSendItem } from "@/lib/mail/scheduled";
@@ -34,6 +34,8 @@ export interface ScheduledEmail {
   idempotencyKey: string;
   leaseExpiresAt: Date | null;
   nextAttemptAt: Date | null;
+  /** Set when the row is too overdue to send without owner confirmation. */
+  heldAt: Date | null;
   sentAt: Date | null;
 }
 
@@ -77,6 +79,7 @@ function toScheduledEmail(row: typeof scheduledEmails.$inferSelect): ScheduledEm
     idempotencyKey: row.idempotencyKey,
     leaseExpiresAt: row.leaseExpiresAt ?? null,
     nextAttemptAt: row.nextAttemptAt ?? null,
+    heldAt: row.heldAt ?? null,
     sentAt: row.sentAt ?? null,
   };
 }
@@ -209,6 +212,7 @@ export async function listActiveScheduledEmails(
       draftId: drafts.id,
       sendAtUtc: scheduledEmails.sendAtUtc,
       timeZone: scheduledEmails.timeZone,
+      heldAt: scheduledEmails.heldAt,
       subject: drafts.subject,
       toAddresses: drafts.toAddresses,
       ccAddresses: drafts.ccAddresses,
@@ -234,6 +238,7 @@ export async function listActiveScheduledEmails(
     draftId: row.draftId,
     sendAtUtc: row.sendAtUtc.toISOString(),
     timeZone: row.timeZone,
+    heldAt: row.heldAt?.toISOString() ?? null,
     subject: row.subject ?? "",
     recipients: draftRecipientAddresses(row),
     accountName: row.accountName,
@@ -274,6 +279,8 @@ export async function markScheduledEmailSendNow(
       sendAtUtc: now,
       nextAttemptAt: null,
       leaseExpiresAt: null,
+      // Confirming a held row is an explicit send-now intent.
+      heldAt: null,
       updatedAt: now,
     })
     .where(and(eq(scheduledEmails.id, emailId), eq(scheduledEmails.state, "scheduled")))
@@ -307,6 +314,8 @@ export async function rescheduleScheduledEmail(
       localSendTime: input.localSendTime,
       nextAttemptAt: null,
       leaseExpiresAt: null,
+      // A fresh wall-clock choice also confirms a held row.
+      heldAt: null,
       attempts: 0,
       lastError: null,
       updatedAt: now,
@@ -356,6 +365,7 @@ export async function countDueScheduledEmails(
     .where(
       and(
         eq(scheduledEmails.state, "scheduled"),
+        isNull(scheduledEmails.heldAt),
         lte(scheduledEmails.sendAtUtc, now),
         or(isNull(scheduledEmails.nextAttemptAt), lte(scheduledEmails.nextAttemptAt, now)),
         batchIsNotPausedOrCancelled(db),
@@ -364,6 +374,53 @@ export async function countDueScheduledEmails(
     .orderBy(asc(scheduledEmails.sendAtUtc))
     .limit(safeLimit);
   return due.length;
+}
+
+/**
+ * Holds rows that are too far past their send instant for an automatic send.
+ *
+ * The owner confirms with send-now, reschedules or cancels. A held row stays
+ * `scheduled` for history and counts, but the claim and due queries ignore it
+ * until `held_at` is cleared. Rows in a paused or cancelled batch are skipped;
+ * their batch control owns them. `FOR UPDATE SKIP LOCKED` keeps overlapping
+ * dispatchers from holding the same row twice.
+ */
+export async function holdOverdueScheduledEmails(
+  now: Date,
+  holdBefore: Date,
+  limit = 100,
+  db: DbExecutor = getDb(),
+): Promise<number> {
+  const safeLimit = Math.min(Math.max(Math.trunc(limit), 1), 1000);
+  return withTransaction(db, async (transaction) => {
+    const overdue = await transaction
+      .select({ id: scheduledEmails.id })
+      .from(scheduledEmails)
+      .where(
+        and(
+          eq(scheduledEmails.state, "scheduled"),
+          isNull(scheduledEmails.heldAt),
+          lt(scheduledEmails.sendAtUtc, holdBefore),
+          batchIsNotPausedOrCancelled(transaction),
+        ),
+      )
+      .orderBy(asc(scheduledEmails.sendAtUtc))
+      .limit(safeLimit)
+      .for("update", { skipLocked: true });
+
+    if (overdue.length === 0) return 0;
+    const held = await transaction
+      .update(scheduledEmails)
+      .set({ heldAt: now, updatedAt: now })
+      .where(
+        inArray(
+          scheduledEmails.id,
+          overdue.map((row) => row.id),
+        ),
+      )
+      .returning({ id: scheduledEmails.id });
+    return held.length;
+  });
 }
 
 /**
@@ -390,6 +447,7 @@ export async function claimDueScheduledEmails(
       .where(
         and(
           eq(scheduledEmails.state, "scheduled"),
+          isNull(scheduledEmails.heldAt),
           lte(scheduledEmails.sendAtUtc, now),
           or(isNull(scheduledEmails.nextAttemptAt), lte(scheduledEmails.nextAttemptAt, now)),
           batchIsNotPausedOrCancelled(tx),
