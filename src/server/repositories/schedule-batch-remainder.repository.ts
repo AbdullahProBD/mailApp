@@ -796,9 +796,11 @@ export async function resumeScheduleBatchWithRetime(
       nextSendAtUtc = now;
     }
 
+    // A resume is a fresh owner intent: clear the automatic-pause reason and
+    // the failure streak so the batch does not immediately pause again.
     await transaction
       .update(scheduleBatches)
-      .set({ state: "scheduled", updatedAt: now })
+      .set({ state: "scheduled", pauseReason: null, consecutiveFailures: 0, updatedAt: now })
       .where(eq(scheduleBatches.id, batchId));
 
     return {

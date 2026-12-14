@@ -212,7 +212,18 @@ async function requestAction(
 }
 
 function stateDescription(batch: BatchProgressItem): string | null {
-  if (batch.state === "paused") return "Remaining messages wait until you resume.";
+  if (batch.state === "paused") {
+    if (batch.pauseReason === "repeated-failures") {
+      return "Paused automatically after three failed sends in a row. Fix the problem, then resume.";
+    }
+    if (batch.pauseReason === "provider-rate-limit") {
+      return "Paused automatically after the provider rate-limited this batch. Wait, then resume.";
+    }
+    if (batch.pauseReason === "account-needs-reauth") {
+      return "Paused because the sending account needs to be reconnected in Settings.";
+    }
+    return "Remaining messages wait until you resume.";
+  }
   if (batch.state === "cancelled")
     return "Remaining messages were cancelled and their drafts removed.";
   if (batch.state === "completed") return "Every message in this batch has finished.";

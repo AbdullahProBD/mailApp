@@ -356,6 +356,7 @@ describe("scheduled dispatcher pause", () => {
       failed: 0,
       skipped: 0,
       durationMs: 0,
+      autoPauseReason: null,
     });
     expect(called).toBe(false);
     expect(await readScheduledRow(queued.id)).toMatchObject({
