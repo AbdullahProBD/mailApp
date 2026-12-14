@@ -40,7 +40,7 @@ import {
 } from "@/server/repositories/schedule-batches.repository";
 import { enqueueScheduledEmail } from "@/server/repositories/scheduled-emails.repository";
 import { getSendQuotaUsage } from "@/server/repositories/send-quota.repository";
-import { isOwnerStepUpFresh } from "@/server/services/auth.service";
+import { isOwnerStepUpFreshFor } from "@/server/services/auth.service";
 import {
   appendScheduleBatchAudit,
   type ScheduleAuditWriter,
@@ -338,7 +338,15 @@ export async function createDripBatch(
         MAX_BATCH_RECIPIENTS,
       );
       if (rendered.length > stepUpThreshold) {
-        const verified = options.stepUpVerified ?? (await isOwnerStepUpFresh(now));
+        let verified = options.stepUpVerified;
+        if (verified === undefined) {
+          // Fail closed: if the session cannot be read, treat it as unverified.
+          try {
+            verified = await isOwnerStepUpFreshFor(now, transaction);
+          } catch {
+            verified = false;
+          }
+        }
         if (!verified) return failure("step-up-required");
         createdBatch.stepUpVerified = true;
       }

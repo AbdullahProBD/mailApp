@@ -1245,13 +1245,13 @@ export async function completeRecoveryLogin(
   return result;
 }
 
-export async function getOwner(): Promise<{
+export async function getOwner(db?: DbExecutor): Promise<{
   owner: NonNullable<Awaited<ReturnType<typeof getOwnerProfile>>>;
   session: SessionRecord;
 } | null> {
   const { getCurrentSession } = await import("@/server/services/session.service");
-  const current = await getCurrentSession();
-  const owner = await getOwnerProfile();
+  const current = await getCurrentSession(new Date(), db);
+  const owner = await getOwnerProfile(db);
   if (!current || !owner?.setupCompletedAt || !current.record.mfaVerifiedAt) return null;
   return { owner, session: current.record };
 }
@@ -1265,9 +1265,20 @@ function sessionHasFreshStepUp(session: SessionRecord, now: Date): boolean {
   );
 }
 
-export async function isOwnerStepUpFresh(now = new Date()): Promise<boolean> {
-  const authenticated = await getOwner();
+/**
+ * Fresh step-up check that runs on a caller-provided executor.
+ *
+ * Batch creation calls this inside its transaction; sharing the executor keeps
+ * it on that transaction's single pooled connection instead of waiting for a
+ * second one (the pool is `max: 1`).
+ */
+export async function isOwnerStepUpFreshFor(now: Date, db: DbExecutor): Promise<boolean> {
+  const authenticated = await getOwner(db);
   return Boolean(authenticated && sessionHasFreshStepUp(authenticated.session, now));
+}
+
+export async function isOwnerStepUpFresh(now = new Date()): Promise<boolean> {
+  return isOwnerStepUpFreshFor(now, getDb());
 }
 
 export interface OwnerStepUpChallenge {

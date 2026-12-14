@@ -30,7 +30,7 @@ vi.mock("@/server/services/password.service", () => ({
 }));
 
 import { encryptString } from "@/lib/crypto";
-import { setDatabaseForTesting } from "@/lib/db/client";
+import { setDatabaseForTesting, withTransaction } from "@/lib/db/client";
 import {
   claimOwnerProfile,
   completeOwnerSetup,
@@ -59,6 +59,7 @@ import {
   beginOwnerStepUp,
   completeOwnerStepUp,
   isOwnerStepUpFresh,
+  isOwnerStepUpFreshFor,
   regenerateOwnerRecoveryCodes,
   removeOwnerMfaMethod,
   setOwnerPreferredMfaMethod,
@@ -191,6 +192,24 @@ describe("owner step-up authentication", () => {
     ).toBe(true);
     expect(await isOwnerStepUpFresh(new Date(currentTime.getTime() + 10 * 60_000 - 1))).toBe(true);
     expect(await isOwnerStepUpFresh(new Date(currentTime.getTime() + 10 * 60_000))).toBe(false);
+  });
+
+  it("checks a fresh step-up on the caller's transaction executor", async () => {
+    const now = new Date();
+    const challenge = await beginWithPassword("correct-password", now);
+    expect(challenge).not.toBeNull();
+    if (!challenge) return;
+    expect(await completeOwnerStepUp({ ...challenge, code: totpAt(now) }, now)).toBe(true);
+
+    // Batch creation runs this inside its transaction so it shares the single
+    // pooled connection instead of opening a second one.
+    const fresh = await withTransaction(database.db, (transaction) =>
+      isOwnerStepUpFreshFor(now, transaction),
+    );
+    expect(fresh).toBe(true);
+    expect(await isOwnerStepUpFreshFor(new Date(now.getTime() + 10 * 60_000), database.db)).toBe(
+      false,
+    );
   });
 
   it("binds the challenge to the active session and rotates the session token on success", async () => {

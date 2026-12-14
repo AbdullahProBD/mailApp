@@ -1,6 +1,6 @@
 import "server-only";
 
-import { getDb, type DbExecutor } from "@/lib/db/client";
+import { getDb, withTransaction, type DbExecutor } from "@/lib/db/client";
 import { getServerEnv } from "@/lib/env";
 import { logger } from "@/lib/logger";
 import type { AutoPauseReason } from "@/lib/mail/batches";
@@ -130,7 +130,10 @@ export interface ScheduledSendSummary {
   deferred: number;
   /** Definitive failures and missing drafts, dead-lettered immediately. */
   failed: number;
-  /** Due rows left for the next tick because the budget or limit ran out. */
+  /**
+   * Due rows left for the next tick because the budget or limit ran out, or
+   * because a deferral re-anchored the remainder to the next day.
+   */
   skipped: number;
   /** Rows held for owner confirmation because they were too far overdue. */
   held: number;
@@ -163,11 +166,21 @@ interface ProcessedScheduledEmail {
  */
 async function deferAfterDailyCap(row: ScheduledEmail, now: Date, db: DbExecutor): Promise<void> {
   const nextDay = startOfNextSendQuotaDay(now);
-  await deferScheduledEmailToSendTime(row.id, nextDay, now, db);
-  if (row.batchId === null || row.batchPosition === null) return;
-  const batch = await findScheduleBatchById(row.batchId, db);
-  if (!batch) return;
-  await repaceBatchRemainder(batch.id, row.batchPosition, nextDay, batch.intervalSeconds, db);
+  // The row move and the remainder re-anchor share one transaction so a failure
+  // cannot leave the head deferred while the remainder stays on the old day.
+  await withTransaction(db, async (transaction) => {
+    await deferScheduledEmailToSendTime(row.id, nextDay, now, transaction);
+    if (row.batchId === null || row.batchPosition === null) return;
+    const batch = await findScheduleBatchById(row.batchId, transaction);
+    if (!batch) return;
+    await repaceBatchRemainder(
+      batch.id,
+      row.batchPosition,
+      nextDay,
+      batch.intervalSeconds,
+      transaction,
+    );
+  });
 }
 
 /**

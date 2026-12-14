@@ -713,7 +713,10 @@ rate-limit: the dispatcher moves the row and the whole waiting remainder to the
 next UTC day (keeping the stored spacing) and reports `deferred`, instead of
 counting a failure or pausing the batch. `rate-limited` is treated as a
 provider throttle — and can still auto-pause — only when the account is not
-over its daily cap.
+over its daily cap. A provider 429 that lands on the day's last slot is
+indistinguishable from cap exhaustion there and is deferred; the batch pauses if
+the throttle persists past the next day's first attempt. If the quota read
+fails, the failure is conservatively treated as a provider throttle.
 
 **Step-up for large batches.** A batch above `BATCH_STEP_UP_THRESHOLD` (default
 50, bounded by the owner's batch cap and the absolute 500) needs a fresh owner

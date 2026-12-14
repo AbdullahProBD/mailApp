@@ -873,6 +873,8 @@ export function ComposeWindow({
   function openConfirmBatchDialog(): void {
     if (batchCreating) return;
     setBatchError(null);
+    setBatchStepUpRequired(false);
+    setBatchOverflowAcknowledged(false);
     setBatchServerOverflow(false);
     setStepUpChallenge(null);
     setStepUpCode("");

@@ -59,6 +59,7 @@ beforeEach(async () => {
   // `audit_log` is append-only by trigger; entries are filtered by target id.
   await database.db.delete(scheduledEmails);
   await database.db.delete(scheduleBatches);
+  await database.db.delete(accountSendQuota);
   await database.db.delete(drafts);
   await database.db.delete(mailAccounts);
   await database.db
