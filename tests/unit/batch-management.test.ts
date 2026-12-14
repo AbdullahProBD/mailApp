@@ -20,6 +20,7 @@ import { createDraftWithFields } from "@/server/repositories/drafts.repository";
 import {
   findScheduleBatchById,
   listScheduleBatchSummaries,
+  recordScheduleBatchSendFailure,
 } from "@/server/repositories/schedule-batches.repository";
 import { countDueScheduledEmails } from "@/server/repositories/scheduled-emails.repository";
 import {
@@ -33,6 +34,11 @@ import {
   runScheduledSendTick,
   type SendScheduledDraft,
 } from "@/server/services/mail-send/scheduled-send.service";
+import {
+  BATCH_FAILURE_PAUSE_THRESHOLD,
+  batchAutoPauseReason,
+  isAutoPauseReason,
+} from "@/lib/mail/batches";
 import { createTestDatabase, type TestDatabase } from "../helpers/test-database";
 
 const NOW = new Date("2026-03-10T10:00:00Z");
@@ -525,6 +531,41 @@ describe("drip batch automatic pause", () => {
   const failAuth = () =>
     Promise.resolve({ ok: false as const, error: "provider-auth" as const, status: 401 });
 
+  /** A second account with its own waiting batch, created later than the first. */
+  async function createSecondAccountBatch(): Promise<string> {
+    const account = await createMailAccount(
+      {
+        providerType: "imap",
+        address: `${randomUUID()}@example.com`,
+        displayName: "Other owner",
+        iconColor: "#0ea5e9",
+        credentials: { user: "other", password: "secret" },
+      },
+      database.db,
+    );
+    const draft = await createDraftWithFields(
+      {
+        accountId: account.id,
+        kind: "new",
+        to: [],
+        cc: [],
+        bcc: [],
+        subject: "Other template",
+        bodyHtml: "<p>Other</p>",
+        bodyText: "Other",
+        fromAliasId: null,
+      },
+      database.db,
+    );
+    if (!draft.ok) throw new Error(`Second draft seed failed: ${draft.error}`);
+    const result = await createDripBatch(body(2, { draftId: draft.draft.id, localTime: "21:00" }), {
+      now: NOW,
+      db: database.db,
+    });
+    if (!result.ok) throw new Error(`Second batch creation failed: ${result.error}`);
+    return result.batchId;
+  }
+
   it("pauses after three consecutive failures and leaves the rest scheduled", async () => {
     const batchId = await createBatch(5);
 
@@ -561,6 +602,13 @@ describe("drip batch automatic pause", () => {
       pauseReason: "repeated-failures",
     });
     expect(JSON.stringify(audit)).not.toContain("recipient-0@example.com");
+
+    const [listed] = await listScheduleBatchSummaries(database.db);
+    expect(listed).toMatchObject({
+      id: batchId,
+      state: "paused",
+      pauseReason: "repeated-failures",
+    });
   });
 
   it("resets the streak after a success so three later failures pause", async () => {
@@ -621,6 +669,7 @@ describe("drip batch automatic pause", () => {
   it("pauses every active batch for the account on an authentication error", async () => {
     const first = await createBatch(2);
     const second = await createBatch(2);
+    const otherAccount = await createSecondAccountBatch();
 
     const summary = await runScheduledSendTick({
       now: allDue,
@@ -641,6 +690,52 @@ describe("drip batch automatic pause", () => {
       state: "paused",
       pauseReason: "account-needs-reauth",
     });
+    // A different account is untouched.
+    expect(await findScheduleBatchById(otherAccount, database.db)).toMatchObject({
+      state: "scheduled",
+      pauseReason: null,
+    });
+
+    const audit = (await listAuditEntries(100, database.db)).filter(
+      (entry) =>
+        entry.action === "mail.schedule.batch_auto_pause" &&
+        (entry.targetId === first || entry.targetId === second),
+    );
+    expect(audit.map((entry) => entry.targetId).sort()).toEqual([first, second].sort());
+  });
+
+  it("counts transient attempts and maps account config errors", async () => {
+    const batchId = await createBatch(2);
+    for (let attempt = 1; attempt < BATCH_FAILURE_PAUSE_THRESHOLD; attempt += 1) {
+      const outcome = await recordScheduleBatchSendFailure(
+        { batchId, accountId, errorCode: "provider-timeout", now: NOW },
+        database.db,
+      );
+      expect(outcome).toMatchObject({
+        paused: false,
+        reason: null,
+        consecutiveFailures: attempt,
+      });
+    }
+
+    const third = await recordScheduleBatchSendFailure(
+      { batchId, accountId, errorCode: "provider-timeout", now: NOW },
+      database.db,
+    );
+    expect(third).toMatchObject({
+      paused: true,
+      reason: "repeated-failures",
+      consecutiveFailures: BATCH_FAILURE_PAUSE_THRESHOLD,
+    });
+    expect(third.pausedBatches.map((paused) => paused.batchId)).toEqual([batchId]);
+
+    expect(batchAutoPauseReason("smtp-not-configured", 1)).toBe("account-needs-reauth");
+    expect(batchAutoPauseReason("smtp-credentials-missing", 1)).toBe("account-needs-reauth");
+    expect(batchAutoPauseReason("provider-auth", 1)).toBe("account-needs-reauth");
+    expect(batchAutoPauseReason("rate-limited", 1)).toBe("provider-rate-limit");
+    expect(batchAutoPauseReason("provider-rejected", 1)).toBeNull();
+    expect(isAutoPauseReason("repeated-failures")).toBe(true);
+    expect(isAutoPauseReason("something-else")).toBe(false);
   });
 
   it("clears the reason and streak on resume so a success can continue", async () => {

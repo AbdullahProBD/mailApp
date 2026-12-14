@@ -1,6 +1,6 @@
 import "server-only";
 
-import { and, desc, eq, gt, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, ne, sql } from "drizzle-orm";
 
 import { getDb, withTransaction, type DbExecutor } from "@/lib/db/client";
 import {
@@ -351,11 +351,14 @@ export async function recordScheduleBatchSendSuccess(
 }
 
 export interface BatchAutoPauseOutcome {
+  /** True only when at least one active batch actually moved to `paused`. */
   paused: boolean;
   reason: AutoPauseReason | null;
   consecutiveFailures: number;
   totalCount: number;
   remainingCount: number;
+  /** Every batch this failure paused, with the counts for its audit entry. */
+  pausedBatches: { batchId: string; totalCount: number; remainingCount: number }[];
 }
 
 /**
@@ -391,15 +394,14 @@ export async function recordScheduleBatchSendFailure(
         consecutiveFailures: 0,
         totalCount: 0,
         remainingCount: 0,
+        pausedBatches: [],
       };
     }
 
     const reason = batchAutoPauseReason(input.errorCode, row.consecutiveFailures);
-    if (
-      reason !== null &&
-      (ACTIVE_SCHEDULE_BATCH_STATES as readonly string[]).includes(row.state)
-    ) {
-      await transaction
+    const pausedBatches: BatchAutoPauseOutcome["pausedBatches"] = [];
+    if (reason !== null) {
+      const pausedCurrent = await transaction
         .update(scheduleBatches)
         .set({ state: "paused", pauseReason: reason, updatedAt: input.now })
         .where(
@@ -407,28 +409,51 @@ export async function recordScheduleBatchSendFailure(
             eq(scheduleBatches.id, input.batchId),
             inArray(scheduleBatches.state, ACTIVE_SCHEDULE_BATCH_STATES),
           ),
-        );
-    }
+        )
+        .returning({ id: scheduleBatches.id });
+      if (pausedCurrent.length > 0) {
+        const counts = await getScheduleBatchStateCounts(input.batchId, transaction);
+        pausedBatches.push({
+          batchId: input.batchId,
+          totalCount: row.totalCount,
+          remainingCount: counts?.remainingCount ?? 0,
+        });
+      }
 
-    if (reason === "account-needs-reauth" && isAccountAuthError(input.errorCode)) {
-      await transaction
-        .update(scheduleBatches)
-        .set({ state: "paused", pauseReason: reason, updatedAt: input.now })
-        .where(
-          and(
-            eq(scheduleBatches.accountId, input.accountId),
-            inArray(scheduleBatches.state, ACTIVE_SCHEDULE_BATCH_STATES),
-          ),
-        );
+      if (reason === "account-needs-reauth" && isAccountAuthError(input.errorCode)) {
+        // Serialize account-wide pauses so two overlapping dispatchers cannot
+        // deadlock each other while pausing different batches of one account.
+        await transaction.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${input.accountId}))`);
+        const others = await transaction
+          .update(scheduleBatches)
+          .set({ state: "paused", pauseReason: reason, updatedAt: input.now })
+          .where(
+            and(
+              eq(scheduleBatches.accountId, input.accountId),
+              inArray(scheduleBatches.state, ACTIVE_SCHEDULE_BATCH_STATES),
+              ne(scheduleBatches.id, input.batchId),
+            ),
+          )
+          .returning({ id: scheduleBatches.id, totalCount: scheduleBatches.totalCount });
+        for (const other of others) {
+          const counts = await getScheduleBatchStateCounts(other.id, transaction);
+          pausedBatches.push({
+            batchId: other.id,
+            totalCount: other.totalCount,
+            remainingCount: counts?.remainingCount ?? 0,
+          });
+        }
+      }
     }
 
     const counts = await getScheduleBatchStateCounts(input.batchId, transaction);
     return {
-      paused: reason !== null,
+      paused: pausedBatches.length > 0,
       reason,
       consecutiveFailures: row.consecutiveFailures,
       totalCount: row.totalCount,
       remainingCount: counts?.remainingCount ?? 0,
+      pausedBatches,
     };
   });
 }
@@ -563,7 +588,7 @@ export async function completeScheduleBatchIfFinished(
 
     await transaction
       .update(scheduleBatches)
-      .set({ state: "completed" })
+      .set({ state: "completed", pauseReason: null })
       .where(eq(scheduleBatches.id, batchId));
     return true;
   });

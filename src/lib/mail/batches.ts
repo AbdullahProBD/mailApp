@@ -55,6 +55,7 @@ export const ACCOUNT_AUTH_ERROR_CODES = [
   "account-needs-reauth",
   "provider-auth",
   "smtp-credentials-missing",
+  "smtp-not-configured",
 ] as const;
 
 export function isAutoPauseReason(value: string): value is AutoPauseReason {

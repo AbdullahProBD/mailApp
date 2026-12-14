@@ -201,20 +201,23 @@ async function safeRecordBatchFailure(
           batchId: row.batchId,
           reason: outcome.reason,
           consecutiveFailures: outcome.consecutiveFailures,
+          pausedBatchCount: outcome.pausedBatches.length,
         },
         "Drip batch paused automatically",
       );
-      await appendScheduleBatchActionAudit(
-        {
-          action: "mail.schedule.batch_auto_pause",
-          actor: "dispatcher",
-          batchId: row.batchId,
-          total: outcome.totalCount,
-          remaining: outcome.remainingCount,
-          pauseReason: outcome.reason,
-        },
-        db,
-      );
+      for (const paused of outcome.pausedBatches) {
+        await appendScheduleBatchActionAudit(
+          {
+            action: "mail.schedule.batch_auto_pause",
+            actor: "dispatcher",
+            batchId: paused.batchId,
+            total: paused.totalCount,
+            remaining: paused.remainingCount,
+            pauseReason: outcome.reason,
+          },
+          db,
+        );
+      }
     }
     return outcome;
   } catch {
@@ -420,16 +423,17 @@ export async function runScheduledSendTick(
         break;
       } else {
         failed += 1;
+        // A definitive failure, an exhausted retry budget or a missing draft
+        // can be the last row in a batch. Complete a drained batch before the
+        // failure is classified, so a drained batch is not reported or audited
+        // as an automatic pause.
+        await safeCompleteScheduleBatchIfFinished(row.batchId, db);
         const autoPause = await safeRecordBatchFailure(
           row,
           outcome.errorCode ?? "send-failed",
           now,
           db,
         );
-        // A definitive failure, an exhausted retry budget or a missing draft
-        // can be the last row in a batch. Complete a drained batch here as well
-        // as after a successful send, without changing the failed outcome.
-        await safeCompleteScheduleBatchIfFinished(row.batchId, db);
         if (autoPause?.paused) {
           paused = true;
           autoPauseReason = autoPause.reason;

@@ -823,15 +823,20 @@ burn through the account:
 
 - three consecutive failed attempts pause the batch as `repeated-failures`;
 - one `rate-limited` provider response pauses it as `provider-rate-limit`;
-- an authentication error (`provider-auth`, `account-needs-reauth` or missing
-  SMTP credentials) pauses it as `account-needs-reauth` and pauses every other
-  active batch for the same account in the same transaction.
+- an authentication or account-configuration error (`provider-auth`,
+  `account-needs-reauth`, `smtp-credentials-missing` or `smtp-not-configured`)
+  pauses it as `account-needs-reauth` and pauses every other active batch for
+  the same account in the same transaction.
 
 The counter is incremented atomically, so overlapping dispatchers cannot both
-miss the threshold, and a successful send resets it to zero. A resume is a fresh
-owner intent and resets both the streak and the reason, so the batch does not
-immediately pause again. The management page explains an automatic pause from
-the fixed `pause_reason`; there is no in-app notification or Outbox entry yet.
+miss the threshold, and a successful send resets it to zero. Only an actual
+pause transition is reported and audited; a batch that drained before the
+failure was classified stays `completed` instead. Account-wide pauses take an
+advisory lock on the account so overlapping dispatchers cannot deadlock, and
+each paused batch gets its own audit entry. A resume is a fresh owner intent and
+resets both the streak and the reason, so the batch does not immediately pause
+again. The management page explains an automatic pause from the fixed
+`pause_reason`; there is no in-app notification or Outbox entry yet.
 
 ## Audit trail
 
