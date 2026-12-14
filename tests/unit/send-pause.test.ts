@@ -353,6 +353,7 @@ describe("scheduled dispatcher pause", () => {
       attempted: 0,
       sent: 0,
       retried: 0,
+      deferred: 0,
       failed: 0,
       skipped: 0,
       held: 0,

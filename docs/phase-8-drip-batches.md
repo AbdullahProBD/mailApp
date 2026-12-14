@@ -4,12 +4,16 @@ Status: creation, management and per-message-control slice. One saved draft and
 an ordered recipient list can create an idempotent drip batch with a private
 draft and one queue row per recipient, the dispatcher re-paces the unsent
 remainder after a late send so an overdue batch never bursts, and the composer
-can create a batch from **Send as batch**. `/scheduled/batches` lists progress
-and supports pause, resume (with resume-time re-timing), cancel remaining,
-changing the spacing of the remainder, moving the remainder to a new wall-clock
-start, sending the next message now, reordering waiting messages and removing
-one message with either a closed or kept gap. Editing one message's content,
-calendar grouping and batch attachments are deferred.
+can create a batch from **Send as batch**. Creation confirms the count, account,
+timing, spacing and the day's quota usage; a batch above the configurable
+step-up threshold needs a fresh owner step-up, and a batch larger than the day's
+remaining quota continues on the next UTC day after the owner confirms.
+`/scheduled/batches` lists progress and supports pause, resume (with resume-time
+re-timing), cancel remaining, changing the spacing of the remainder, moving the
+remainder to a new wall-clock start, sending the next message now, reordering
+waiting messages and removing one message with either a closed or kept gap.
+Editing one message's content, calendar grouping and batch attachments are
+deferred.
 
 ## Scope
 
@@ -33,6 +37,16 @@ Implemented:
   plus automatic `completed` state when a batch drains.
 - A composer **Send as batch** dialog: recipient paste/preview, start time,
   spacing, seconds-free summary and idempotent creation.
+- A creation confirmation step listing the count, sending account, start, end,
+  spacing and the account's daily quota usage, with an explicit **Continue the
+  remainder on the next UTC day** acknowledgement when the batch exceeds the
+  day's remaining quota.
+- A configurable step-up (`BATCH_STEP_UP_THRESHOLD`, default 50) for large
+  batches: the server refuses an unverified large batch and the composer asks
+  for the password plus second factor before retrying with the same idempotency
+  key.
+- Dispatcher deferral of an exhausted daily quota to the next UTC day (row and
+  batch remainder), without counting it as a failure or pausing the batch.
 - Template deletion after creation, and a `send-paused` guard on creation.
 - `GET /api/mail/batches`: newest-first progress rows derived from queue states,
   with no addresses, subjects, bodies, draft ids or provider data. Each row also
@@ -72,8 +86,8 @@ Implemented:
   skeletons and empty/error states.
 
 Not implemented: drag-reorder, calendar grouping, in-app notifications or an
-Outbox entry for an automatic pause, daily-quota confirmation, step-up above 50
-emails, and copying attachments from the source draft. See **Deferred**.
+Outbox entry for an automatic pause, and copying attachments from the source
+draft. See **Deferred**.
 
 ## Schema
 
@@ -669,12 +683,47 @@ per-account daily send cap and minimum interval, which still apply at dispatch.
 | Creation rate            | 10/min  | route, per owner                           |
 | Batch action rate        | 30/min  | route, per owner (all actions share a key) |
 | Overdue hold threshold   | 6 h     | `SCHEDULED_OVERDUE_HOLD_HOURS` (1–720)     |
+| Step-up threshold        | 50      | `BATCH_STEP_UP_THRESHOLD` (1–500)          |
 
 The owner's `maxBatchSize` is authoritative when lower than the environment
 cap. Pending means rows in `scheduled` or `sending` state across every account.
 A batch that has no scheduled or claimed rows moves to `completed` after its
 last successful send or after its last waiting message is removed, so the active
 cap does not count finished work forever.
+
+## Creation confirmation and daily quota
+
+**Send as batch** is a two-step flow. The form collects the recipients, start
+time and spacing; **Review batch** opens a read-only confirmation that lists the
+message count, sending account, start, end, spacing and that UTC day's quota
+usage (`sent of cap used today (UTC)`), all at minute precision. Only the
+confirmation creates the batch.
+
+The quota is per account and per UTC day, using the same `account_send_quota`
+row as every other send path. When the batch starts on a later UTC day it draws
+on that day's fresh cap, so today's count does not apply.
+
+**Daily-cap continuation.** When the batch does not fit in the start day's
+remaining quota, the confirmation warns and requires an explicit **Continue the
+remainder on the next UTC day** acknowledgement. The server re-checks with fresh
+data: an unacknowledged overflow is rejected as `daily-cap-confirmation` (422),
+and an acknowledged one records `dailyOverflowAcknowledged: true` on the
+creation audit entry. At dispatch, an exhausted cap is not a provider
+rate-limit: the dispatcher moves the row and the whole waiting remainder to the
+next UTC day (keeping the stored spacing) and reports `deferred`, instead of
+counting a failure or pausing the batch. `rate-limited` is treated as a
+provider throttle — and can still auto-pause — only when the account is not
+over its daily cap.
+
+**Step-up for large batches.** A batch above `BATCH_STEP_UP_THRESHOLD` (default
+50, bounded by the owner's batch cap and the absolute 500) needs a fresh owner
+step-up. The check runs inside the creation transaction, before any insert, and
+compares the effective (deduplicated, owner-excluded) recipient count. Without a
+fresh proof the server returns `step-up-required` (403) and creates nothing; the
+composer shows the password-plus-second-factor form and retries automatically
+with the same idempotency key. A verified creation records `stepUpVerified:
+true` on the audit entry. Both the overflow acknowledgement and the step-up are
+metadata only — no address, subject or body ever appears in the audit entry.
 
 ## Variables
 
@@ -944,11 +993,6 @@ one of the ten active-batch slots forever.
 - **Notifications and the Outbox for an automatic pause.** The dispatcher
   pauses the batch, records a fixed `pause_reason` and writes an audit entry,
   but there is no in-app notification, browser push or Outbox entry yet.
-- **Daily-quota confirmation and provider Retry-After handling.** Batch creation
-  and action endpoints are rate limited, but there is no pre-send daily-quota
-  confirmation dialog that can continue the remainder on the next day.
-- **Step-up for large batches.** Caps are enforced, but a batch above 50 emails
-  does not yet require a fresh owner step-up.
 - **Copying the source draft's recipients.** The request recipient list is the
   only recipient source; the source draft is a content template.
 - **Batch retention and history export.** Cancelled/completed batches and their
@@ -981,7 +1025,14 @@ one of the ten active-batch slots forever.
   spacing and leaving sent/cancelled rows alone;
 - dispatcher integration: a late tick sends one message, shifts the remainder,
   the next tick cannot burst, the batch completes when drained, and a failing
-  re-pacing write is logged without marking the sent row failed.
+  re-pacing write is logged without marking the sent row failed;
+- step-up and daily-quota confirmation: a 51-recipient batch without a fresh
+  step-up is refused with `step-up-required` and creates nothing, the same batch
+  with a fresh step-up is created and audited with `stepUpVerified: true`, a
+  50-recipient batch needs no step-up, an unacknowledged overflow is refused with
+  `daily-cap-confirmation` while an acknowledged one is created and audited with
+  `dailyOverflowAcknowledged: true`, and a batch that starts on a later UTC day
+  draws on that day's fresh cap.
 
 `tests/unit/scheduled-send.test.ts` covers the overdue hold: a row older than
 the threshold is marked `held_at`, excluded from claims, exposed by the scheduled
@@ -991,8 +1042,15 @@ threshold still sends.
 `tests/unit/batch-route.test.ts` covers owner auth, same-origin, actor
 threading, strict body shape, the 512 KB bound (including a maximal
 500-recipient request that fits), hardening headers, stable error mapping
-(including `send-paused`), the per-owner creation rate limit, fail-closed
-limiter behaviour and the absence of addresses/content in failures.
+(including `send-paused`, `step-up-required` and `daily-cap-confirmation`), the
+per-owner creation rate limit, fail-closed limiter behaviour and the absence of
+addresses/content in failures.
+
+`tests/unit/send-quota.test.ts` covers the dispatcher daily-cap deferral: with
+the day's cap exhausted the second due row moves to the next UTC day with its
+attempt reversed, no error and no retry timestamp, the tick reports `deferred`
+and never `retried`, and the provider is called only for the message that fit.
+An ordinary pacing `rate-limited` inside the cap still retries with backoff.
 
 `tests/unit/batch-management.test.ts` runs against PGlite:
 
@@ -1014,7 +1072,10 @@ limiter behaviour and the absence of addresses/content in failures.
 - three consecutive failed attempts pause the batch and leave the rest
   scheduled, a success resets the streak, the first provider rate-limit pauses
   immediately, an authentication error pauses every active batch for the
-  account, and a resume clears the reason and streak before a later success.
+  account, and a resume clears the reason and streak before a later success;
+- an exhausted daily cap defers the head and re-anchors the whole remainder to
+  the next UTC day at the stored spacing, leaves the batch scheduled with a zero
+  failure streak and no pause reason, and only processes one row per tick.
 
 `tests/unit/batch-actions-route.test.ts` covers the list and three state-action
 routes: owner auth, same-origin, UUID validation, actor threading, safe success
@@ -1083,18 +1144,21 @@ fallback, the exact 30-message last-time math, seconds-free time and rate
 formatting, wall-clock request parts, the shift picker's next-message rounding
 and fallback, non-mutating earlier/later message moves including boundary
 no-ops, count/spacing/bounds validation, the attachment gate, the idempotency
-keep/release state and every safe error mapping (including `rate-limited` and
-`unavailable`).
+keep/release state, the daily-quota check (remaining, overflow count, fresh-cap
+on a later day, and the seconds-free overflow copy) and every safe error mapping
+(including `rate-limited`, `unavailable`, `step-up-required` and
+`daily-cap-confirmation`).
 
 `tests/app-visual/app.spec.ts` creates a batch end to end after saving a
 subject/body draft: it attaches a file, opens **Send as batch**, verifies the
-attachment warning and disabled Create action, removes the file, reopens the
+attachment warning and disabled Review action, removes the file, reopens the
 dialog and confirms the action is enabled. It then pastes a list containing a
 duplicate and an invalid fragment, checks the live preview and seconds-free
-summary, chooses a preset and 1-minute spacing, confirms, sees the success
-toast and verifies the source draft disappeared from Drafts. It queries the app
-database for the `schedule_batches` row and its two `scheduled_emails` rows,
-asserting count, spacing, positions, private one-recipient drafts, empty
+summary, chooses a preset and 1-minute spacing, opens **Confirm batch**, checks
+the sending account, daily-quota row and seconds-free spacing, confirms, sees the
+success toast and verifies the source draft disappeared from Drafts. It queries
+the app database for the `schedule_batches` row and its two `scheduled_emails`
+rows, asserting count, spacing, positions, private one-recipient drafts, empty
 Cc/Bcc and the deleted template.
 
 The suite then opens `/scheduled/batches`, asserts the progress card and
@@ -1117,7 +1181,14 @@ the existing interval/position constraints.
 
 Apply migrations through `0033` before enabling batch creation. The pending cap
 comes from `MAX_PENDING_SCHEDULED_EMAILS` (default 2,000) and the per-batch cap
-from the owner profile (default 500) bounded by `MAX_BATCH_SIZE`. Batch creation
-serializes on the singleton owner row; this is one short row-lock wait per
-creation, not a table-wide lock. See `docs/ops/scheduler.md` for the dispatcher
-setup.
+from the owner profile (default 500) bounded by `MAX_BATCH_SIZE`. The step-up
+threshold comes from `BATCH_STEP_UP_THRESHOLD` (default 50, range 1–500) and is
+further bounded by the owner's batch cap. Batch creation serializes on the
+singleton owner row; this is one short row-lock wait per creation, not a
+table-wide lock. See `docs/ops/scheduler.md` for the dispatcher setup.
+
+The dispatcher's cron response now includes `deferred`: rows moved to the next
+UTC day because the account's daily cap was reached. A rising `deferred` count
+at the same moment every day is expected; a `deferred` count that never clears
+suggests the owner's `defaultDailySendCap` is too low for the configured
+batches. Deferral never pauses a batch and never increments its failure streak.

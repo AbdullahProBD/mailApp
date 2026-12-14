@@ -209,6 +209,57 @@ export function validateBatchIntent(input: {
   return bounds;
 }
 
+export interface BatchQuotaCheck {
+  /** The account's daily cap, from the owner profile. */
+  cap: number;
+  /** Messages already sent from this account on the batch's start UTC day. */
+  sentCount: number;
+  /** True when the batch starts on the current UTC day. */
+  sameDay: boolean;
+  /** How many messages may still be sent on that day. */
+  remaining: number;
+  /** True when the batch does not fit in the start day's remaining quota. */
+  overflow: boolean;
+  /** Messages that would continue on the next UTC day. */
+  overflowCount: number;
+}
+
+/**
+ * Compares a batch size with the account's remaining daily quota.
+ *
+ * The quota is per UTC day, so a batch that starts on a later day draws on a
+ * fresh cap and today's usage does not apply. The result is advisory: the
+ * server re-checks with fresh data and refuses an unacknowledged overflow.
+ */
+export function batchQuotaCheck(input: {
+  sentCount: number;
+  cap: number;
+  total: number;
+  startAt?: Date;
+  now?: Date;
+}): BatchQuotaCheck {
+  const cap = Math.max(Math.trunc(input.cap), 0);
+  const sameDay =
+    !input.startAt ||
+    !input.now ||
+    input.startAt.toISOString().slice(0, 10) === input.now.toISOString().slice(0, 10);
+  const sentCount = sameDay ? Math.max(Math.trunc(input.sentCount), 0) : 0;
+  const total = Math.max(Math.trunc(input.total), 0);
+  const remaining = Math.max(cap - sentCount, 0);
+  const overflowCount = Math.max(total - remaining, 0);
+  return { cap, sentCount, sameDay, remaining, overflow: overflowCount > 0, overflowCount };
+}
+
+/**
+ * Seconds-free warning copy for a batch that overflows today's quota. No count
+ * is ever printed with seconds, and the continuation day is named explicitly.
+ */
+export function batchQuotaOverflowMessage(check: BatchQuotaCheck): string {
+  const messages =
+    check.overflowCount === 1 ? "1 message" : `${String(check.overflowCount)} messages`;
+  return `${messages} would continue on the next UTC day because this batch exceeds today's remaining daily limit of ${String(check.remaining)}.`;
+}
+
 /**
  * Batch messages are text-only and the source draft is deleted after creation.
  * A single attachment would therefore be lost permanently, so creation stays
@@ -236,6 +287,9 @@ export const BATCH_ERRORS: Record<string, string> = {
   "not-found": "This draft no longer exists.",
   "account-unavailable": "This account is no longer available for sending.",
   "send-paused": "Sending is paused. Resume it in Settings, then try again.",
+  "step-up-required": "Verify it is you before creating a batch this large.",
+  "daily-cap-confirmation":
+    "This batch is larger than today's remaining daily limit. Confirm that the remainder should continue on the next UTC day.",
   "rate-limited": "Too many batches in a row. Wait a minute and try again.",
   unavailable: "Batch creation is temporarily unavailable. Try again shortly.",
   unauthorized: "Your session expired. Reload the page and try again.",

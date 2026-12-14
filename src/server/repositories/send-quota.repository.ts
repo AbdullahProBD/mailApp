@@ -134,3 +134,57 @@ export async function releaseSendQuota(
       and(eq(accountSendQuota.accountId, accountId), eq(accountSendQuota.quotaDate, quotaDate)),
     );
 }
+
+/** Read-only view of one account's sends so far in a UTC day. */
+export interface SendQuotaUsage {
+  quotaDate: string;
+  sentCount: number;
+  /** The cap stored on the day's row, or null before the first attempt. */
+  dailyCap: number | null;
+}
+
+/**
+ * Sent-count for one account on the UTC day of `now`, or zero before its first
+ * send. Used by the dispatcher to tell an exhausted daily cap from a provider
+ * rate-limit, and by the composer to show quota usage in the batch summary.
+ *
+ * `reserveSendQuota` writes the owner's current cap under its row lock before it
+ * rejects a reservation, so `dailyCap` here is the authoritative cap for the day
+ * at the moment the failure was observed.
+ */
+export async function getSendQuotaUsage(
+  accountId: string,
+  now: Date,
+  db: DbExecutor = getDb(),
+): Promise<SendQuotaUsage> {
+  const quotaDate = sendQuotaDate(now);
+  const rows = await db
+    .select({ sentCount: accountSendQuota.sentCount, dailyCap: accountSendQuota.dailyCap })
+    .from(accountSendQuota)
+    .where(
+      and(eq(accountSendQuota.accountId, accountId), eq(accountSendQuota.quotaDate, quotaDate)),
+    )
+    .limit(1);
+  return {
+    quotaDate,
+    sentCount: rows[0]?.sentCount ?? 0,
+    dailyCap: rows[0]?.dailyCap ?? null,
+  };
+}
+
+/** True when the day's row proves no further send can reserve a slot today. */
+export function isSendQuotaExhausted(usage: SendQuotaUsage): boolean {
+  return usage.dailyCap !== null && usage.sentCount >= usage.dailyCap;
+}
+
+/** Every account's sent-count for one UTC day, keyed by account id. */
+export async function listSendQuotaUsage(
+  now: Date,
+  db: DbExecutor = getDb(),
+): Promise<Map<string, number>> {
+  const rows = await db
+    .select({ accountId: accountSendQuota.accountId, sentCount: accountSendQuota.sentCount })
+    .from(accountSendQuota)
+    .where(eq(accountSendQuota.quotaDate, sendQuotaDate(now)));
+  return new Map(rows.map((row) => [row.accountId, row.sentCount]));
+}

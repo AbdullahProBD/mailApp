@@ -599,7 +599,7 @@ test("owner setup and authenticated screens", async ({ page }) => {
     .filter({ hasText: "Remove attachments before creating this batch" });
   await expect(attachmentWarning).toContainText("Attachments are not copied to batch messages.");
   await expect(attachmentWarning).toContainText("batch-template.txt");
-  await expect(batchDialog.getByRole("button", { name: "Create batch" })).toBeDisabled();
+  await expect(batchDialog.getByRole("button", { name: "Review batch" })).toBeDisabled();
 
   // Removing the attachment unblocks the same intent without losing the pasted
   // recipient list; the dialog resets only its start-time preset.
@@ -613,7 +613,7 @@ test("owner setup and authenticated screens", async ({ page }) => {
   await expect(
     batchDialogAfterRemoval.getByText(/Remove attachments before creating this batch/),
   ).toBeHidden();
-  await expect(batchDialogAfterRemoval.getByRole("button", { name: "Create batch" })).toBeEnabled();
+  await expect(batchDialogAfterRemoval.getByRole("button", { name: "Review batch" })).toBeEnabled();
 
   await batchDialogAfterRemoval.getByRole("button", { name: "Tomorrow morning" }).click();
   await batchDialogAfterRemoval.getByRole("button", { name: /Spacing between messages:/ }).click();
@@ -622,9 +622,20 @@ test("owner setup and authenticated screens", async ({ page }) => {
   await expect(batchDialogAfterRemoval.getByText(/2 messages,/)).not.toContainText(
     /\b\d{1,2}:\d{2}:\d{2}\b/,
   );
-  await batchDialogAfterRemoval.getByRole("button", { name: "Create batch" }).click();
+
+  // The confirmation step lists the account, timing and that day's quota, then
+  // creates the batch.
+  await batchDialogAfterRemoval.getByRole("button", { name: "Review batch" }).click();
+  const confirmDialog = page.getByRole("dialog", { name: "Confirm batch" });
+  await expect(confirmDialog).toBeVisible();
+  await expect(confirmDialog.getByText("Sending from")).toBeVisible();
+  await expect(confirmDialog.getByText(/Daily quota/)).toBeVisible();
+  await expect(confirmDialog.getByText("1 per minute")).toBeVisible();
+  await expect(confirmDialog).not.toContainText(/\b\d{1,2}:\d{2}:\d{2}\b/);
+  await confirmDialog.getByRole("button", { name: "Create batch" }).click();
   await expect(page.getByRole("status").filter({ hasText: "2 messages scheduled" })).toBeVisible();
   await expect(batchDialogAfterRemoval).toBeHidden();
+  await expect(confirmDialog).toBeHidden();
   await expect(page.getByRole("dialog", { name: /Batch template/ })).toBeHidden();
 
   const [batch] = await batchSql`

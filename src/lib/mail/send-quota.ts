@@ -24,6 +24,19 @@ export function sendQuotaDate(now: Date): string {
   return now.toISOString().slice(0, 10);
 }
 
+/**
+ * The first instant of the UTC day after `now`, when a fresh quota row applies.
+ *
+ * A dispatcher that hits the account's daily cap defers the remainder to this
+ * instant instead of retrying inside the exhausted day. Using UTC keeps the
+ * boundary identical to `sendQuotaDate`.
+ */
+export function startOfNextSendQuotaDay(now: Date): Date {
+  return new Date(
+    Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1, 0, 0, 0, 0),
+  );
+}
+
 /** Defensively bounds a cap before it reaches a database check constraint. */
 export function clampSendDailyCap(value: number): number {
   if (!Number.isFinite(value)) return SEND_DAILY_CAP_DEFAULT;
