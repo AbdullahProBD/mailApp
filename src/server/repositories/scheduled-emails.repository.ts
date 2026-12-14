@@ -1,6 +1,6 @@
 import "server-only";
 
-import { and, asc, eq, inArray, isNull, lt, lte, notExists, or, sql } from "drizzle-orm";
+import { and, asc, eq, gte, inArray, isNull, lt, lte, notExists, or, sql } from "drizzle-orm";
 import { z } from "zod";
 
 import { getDb, withTransaction, type DbExecutor } from "@/lib/db/client";
@@ -357,6 +357,8 @@ export async function countDueScheduledEmails(
   now: Date = new Date(),
   limit = 100,
   db: DbExecutor = getDb(),
+  /** Rows older than this are never counted as sendable, held marker or not. */
+  holdBefore: Date | null = null,
 ): Promise<number> {
   const safeLimit = Math.min(Math.max(Math.trunc(limit), 1), 100);
   const due = await db
@@ -367,6 +369,7 @@ export async function countDueScheduledEmails(
         eq(scheduledEmails.state, "scheduled"),
         isNull(scheduledEmails.heldAt),
         lte(scheduledEmails.sendAtUtc, now),
+        holdBefore === null ? undefined : gte(scheduledEmails.sendAtUtc, holdBefore),
         or(isNull(scheduledEmails.nextAttemptAt), lte(scheduledEmails.nextAttemptAt, now)),
         batchIsNotPausedOrCancelled(db),
       ),
@@ -436,6 +439,8 @@ export async function claimDueScheduledEmails(
   now: Date = new Date(),
   leaseSeconds = 120,
   db: DbExecutor = getDb(),
+  /** Rows older than this are never claimed, even if the hold pass missed them. */
+  holdBefore: Date | null = null,
 ): Promise<ScheduledEmail[]> {
   const safeLimit = Math.min(Math.max(Math.trunc(limit), 1), 100);
   const leaseExpiresAt = new Date(now.getTime() + leaseSeconds * 1000);
@@ -449,6 +454,7 @@ export async function claimDueScheduledEmails(
           eq(scheduledEmails.state, "scheduled"),
           isNull(scheduledEmails.heldAt),
           lte(scheduledEmails.sendAtUtc, now),
+          holdBefore === null ? undefined : gte(scheduledEmails.sendAtUtc, holdBefore),
           or(isNull(scheduledEmails.nextAttemptAt), lte(scheduledEmails.nextAttemptAt, now)),
           batchIsNotPausedOrCancelled(tx),
         ),

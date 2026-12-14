@@ -98,8 +98,9 @@ CREATE INDEX schedule_batches_active_state_idx
 Migration `0032_batch_auto_pause.sql` adds `consecutive_failures` (integer,
 default 0, checked non-negative) and `pause_reason` (fixed code or null) to the
 same table. They hold the dispatcher's failure streak and the explanation for an
-automatic pause. Migration `0033_overdue_hold.sql` adds `scheduled_emails.held_at`
-and a partial due index for unheld rows.
+automatic pause. Migration `0033_overdue_hold.sql` adds the nullable
+`scheduled_emails.held_at` marker; the existing due indexes still serve the
+claim query.
 
 The partial index keeps active-batch counting proportional to active work. A
 finished batch moves to `completed` and stops counting against the cap.
@@ -810,12 +811,18 @@ Held rows stay `scheduled` for history and counts but the count and claim querie
 require `held_at IS NULL`, so they never send automatically. Rows in a paused or
 cancelled batch are skipped; their batch state already controls them.
 
-The hold is best effort and bounded by the maintenance limit. A row is released
-only by an explicit owner action: **Send now** (sets it due now), **Reschedule**
+The hold pass is bounded by the maintenance limit, so the due count and claim
+queries also enforce the same threshold directly (`send_at_utc > holdBefore`).
+A backlog larger than one hold pass or a failed hold write therefore cannot
+leak an old row into the send phase. Rows in retry backoff are held too when
+they cross the threshold; the owner confirmation is the deliberate recovery
+path.
+
+A row is released only by an explicit owner action: **Send now** (sets it due now), **Reschedule**
 (clears the hold and applies the new wall clock) or **Cancel**. The `/scheduled`
 list exposes `heldAt` and renders a **Needs confirmation** badge with those
-instructions. The tick summary and cron response include the number of rows
-newly held.
+instructions; local send-now and reschedule updates clear the badge immediately.
+The tick summary and cron response include the number of rows newly held.
 
 The existing per-account daily cap and `SEND_MIN_INTERVAL_SECONDS` reservation
 still run inside `sendDraft`, so re-pacing is defence in depth rather than the

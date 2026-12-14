@@ -10,6 +10,7 @@ import type { MailSendErrorCode } from "@/lib/mail/send";
 import { createMailAccount } from "@/server/repositories/mail-accounts.repository";
 import { createDraftWithFields, getDraft } from "@/server/repositories/drafts.repository";
 import {
+  claimDueScheduledEmails,
   enqueueScheduledEmail,
   listActiveScheduledEmails,
   markScheduledEmailSendNow,
@@ -209,6 +210,51 @@ describe("scheduled send tick", () => {
     });
     expect(confirmed).toMatchObject({ held: 0, considered: 1, attempted: 1, sent: 1 });
     expect((await readRow(queued.id))?.state).toBe("sent");
+  });
+
+  it("sends exactly at the threshold and holds one second older", async () => {
+    const accountId = await seedAccount();
+    const exactDraft = await seedDraft(accountId);
+    const olderDraft = await seedDraft(accountId);
+    const exact = await enqueueDue(
+      accountId,
+      exactDraft,
+      randomUUID(),
+      new Date(NOW.getTime() - 6 * 60 * MINUTE),
+    );
+    const older = await enqueueDue(
+      accountId,
+      olderDraft,
+      randomUUID(),
+      new Date(NOW.getTime() - 6 * 60 * MINUTE - 1_000),
+    );
+
+    const summary = await runScheduledSendTick({
+      now: NOW,
+      limit: 3,
+      overdueHoldHours: 6,
+      db: database.db,
+      sendDraftImpl: () => Promise.resolve({ ok: true, messageId: "<boundary@example.com>" }),
+    });
+    expect(summary).toMatchObject({ held: 1, considered: 1, attempted: 1, sent: 1 });
+    expect((await readRow(exact.id))?.state).toBe("sent");
+    expect((await readRow(older.id))?.state).toBe("scheduled");
+    expect((await readRow(older.id))?.heldAt).not.toBeNull();
+  });
+
+  it("cannot claim an un-held row older than the threshold", async () => {
+    const accountId = await seedAccount();
+    const draftId = await seedDraft(accountId);
+    await enqueueDue(accountId, draftId, randomUUID(), new Date(NOW.getTime() - 7 * 60 * MINUTE));
+
+    const claimed = await claimDueScheduledEmails(
+      1,
+      NOW,
+      120,
+      database.db,
+      new Date(NOW.getTime() - 6 * 60 * MINUTE),
+    );
+    expect(claimed).toEqual([]);
   });
 
   it("still sends an ordinary overdue row within the threshold", async () => {

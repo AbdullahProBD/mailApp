@@ -383,14 +383,20 @@ export async function runScheduledSendTick(
   // A row hours past its instant is held for the owner instead of being sent
   // silently. Holding is best effort: a failure must not stop the tick.
   let held = 0;
-  const overdueHoldHours = options.overdueHoldHours ?? getServerEnv().SCHEDULED_OVERDUE_HOLD_HOURS;
+  let overdueHoldHours = options.overdueHoldHours ?? 6;
+  if (options.overdueHoldHours === undefined) {
+    try {
+      overdueHoldHours = getServerEnv().SCHEDULED_OVERDUE_HOLD_HOURS;
+    } catch {
+      overdueHoldHours = 6;
+    }
+  }
+  // The threshold is also passed to count/claim, so a hold pass that was
+  // bounded by the maintenance limit or failed can never leak an old row into
+  // the send phase.
+  const holdBefore = new Date(now.getTime() - overdueHoldHours * 3_600_000);
   try {
-    held = await holdOverdueScheduledEmails(
-      now,
-      new Date(now.getTime() - overdueHoldHours * 3_600_000),
-      reclaimLimit,
-      db,
-    );
+    held = await holdOverdueScheduledEmails(now, holdBefore, reclaimLimit, db);
     if (held > 0) {
       logger.info(
         { event: "mail.schedule.overdue_held", count: held },
@@ -404,7 +410,7 @@ export async function runScheduledSendTick(
     );
   }
 
-  const considered = await countDueScheduledEmails(now, limit, db);
+  const considered = await countDueScheduledEmails(now, limit, db, holdBefore);
 
   let paused = false;
   let attempted = 0;
@@ -418,7 +424,7 @@ export async function runScheduledSendTick(
     // still makes forward progress, and everything else is reported as skipped.
     if (attempted > 0 && clock() - startedAt >= maxDurationMs) break;
 
-    const [row] = await claimDueScheduledEmails(1, now, leaseSeconds, db);
+    const [row] = await claimDueScheduledEmails(1, now, leaseSeconds, db, holdBefore);
     if (!row) break;
     attempted += 1;
 

@@ -8,7 +8,6 @@
 ALTER TABLE scheduled_emails
   ADD COLUMN held_at timestamp with time zone;
 
--- Claims and due counts filter on both state and the hold marker.
-CREATE INDEX scheduled_emails_due_full_idx_held
-  ON scheduled_emails (send_at_utc)
-  WHERE state IN ('scheduled', 'sending') AND held_at IS NULL;
+-- The existing due indexes already cover the state and send instant. Held rows
+-- are rare and the claim query still uses those indexes, so no second partial
+-- index is added here.

@@ -280,7 +280,9 @@ export function ScheduledList({
         setCurrentTime(dueAt.getTime());
         setItems((current) =>
           current.map((candidate) =>
-            candidate.id === item.id ? { ...candidate, sendAtUtc: dueAt.toISOString() } : candidate,
+            candidate.id === item.id
+              ? { ...candidate, sendAtUtc: dueAt.toISOString(), heldAt: null }
+              : candidate,
           ),
         );
         toast({
@@ -378,6 +380,7 @@ export function ScheduledList({
                   ...candidate,
                   sendAtUtc: nextSendAt.toISOString(),
                   timeZone: value.timeZone,
+                  heldAt: null,
                 }
               : candidate,
           ),
